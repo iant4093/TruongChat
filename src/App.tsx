@@ -20,6 +20,7 @@ import { SearchDrawer } from './components/chat/SearchDrawer';
 import { VoiceStage } from './components/chat/VoiceStage';
 import { RightInspector } from './components/chat/RightInspector';
 import { GroupModals } from './components/chat/GroupModals';
+import { QuickSwitcherModal } from './components/chat/QuickSwitcherModal';
 import { ScreenShareModal } from './components/chat/ScreenShareModal';
 import { SettingsModal } from './components/chat/SettingsModal';
 import { WelcomeView } from './components/chat/WelcomeView';
@@ -68,12 +69,49 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  // Command+comma on Mac, Ctrl+comma on Windows: opens Settings.
+  // Discord keyboard shortcuts:
+  // - Cmd/Ctrl + , : Settings
+  // - Cmd/Ctrl + K : Quick Switcher
+  // - Cmd/Ctrl + Shift + M : Toggle Mute
+  // - Cmd/Ctrl + Shift + D : Toggle Deafen
+  // - Escape (when no modal/popover owns it): clear unread / NEW divider on active channel
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== ',' || e.repeat || e.altKey || e.shiftKey || !(e.metaKey || e.ctrlKey)) return;
-      e.preventDefault();
-      useAppStore.getState().setPage('settings');
+      if (e.repeat) return;
+      const mod = e.metaKey || e.ctrlKey;
+      const key = e.key.toLowerCase();
+
+      if (mod && !e.altKey && !e.shiftKey && key === ',') {
+        e.preventDefault();
+        useAppStore.getState().setPage('settings');
+        return;
+      }
+
+      if (mod && !e.altKey && !e.shiftKey && key === 'k') {
+        e.preventDefault();
+        const st = useChatStore.getState();
+        st.setQuickSwitcherOpen(!st.quickSwitcherOpen);
+        return;
+      }
+
+      if (mod && e.shiftKey && !e.altKey && key === 'm') {
+        e.preventDefault();
+        void useChatStore.getState().toggleMute();
+        return;
+      }
+
+      if (mod && e.shiftKey && !e.altKey && key === 'd') {
+        e.preventDefault();
+        void useChatStore.getState().toggleDeafen();
+        return;
+      }
+
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        const st = useChatStore.getState();
+        if (st.activeChannelId && !st.quickSwitcherOpen && useAppStore.getState().page !== 'settings') {
+          st.markChannelRead(st.activeChannelId);
+        }
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -180,6 +218,7 @@ export const App: React.FC = () => {
       )}
 
       <GroupModals />
+      <QuickSwitcherModal />
       <ScreenShareModal
         open={screenShareModalOpen}
         onClose={() => setScreenShareModalOpen(false)}

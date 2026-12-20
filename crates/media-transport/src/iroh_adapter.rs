@@ -470,6 +470,24 @@ impl IrohMediaTransport {
         secret_key: SecretKey,
         config: IrohMediaConfig,
     ) -> Result<Self, MediaTransportError> {
+        Self::start_with_security(
+            secret_key,
+            config,
+            Arc::new(PeerAccessControl::open()),
+            Arc::new(MediaEpochCipher::default()),
+        )
+        .await
+    }
+
+    /// Starts an `iroh 1.7.0` media endpoint sharing caller-managed [`PeerAccessControl`] and
+    /// [`MediaEpochCipher`] handles so group membership changes and epoch rotations apply
+    /// atomically without state drift.
+    pub async fn start_with_security(
+        secret_key: SecretKey,
+        config: IrohMediaConfig,
+        access: Arc<PeerAccessControl>,
+        cipher: Arc<MediaEpochCipher>,
+    ) -> Result<Self, MediaTransportError> {
         let memory_lookup = MemoryLookup::new();
         let builder = if config.use_relays {
             Endpoint::builder(presets::N0)
@@ -489,8 +507,6 @@ impl IrohMediaTransport {
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let peers = Arc::new(RwLock::new(HashMap::new()));
-        let access = Arc::new(PeerAccessControl::open());
-        let cipher = Arc::new(MediaEpochCipher::default());
         let protocol = IrohMediaProtocol {
             events: events_tx.clone(),
             peers: peers.clone(),
@@ -703,7 +719,9 @@ impl IrohMediaTransport {
             );
         }
 
-        let active = gops.get_mut(&key).expect("active GoP stream inserted");
+        let active = gops
+            .get_mut(&key)
+            .ok_or_else(|| MediaTransportError::Stream("active GoP stream missing".into()))?;
         let elapsed = simulated_elapsed.unwrap_or_else(|| active.opened_at.elapsed());
         if elapsed >= active.ttl {
             cancel_gop_stream(&mut active.stream, RESET_CODE_GOP_TTL_EXPIRED);

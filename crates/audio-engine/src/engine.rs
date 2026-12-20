@@ -434,8 +434,11 @@ impl VoiceEngine {
         let mut any_speech = false;
 
         for chunk in processed_mono.chunks_exact_mut(AUDIO_DSP_FRAME_SAMPLES_10MS) {
-            let frame_ref: &mut [f32; AUDIO_DSP_FRAME_SAMPLES_10MS] =
-                chunk.try_into().expect("exact 480-sample chunk");
+            let Ok(frame_ref): Result<&mut [f32; AUDIO_DSP_FRAME_SAMPLES_10MS], _> =
+                chunk.try_into()
+            else {
+                continue;
+            };
             let stats = self.capture_dsp.process_10ms(frame_ref);
             if stats.is_speech {
                 any_speech = true;

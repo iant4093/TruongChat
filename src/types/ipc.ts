@@ -658,7 +658,7 @@ export type DaemonRequest =
         limit: number;
       };
     }
-  | { UploadBlob: { file_path: string; mime_type: string } }
+  | { UploadBlob: { file_path: string; mime_type: string; group_id?: GroupId | null } }
   | { DownloadBlob: { blob_hash: BlobHash; destination_path: string } }
   | { ListCustomEmotes: { group_id: GroupId } }
   | {

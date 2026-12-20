@@ -247,6 +247,7 @@ async fn fresh_install_onboarding_flow_and_persistence() {
         .request(DaemonRequest::UploadBlob {
             file_path: sample_file.to_string_lossy().into_owned(),
             mime_type: "text/plain".into(),
+            group_id: Some(group.id.clone()),
         })
         .await
         .expect("UploadBlob")

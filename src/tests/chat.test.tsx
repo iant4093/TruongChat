@@ -297,12 +297,12 @@ describe('TruongChat Discord-style UX workspace', () => {
     expect(screen.getByText('Theme')).toBeTruthy();
     expect(screen.getByRole('radiogroup', { name: 'Theme' })).toBeTruthy();
 
-    // My Account tab keeps Backup & Linked Devices collapsed by default
+    // My Account tab keeps Advanced (Backup & Linked Devices) collapsed by default
     fireEvent.click(screen.getByRole('button', { name: 'My Account' }));
-    expect(screen.getByRole('button', { name: /Account Backup & Linked Devices/i })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /^Advanced$/i })).toBeTruthy();
     expect(screen.queryByTestId('account-backup-section')).toBeNull();
 
-    fireEvent.click(screen.getByRole('button', { name: /Account Backup & Linked Devices/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^Advanced$/i }));
     expect(screen.getByTestId('account-backup-section')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: 'Close settings' }));

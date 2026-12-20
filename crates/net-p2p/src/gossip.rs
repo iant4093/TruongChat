@@ -30,6 +30,20 @@ pub const TYPING_TTL: Duration = Duration::from_secs(6);
 pub const PRESENCE_TTL: Duration = Duration::from_secs(45);
 /// Default TTL for ephemeral voice roster entries.
 pub const VOICE_ROSTER_TTL: Duration = Duration::from_secs(30);
+/// Maximum active typing entries retained per `(group_id, channel_id)`.
+pub const MAX_TYPING_ENTRIES_PER_CHANNEL: usize = 32;
+/// Maximum active presence entries retained per group.
+pub const MAX_PRESENCE_ENTRIES_PER_GROUP: usize = 64;
+/// Maximum voice roster entries retained per group.
+pub const MAX_VOICE_ROSTER_ENTRIES_PER_GROUP: usize = 64;
+/// Maximum distinct groups tracked across ephemeral caches and rate limiters.
+pub const MAX_EPHEMERAL_GROUPS: usize = 64;
+/// Sliding window duration for per-peer incoming ephemeral gossip rate limiting.
+pub const EPHEMERAL_RATE_WINDOW: Duration = Duration::from_secs(1);
+/// Maximum incoming ephemeral gossip frames accepted per `(group_id, peer_id)` per window.
+pub const MAX_EPHEMERAL_BURST_PER_PEER: u32 = 20;
+/// Maximum tracked `(group_id, peer_id)` rate-limit buckets.
+const MAX_RATE_BUCKETS: usize = 1024;
 
 /// Deterministic `iroh-gossip` [`TopicId`] derived from a [`GroupId`] via BLAKE3.
 pub fn group_topic_id(group_id: &GroupId) -> TopicId {
@@ -52,11 +66,49 @@ struct EphemeralInner {
     typing: BTreeMap<(GroupId, ChannelId, PeerId), (bool, Instant)>,
     presence: BTreeMap<(GroupId, PeerId), (UserStatus, Option<String>, Instant)>,
     voice: BTreeMap<GroupId, (Vec<VoiceRosterEntry>, Instant)>,
+    rate_limits: BTreeMap<(GroupId, PeerId), (Instant, u32)>,
 }
 
 impl EphemeralCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Lightweight per-peer sliding-window rate limiter for incoming ephemeral gossip bursts.
+    /// Returns `true` if the frame is within quota, or `false` if the peer exceeded
+    /// [`MAX_EPHEMERAL_BURST_PER_PEER`] inside [`EPHEMERAL_RATE_WINDOW`].
+    pub fn allow_ephemeral_from(&self, group_id: &GroupId, peer_id: &PeerId) -> bool {
+        let now = Instant::now();
+        let mut inner = self.inner.lock();
+        if inner.rate_limits.len() >= MAX_RATE_BUCKETS {
+            inner
+                .rate_limits
+                .retain(|_, (win_start, _)| now.duration_since(*win_start) < EPHEMERAL_RATE_WINDOW);
+        }
+        let key = (group_id.clone(), peer_id.clone());
+        if let Some((win_start, count)) = inner.rate_limits.get_mut(&key) {
+            if now.duration_since(*win_start) >= EPHEMERAL_RATE_WINDOW {
+                *win_start = now;
+                *count = 1;
+                return true;
+            }
+            if *count >= MAX_EPHEMERAL_BURST_PER_PEER {
+                return false;
+            }
+            *count += 1;
+            return true;
+        }
+        if inner.rate_limits.len() >= MAX_RATE_BUCKETS
+            && let Some(oldest_key) = inner
+                .rate_limits
+                .iter()
+                .min_by_key(|(_, (win_start, _))| *win_start)
+                .map(|(k, _)| k.clone())
+        {
+            inner.rate_limits.remove(&oldest_key);
+        }
+        inner.rate_limits.insert(key, (now, 1));
+        true
     }
 
     pub fn record_typing(
@@ -66,14 +118,41 @@ impl EphemeralCache {
         peer_id: PeerId,
         is_typing: bool,
     ) {
+        let now = Instant::now();
         let mut inner = self.inner.lock();
+        inner.typing.retain(|_, (_, exp)| *exp > now);
+        let key = (group_id, channel_id, peer_id);
         if is_typing {
-            inner.typing.insert(
-                (group_id, channel_id, peer_id),
-                (true, Instant::now() + TYPING_TTL),
-            );
+            if !inner.typing.contains_key(&key) {
+                let channel_count = inner
+                    .typing
+                    .keys()
+                    .filter(|(g, c, _)| g == &key.0 && c == &key.1)
+                    .count();
+                if channel_count >= MAX_TYPING_ENTRIES_PER_CHANNEL
+                    && let Some(evict) = inner
+                        .typing
+                        .iter()
+                        .filter(|((g, c, _), _)| g == &key.0 && c == &key.1)
+                        .min_by_key(|(_, (_, exp))| *exp)
+                        .map(|(k, _)| k.clone())
+                {
+                    inner.typing.remove(&evict);
+                }
+                let global_cap = MAX_EPHEMERAL_GROUPS * MAX_TYPING_ENTRIES_PER_CHANNEL;
+                if inner.typing.len() >= global_cap
+                    && let Some(evict) = inner
+                        .typing
+                        .iter()
+                        .min_by_key(|(_, (_, exp))| *exp)
+                        .map(|(k, _)| k.clone())
+                {
+                    inner.typing.remove(&evict);
+                }
+            }
+            inner.typing.insert(key, (true, now + TYPING_TTL));
         } else {
-            inner.typing.remove(&(group_id, channel_id, peer_id));
+            inner.typing.remove(&key);
         }
     }
 
@@ -101,10 +180,36 @@ impl EphemeralCache {
         status: UserStatus,
         status_text: Option<String>,
     ) {
-        self.inner.lock().presence.insert(
-            (group_id, peer_id),
-            (status, status_text, Instant::now() + PRESENCE_TTL),
-        );
+        let now = Instant::now();
+        let mut inner = self.inner.lock();
+        inner.presence.retain(|_, (_, _, exp)| *exp > now);
+        let key = (group_id, peer_id);
+        if !inner.presence.contains_key(&key) {
+            let group_count = inner.presence.keys().filter(|(g, _)| g == &key.0).count();
+            if group_count >= MAX_PRESENCE_ENTRIES_PER_GROUP
+                && let Some(evict) = inner
+                    .presence
+                    .iter()
+                    .filter(|((g, _), _)| g == &key.0)
+                    .min_by_key(|(_, (_, _, exp))| *exp)
+                    .map(|(k, _)| k.clone())
+            {
+                inner.presence.remove(&evict);
+            }
+            let global_cap = MAX_EPHEMERAL_GROUPS * MAX_PRESENCE_ENTRIES_PER_GROUP;
+            if inner.presence.len() >= global_cap
+                && let Some(evict) = inner
+                    .presence
+                    .iter()
+                    .min_by_key(|(_, (_, _, exp))| *exp)
+                    .map(|(k, _)| k.clone())
+            {
+                inner.presence.remove(&evict);
+            }
+        }
+        inner
+            .presence
+            .insert(key, (status, status_text, now + PRESENCE_TTL));
     }
 
     pub fn active_presence(&self, group_id: &GroupId) -> Vec<(PeerId, UserStatus, Option<String>)> {
@@ -124,11 +229,24 @@ impl EphemeralCache {
             .collect()
     }
 
-    pub fn record_voice_roster(&self, group_id: GroupId, entries: Vec<VoiceRosterEntry>) {
-        self.inner
-            .lock()
+    pub fn record_voice_roster(&self, group_id: GroupId, mut entries: Vec<VoiceRosterEntry>) {
+        let now = Instant::now();
+        entries.truncate(MAX_VOICE_ROSTER_ENTRIES_PER_GROUP);
+        let mut inner = self.inner.lock();
+        inner.voice.retain(|_, (_, exp)| *exp > now);
+        if !inner.voice.contains_key(&group_id)
+            && inner.voice.len() >= MAX_EPHEMERAL_GROUPS
+            && let Some(evict) = inner
+                .voice
+                .iter()
+                .min_by_key(|(_, (_, exp))| *exp)
+                .map(|(k, _)| k.clone())
+        {
+            inner.voice.remove(&evict);
+        }
+        inner
             .voice
-            .insert(group_id, (entries, Instant::now() + VOICE_ROSTER_TTL));
+            .insert(group_id, (entries, now + VOICE_ROSTER_TTL));
     }
 
     pub fn active_voice_roster(&self, group_id: &GroupId) -> Vec<VoiceRosterEntry> {
@@ -140,6 +258,16 @@ impl EphemeralCache {
             .get(group_id)
             .map(|(entries, _)| entries.clone())
             .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    fn typing_len(&self) -> usize {
+        self.inner.lock().typing.len()
+    }
+
+    #[cfg(test)]
+    fn presence_len(&self) -> usize {
+        self.inner.lock().presence.len()
     }
 }
 
@@ -468,6 +596,11 @@ fn handle_incoming_frame(
             if revoked.contains(peer_id) {
                 return Err(NetP2pError::RevokedPeer(peer_id.clone()));
             }
+            if !ephemeral.allow_ephemeral_from(frame_group, peer_id) {
+                return Err(NetP2pError::Gossip(
+                    "ephemeral typing burst rate limit exceeded".into(),
+                ));
+            }
             ephemeral.record_typing(
                 frame_group.clone(),
                 channel_id.clone(),
@@ -499,6 +632,11 @@ fn handle_incoming_frame(
             if revoked.contains(peer_id) {
                 return Err(NetP2pError::RevokedPeer(peer_id.clone()));
             }
+            if !ephemeral.allow_ephemeral_from(frame_group, peer_id) {
+                return Err(NetP2pError::Gossip(
+                    "ephemeral presence burst rate limit exceeded".into(),
+                ));
+            }
             ephemeral.record_presence(
                 frame_group.clone(),
                 peer_id.clone(),
@@ -519,6 +657,11 @@ fn handle_incoming_frame(
         } => {
             if frame_group != group_id {
                 return Err(NetP2pError::Gossip("voice roster group_id mismatch".into()));
+            }
+            if !ephemeral.allow_ephemeral_from(frame_group, &authenticated_sender) {
+                return Err(NetP2pError::Gossip(
+                    "ephemeral voice roster burst rate limit exceeded".into(),
+                ));
             }
             let filtered: Vec<VoiceRosterEntry> = entries
                 .iter()
@@ -559,4 +702,79 @@ fn handle_incoming_frame(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ephemeral_cache_bounds_typing_presence_and_voice_roster() {
+        let cache = EphemeralCache::new();
+        let gid = GroupId::new("grp-bound");
+        let cid = ChannelId::new("ch-bound");
+
+        // Flood typing indicators well past MAX_TYPING_ENTRIES_PER_CHANNEL.
+        for i in 0..(MAX_TYPING_ENTRIES_PER_CHANNEL * 3) {
+            cache.record_typing(gid.clone(), cid.clone(), PeerId(format!("peer-{i}")), true);
+        }
+        assert_eq!(cache.typing_len(), MAX_TYPING_ENTRIES_PER_CHANNEL);
+        assert_eq!(
+            cache.active_typers(&gid, &cid).len(),
+            MAX_TYPING_ENTRIES_PER_CHANNEL
+        );
+
+        // Flood presence entries well past MAX_PRESENCE_ENTRIES_PER_GROUP.
+        for i in 0..(MAX_PRESENCE_ENTRIES_PER_GROUP * 3) {
+            cache.record_presence(
+                gid.clone(),
+                PeerId(format!("peer-{i}")),
+                UserStatus::Online,
+                None,
+            );
+        }
+        assert_eq!(cache.presence_len(), MAX_PRESENCE_ENTRIES_PER_GROUP);
+        assert_eq!(
+            cache.active_presence(&gid).len(),
+            MAX_PRESENCE_ENTRIES_PER_GROUP
+        );
+
+        // Oversized voice roster is truncated to MAX_VOICE_ROSTER_ENTRIES_PER_GROUP.
+        let roster: Vec<VoiceRosterEntry> = (0..(MAX_VOICE_ROSTER_ENTRIES_PER_GROUP + 50))
+            .map(|i| VoiceRosterEntry {
+                peer_id: PeerId(format!("vpeer-{i}")),
+                channel_id: cid.clone(),
+                muted: false,
+                deafened: false,
+                speaking: false,
+                screen_sharing: false,
+                screen_fps: None,
+                screen_resolution: None,
+                joined_at_ms: i as u64,
+            })
+            .collect();
+        cache.record_voice_roster(gid.clone(), roster);
+        assert_eq!(
+            cache.active_voice_roster(&gid).len(),
+            MAX_VOICE_ROSTER_ENTRIES_PER_GROUP
+        );
+    }
+
+    #[test]
+    fn ephemeral_cache_rate_limits_per_peer_bursts_independently() {
+        let cache = EphemeralCache::new();
+        let gid = GroupId::new("grp-rl");
+        let noisy = PeerId("peer-noisy".into());
+        let quiet = PeerId("peer-quiet".into());
+
+        for _ in 0..MAX_EPHEMERAL_BURST_PER_PEER {
+            assert!(cache.allow_ephemeral_from(&gid, &noisy));
+        }
+        assert!(
+            !cache.allow_ephemeral_from(&gid, &noisy),
+            "burst above MAX_EPHEMERAL_BURST_PER_PEER must be throttled"
+        );
+        // Unrelated peer must NOT be affected by noisy peer's burst.
+        assert!(cache.allow_ephemeral_from(&gid, &quiet));
+    }
 }

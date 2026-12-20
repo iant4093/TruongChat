@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   CornerUpLeft,
   Film,
@@ -12,37 +12,157 @@ import type { LinkPreview } from '../../types/ipc';
 import { useChatStore } from '../../store/useChatStore';
 import { daemonRequest, hasVariant, pickAttachmentFiles } from '../../lib/daemonClient';
 import { isSafeHttpUrl } from '../../lib/markdown';
-import { EmotePicker } from './EmotePicker';
+import { toast } from '../../store/feedback';
+import { Avatar, isSafeRasterMediaUrl } from './Avatar';
+import { EmotePicker, STANDARD_EMOJI_SHORTCODES } from './EmotePicker';
+import { ImageLightbox } from './ImageLightbox';
 
 const URL_REGEX = /https?:\/\/[^\s<>()]+/i;
 
+type AutocompleteState =
+  | null
+  | { kind: 'mention'; query: string; start: number; end: number }
+  | { kind: 'emoji'; query: string; start: number; end: number };
+
+interface AutocompleteItem {
+  id: string;
+  label: string;
+  sublabel?: string;
+  insertText: string;
+  icon?: React.ReactNode;
+}
+
+function detectAutocomplete(value: string, caret: number): AutocompleteState {
+  const before = value.slice(0, caret);
+  const mentionMatch = before.match(/(?:^|\s)@([a-zA-Z0-9_.\- ]{0,24})$/);
+  if (mentionMatch) {
+    const query = mentionMatch[1];
+    if (!query.includes('  ')) {
+      return {
+        kind: 'mention',
+        query,
+        start: caret - query.length - 1,
+        end: caret,
+      };
+    }
+  }
+  const emojiMatch = before.match(/(?:^|\s):([a-zA-Z0-9_]{2,24})$/);
+  if (emojiMatch) {
+    const query = emojiMatch[1];
+    return {
+      kind: 'emoji',
+      query,
+      start: caret - query.length - 1,
+      end: caret,
+    };
+  }
+  return null;
+}
+
 export const MessageComposer: React.FC = () => {
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [draft, setDraft] = useState('');
+  const [caretPos, setCaretPos] = useState(0);
+  const [acIndex, setAcIndex] = useState(0);
+  const [acDismissed, setAcDismissed] = useState(false);
   const [emoteOpen, setEmoteOpen] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [preview, setPreview] = useState<LinkPreview | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<{ src: string; filename: string } | null>(
+    null,
+  );
 
   const activeGroupId = useChatStore((s) => s.activeGroupId);
   const activeChannelId = useChatStore((s) => s.activeChannelId);
+  const localPeerId = useChatStore((s) => s.identity?.peer_id ?? null);
   const channelsByGroup = useChatStore((s) => s.channelsByGroup);
   const membersByGroup = useChatStore((s) => s.membersByGroup);
   const emotesByGroup = useChatStore((s) => s.emotesByGroup);
+  const messagesByChannel = useChatStore((s) => s.messagesByChannel);
   const typingByChannel = useChatStore((s) => s.typingByChannel);
   const replyToMessage = useChatStore((s) => s.replyToMessage);
   const pendingAttachments = useChatStore((s) => s.pendingAttachments);
+  const attachmentPreviewUrls = useChatStore((s) => s.attachmentPreviewUrls);
 
   const sendMessage = useChatStore((s) => s.sendMessage);
   const setReplyToMessage = useChatStore((s) => s.setReplyToMessage);
+  const setEditingMessageId = useChatStore((s) => s.setEditingMessageId);
   const stageAttachmentPaths = useChatStore((s) => s.stageAttachmentPaths);
+  const stageAttachmentFiles = useChatStore((s) => s.stageAttachmentFiles);
   const removePendingAttachment = useChatStore((s) => s.removePendingAttachment);
 
   const channel = activeGroupId
     ? (channelsByGroup[activeGroupId] ?? []).find((c) => c.id === activeChannelId)
     : undefined;
-  const members = activeGroupId ? (membersByGroup[activeGroupId] ?? []) : [];
-  const customEmotes = activeGroupId ? (emotesByGroup[activeGroupId] ?? []) : [];
+  const members = useMemo(
+    () => (activeGroupId ? (membersByGroup[activeGroupId] ?? []).filter((m) => !m.revoked) : []),
+    [activeGroupId, membersByGroup],
+  );
+  const customEmotes = useMemo(
+    () => (activeGroupId ? (emotesByGroup[activeGroupId] ?? []) : []),
+    [activeGroupId, emotesByGroup],
+  );
   const typingPeers = activeChannelId ? (typingByChannel[activeChannelId] ?? []) : [];
+
+  const autocomplete = useMemo(
+    () => (acDismissed ? null : detectAutocomplete(draft, caretPos)),
+    [draft, caretPos, acDismissed],
+  );
+
+  const acItems = useMemo<AutocompleteItem[]>(() => {
+    if (!autocomplete) return [];
+    const q = autocomplete.query.trim().toLowerCase();
+    if (autocomplete.kind === 'mention') {
+      return members
+        .filter((m) => !q || m.profile.display_name.toLowerCase().includes(q))
+        .slice(0, 6)
+        .map((m) => ({
+          id: m.peer_id,
+          label: m.profile.display_name,
+          sublabel: m.role !== 'Member' ? m.role : undefined,
+          insertText: `@${m.profile.display_name} `,
+          icon: <Avatar name={m.profile.display_name} size="xs" status={m.profile.status} />,
+        }));
+    }
+    const standard = STANDARD_EMOJI_SHORTCODES.filter((item) => item.name.includes(q)).map(
+      (item) => ({
+        id: `u-${item.name}`,
+        label: `:${item.name}:`,
+        insertText: `${item.emoji} `,
+        icon: <span className="chat-ac-emoji">{item.emoji}</span>,
+      }),
+    );
+    const custom = customEmotes
+      .filter((e) => e.name.toLowerCase().includes(q))
+      .map((e) => ({
+        id: `c-${e.id}`,
+        label: `:${e.name}:`,
+        sublabel: 'Group',
+        insertText: `:${e.name}: `,
+        icon: <span className="chat-ac-emoji">✨</span>,
+      }));
+    return [...custom, ...standard].slice(0, 7);
+  }, [autocomplete, members, customEmotes]);
+
+  const applyAutocomplete = (item: AutocompleteItem) => {
+    if (!autocomplete) return;
+    const before = draft.slice(0, autocomplete.start);
+    const after = draft.slice(autocomplete.end);
+    const next = `${before}${item.insertText}${after}`;
+    const nextCaret = before.length + item.insertText.length;
+    setDraft(next);
+    setCaretPos(nextCaret);
+    setAcIndex(0);
+    setAcDismissed(false);
+    window.setTimeout(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+      }
+    }, 0);
+  };
 
   const detectedUrl = useMemo(() => {
     const match = draft.match(URL_REGEX);
@@ -87,9 +207,48 @@ export const MessageComposer: React.FC = () => {
     setDragOver(false);
     const files = Array.from(e.dataTransfer.files);
     if (files.length === 0) return;
-    // Prioritise .mp4/.mov/.webm instant-replay clips alongside standard BLAKE3 attachments.
-    const ordered = files.map((f) => f.name);
-    void stageAttachmentPaths(ordered);
+    if (typeof FileReader !== 'undefined') {
+      void stageAttachmentFiles(files);
+    } else {
+      void stageAttachmentPaths(files.map((f) => f.name));
+    }
+  };
+
+  const onPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const allowedRaster = new Set([
+      'image/png',
+      'image/jpeg',
+      'image/webp',
+      'image/gif',
+      'image/avif',
+    ]);
+    const imageFiles: File[] = [];
+    let sawSvg = false;
+    for (const item of items) {
+      if (item.kind !== 'file') continue;
+      const mime = item.type.toLowerCase();
+      if (mime === 'image/svg+xml') {
+        sawSvg = true;
+        continue;
+      }
+      if (allowedRaster.has(mime)) {
+        const file = item.getAsFile();
+        if (file) imageFiles.push(file);
+      }
+    }
+    if (sawSvg && imageFiles.length === 0) {
+      e.preventDefault();
+      toast.error('SVG images cannot be pasted for security reasons.');
+      return;
+    }
+    if (imageFiles.length > 0) {
+      e.preventDefault();
+      if (sawSvg) {
+        toast.error('Skipped pasted SVG image for security reasons.');
+      }
+      void stageAttachmentFiles(imageFiles);
+    }
   };
 
   return (
@@ -179,9 +338,28 @@ export const MessageComposer: React.FC = () => {
           {pendingAttachments.map((att) => {
             const isReplayClip =
               att.mime_type === 'video/mp4' || att.filename.toLowerCase().endsWith('.mp4');
+            const previewUrl = attachmentPreviewUrls[att.blob_hash];
+            const isRaster =
+              /^image\/(?:png|jpeg|webp|gif|avif)$/i.test(att.mime_type) &&
+              isSafeRasterMediaUrl(previewUrl);
             return (
               <div key={att.blob_hash} className="chat-pending-chip">
-                {isReplayClip && <Film size={12} aria-label="Replay clip" />}
+                {isRaster && previewUrl ? (
+                  <button
+                    type="button"
+                    className="chat-pending-thumb-btn"
+                    aria-label={`Preview ${att.filename}`}
+                    onClick={() => setLightboxImage({ src: previewUrl, filename: att.filename })}
+                  >
+                    <img
+                      src={previewUrl}
+                      alt={att.filename}
+                      className="chat-pending-thumb-img"
+                    />
+                  </button>
+                ) : isReplayClip ? (
+                  <Film size={12} aria-label="Replay clip" />
+                ) : null}
                 <span>{att.filename}</span>
                 <button
                   type="button"
@@ -198,6 +376,35 @@ export const MessageComposer: React.FC = () => {
       )}
 
       <div className="chat-composer-box">
+        {acItems.length > 0 && (
+          <div
+            className="panel chat-autocomplete-popup"
+            role="listbox"
+            aria-label={autocomplete?.kind === 'mention' ? 'Mention suggestions' : 'Emoji suggestions'}
+          >
+            {acItems.map((item, idx) => (
+              <button
+                key={item.id}
+                type="button"
+                role="option"
+                aria-selected={idx === acIndex}
+                className={`chat-autocomplete-item${idx === acIndex ? ' is-active' : ''}`}
+                onMouseEnter={() => setAcIndex(idx)}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  applyAutocomplete(item);
+                }}
+              >
+                {item.icon}
+                <span className="chat-autocomplete-label">{item.label}</span>
+                {item.sublabel && (
+                  <span className="chat-autocomplete-sub muted">{item.sublabel}</span>
+                )}
+              </button>
+            ))}
+          </div>
+        )}
+
         <button
           type="button"
           className="icon-button chat-attach-btn"
@@ -209,6 +416,7 @@ export const MessageComposer: React.FC = () => {
         </button>
 
         <textarea
+          ref={textareaRef}
           className="chat-composer-input"
           aria-label={channel ? `Message #${channel.name}` : 'Message composer'}
           placeholder={channel ? `Message #${channel.name}` : 'Select a channel'}
@@ -216,8 +424,52 @@ export const MessageComposer: React.FC = () => {
           spellCheck={true}
           disabled={!channel}
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onPaste={onPaste}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            setCaretPos(e.target.selectionStart ?? e.target.value.length);
+            setAcIndex(0);
+            setAcDismissed(false);
+          }}
+          onSelect={(e) => {
+            setCaretPos(e.currentTarget.selectionStart ?? draft.length);
+          }}
           onKeyDown={(e) => {
+            if (acItems.length > 0) {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setAcIndex((i) => (i + 1) % acItems.length);
+                return;
+              }
+              if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setAcIndex((i) => (i - 1 + acItems.length) % acItems.length);
+                return;
+              }
+              if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+                e.preventDefault();
+                applyAutocomplete(acItems[acIndex] ?? acItems[0]);
+                return;
+              }
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                setAcDismissed(true);
+                return;
+              }
+            }
+
+            if (e.key === 'ArrowUp' && draft.length === 0 && activeChannelId && localPeerId) {
+              const msgs = messagesByChannel[activeChannelId] ?? [];
+              for (let i = msgs.length - 1; i >= 0; i -= 1) {
+                if (msgs[i].author_id === localPeerId && !msgs[i].deleted) {
+                  e.preventDefault();
+                  setEditingMessageId(msgs[i].id);
+                  return;
+                }
+              }
+            }
+
             if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault();
               void submit();
@@ -257,6 +509,12 @@ export const MessageComposer: React.FC = () => {
           </div>
         )}
       </div>
+
+      <ImageLightbox
+        src={lightboxImage?.src ?? null}
+        filename={lightboxImage?.filename}
+        onClose={() => setLightboxImage(null)}
+      />
     </div>
   );
 };

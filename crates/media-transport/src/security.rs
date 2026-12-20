@@ -95,6 +95,17 @@ impl PeerAccessControl {
         self.allowed.read().contains(peer_id)
     }
 
+    /// Atomically replaces the entire allowlist with `peers` (dropping any previously allowed or
+    /// revoked peers not present in the new active set).
+    pub fn replace_allowed<I>(&self, peers: I)
+    where
+        I: IntoIterator<Item = PeerId>,
+    {
+        let mut allowed = self.allowed.write();
+        allowed.clear();
+        allowed.extend(peers);
+    }
+
     /// Returns the number of peers currently in the allowlist.
     #[must_use]
     pub fn allowed_count(&self) -> usize {
@@ -194,6 +205,16 @@ impl MediaEpochCipher {
         if let Some(mut key) = self.keys.write().remove(&epoch_id) {
             key.fill(0);
         }
+    }
+
+    /// Zeroizes and removes all installed epoch keys and resets the active epoch ID to `0`.
+    pub fn clear_all_keys(&self) {
+        let mut keys = self.keys.write();
+        for key in keys.values_mut() {
+            key.fill(0);
+        }
+        keys.clear();
+        self.active_epoch_id.store(0, Ordering::Release);
     }
 
     /// Returns `true` if `data` begins with the given 4-byte envelope magic.
@@ -352,7 +373,9 @@ fn parse_envelope_epoch(magic: [u8; 4], sealed: &[u8]) -> Result<u32, MediaTrans
             "invalid or truncated media AEAD envelope".into(),
         ));
     }
-    Ok(u32::from_le_bytes(sealed[5..9].try_into().unwrap()))
+    Ok(u32::from_le_bytes([
+        sealed[5], sealed[6], sealed[7], sealed[8],
+    ]))
 }
 
 fn push_sender_aad(out: &mut Vec<u8>, domain: &[u8], epoch_id: u32, sender_peer_id: &PeerId) {

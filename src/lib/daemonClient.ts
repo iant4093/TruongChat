@@ -520,6 +520,7 @@ class MockDaemon {
 
     if ('UploadBlob' in request) {
       const { file_path, mime_type } = request.UploadBlob;
+      void request.UploadBlob.group_id;
       const filename = file_path.split(/[\\/]/).pop() || 'attachment.bin';
       const blob_hash = `${Date.now().toString(16).padStart(16, '0')}${'a7'.repeat(24)}`.slice(0, 64);
       const attachment: AttachmentMeta = {

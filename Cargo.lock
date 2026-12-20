@@ -7551,6 +7551,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "bytes",
+ "iroh",
  "parking_lot",
  "rand 0.10.5",
  "serde",

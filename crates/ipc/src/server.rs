@@ -3,11 +3,13 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use interprocess::local_socket::ListenerOptions;
 use interprocess::local_socket::tokio::prelude::*;
 use interprocess::local_socket::tokio::{Listener, Stream};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, watch};
+use tokio::task::JoinSet;
 use truongchat_protocol::{
     DaemonEvent, DaemonRequest, DaemonResponse, IpcResponseFrame, IpcWireMessage,
 };
@@ -16,6 +18,8 @@ use crate::{IpcEndpoint, IpcError, read_frame, write_frame};
 
 const EVENT_BROADCAST_CAPACITY: usize = 512;
 const CLIENT_OUTBOUND_CAPACITY: usize = 256;
+const MAX_CONCURRENT_IPC_CLIENTS: usize = 32;
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Local IPC server that accepts multiple UI/tray clients, dispatches concurrent RPC requests,
 /// and fans out asynchronous [`DaemonEvent`] push frames.
@@ -107,8 +111,11 @@ impl IpcServer {
         let events = self.events.clone();
         let listener = self.listener;
         let cleanup_path = self.cleanup_path.clone();
+        let client_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CLIENTS));
+        let mut client_tasks: JoinSet<()> = JoinSet::new();
 
         loop {
+            while client_tasks.try_join_next().is_some() {}
             if *shutdown.borrow() {
                 break;
             }
@@ -121,10 +128,19 @@ impl IpcServer {
                 accepted = listener.accept() => {
                     match accepted {
                         Ok(stream) => {
+                            let Ok(permit) = Arc::clone(&client_permits).try_acquire_owned() else {
+                                tracing::warn!(
+                                    max_clients = MAX_CONCURRENT_IPC_CLIENTS,
+                                    "IPC client limit reached; dropping excess connection"
+                                );
+                                drop(stream);
+                                continue;
+                            };
                             let h = Arc::clone(&handler);
                             let event_rx = events.subscribe();
                             let client_shutdown = shutdown.clone();
-                            tokio::spawn(async move {
+                            client_tasks.spawn(async move {
+                                let _permit = permit;
                                 handle_client(stream, h, event_rx, client_shutdown).await;
                             });
                         }
@@ -137,6 +153,15 @@ impl IpcServer {
         }
 
         drop(listener);
+        if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
+            while client_tasks.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            client_tasks.abort_all();
+            while client_tasks.join_next().await.is_some() {}
+        }
         if let Some(path) = cleanup_path {
             let _ = std::fs::remove_file(path);
         }
@@ -195,7 +220,9 @@ async fn handle_client<F, Fut>(
     });
 
     let mut reader = stream.as_ref();
+    let mut rpc_tasks: JoinSet<()> = JoinSet::new();
     loop {
+        while rpc_tasks.try_join_next().is_some() {}
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
@@ -207,7 +234,7 @@ async fn handle_client<F, Fut>(
                     Ok(Some(IpcWireMessage::Request(req_frame))) => {
                         let h = Arc::clone(&handler);
                         let tx = out_tx.clone();
-                        tokio::spawn(async move {
+                        rpc_tasks.spawn(async move {
                             let response = h(req_frame.request).await;
                             let _ = tx
                                 .send(IpcWireMessage::Response(IpcResponseFrame {
@@ -230,8 +257,18 @@ async fn handle_client<F, Fut>(
         }
     }
 
+    if tokio::time::timeout(Duration::from_millis(100), async {
+        while rpc_tasks.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        rpc_tasks.abort_all();
+        while rpc_tasks.join_next().await.is_some() {}
+    }
     drop(out_tx);
     event_task.abort();
+    let _ = event_task.await;
     let _ = writer_task.await;
 }
 
@@ -324,6 +361,69 @@ mod tests {
         client.close();
         let _ = shutdown_tx.send(true);
         let _ = server_task.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ipc_server_caps_concurrent_clients_and_shuts_down_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "tc-ipc-cap-{}-{}",
+            std::process::id(),
+            MAX_CONCURRENT_IPC_CLIENTS
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let endpoint = IpcEndpoint::for_dir(&dir);
+        let server = IpcServer::bind(endpoint.clone()).expect("bind ipc server");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let server_task = tokio::spawn(server.serve(
+            |req| async move {
+                match req {
+                    DaemonRequest::Ping => DaemonResponse::Pong {
+                        protocol_version: 1,
+                        timestamp_ms: 0,
+                    },
+                    _ => DaemonResponse::Ack,
+                }
+            },
+            shutdown_rx,
+        ));
+
+        let mut clients = Vec::with_capacity(MAX_CONCURRENT_IPC_CLIENTS);
+        for _ in 0..MAX_CONCURRENT_IPC_CLIENTS {
+            let client = IpcClient::connect(endpoint.clone())
+                .await
+                .expect("connect within cap");
+            assert!(matches!(
+                client.request(DaemonRequest::Ping).await,
+                Ok(DaemonResponse::Pong { .. })
+            ));
+            clients.push(client);
+        }
+
+        // The 33rd client may connect at socket level and then be dropped by the server cap.
+        if let Ok(overflow) = IpcClient::connect(endpoint.clone()).await {
+            let res = tokio::time::timeout(
+                Duration::from_millis(500),
+                overflow.request(DaemonRequest::Ping),
+            )
+            .await;
+            assert!(
+                !matches!(res, Ok(Ok(DaemonResponse::Pong { .. }))),
+                "overflow IPC client must not be served past MAX_CONCURRENT_IPC_CLIENTS"
+            );
+            overflow.close();
+        }
+
+        for c in clients {
+            c.close();
+        }
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("ipc clean shutdown timeout")
+            .expect("server join")
+            .expect("server ok");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1013,6 +1013,9 @@ CREATE TABLE IF NOT EXISTS channels (
     archived INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE INDEX IF NOT EXISTS idx_channels_group_pos
+    ON channels (group_id, position ASC, id ASC);
+
 CREATE TABLE IF NOT EXISTS members (
     group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
     peer_id TEXT NOT NULL,
@@ -1025,6 +1028,9 @@ CREATE TABLE IF NOT EXISTS members (
     devices_json TEXT NOT NULL,
     PRIMARY KEY (group_id, peer_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_members_peer_revoked
+    ON members (peer_id, revoked);
 
 CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY,
@@ -1068,6 +1074,9 @@ CREATE TABLE IF NOT EXISTS emotes (
     created_at_ms INTEGER NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_emotes_group_name
+    ON emotes (group_id, name ASC, id ASC);
+
 CREATE TABLE IF NOT EXISTS pinned_messages (
     group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
     channel_id TEXT NOT NULL,
@@ -1075,6 +1084,9 @@ CREATE TABLE IF NOT EXISTS pinned_messages (
     pinned_at_ms INTEGER NOT NULL,
     PRIMARY KEY (group_id, message_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_pinned_messages_lookup
+    ON pinned_messages (group_id, channel_id, pinned_at_ms DESC);
 
 CREATE TABLE IF NOT EXISTS epoch_keys (
     group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
@@ -1316,11 +1328,15 @@ fn load_reactions_for_messages(
 }
 
 fn sanitize_fts_query(raw: &str) -> String {
-    let terms: Vec<String> = raw
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| c != '\0' && !c.is_control())
+        .collect();
+    let terms: Vec<String> = cleaned
         .split_whitespace()
-        .map(|tok| tok.replace('"', "\"\""))
-        .filter(|tok| !tok.is_empty())
-        .map(|tok| format!("\"{tok}\""))
+        // Drop bare FTS5 operators/punctuation tokens while preserving words, numbers, CJK, and emoji.
+        .filter(|tok| tok.chars().any(|c| c.is_alphanumeric() || !c.is_ascii()))
+        .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
         .collect();
     terms.join(" ")
 }
@@ -1340,5 +1356,137 @@ fn str_to_role(s: &str) -> MemberRole {
         "admin" => MemberRole::Admin,
         "moderator" => MemberRole::Moderator,
         _ => MemberRole::Member,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_group(id: &str) -> GroupSummary {
+        GroupSummary {
+            id: GroupId::new(id),
+            name: "FTS Test".into(),
+            description: None,
+            icon_blob: None,
+            current_epoch: EpochId::INITIAL,
+            member_count: 1,
+            unread_count: 0,
+            mention_count: 0,
+            created_at_ms: 1,
+        }
+    }
+
+    fn sample_msg(id: &str, group_id: &str, channel_id: &str, content: &str) -> ChatMessage {
+        ChatMessage {
+            id: MessageId::new(id),
+            group_id: GroupId::new(group_id),
+            channel_id: ChannelId::new(channel_id),
+            author_id: PeerId("peer-1".into()),
+            timestamp_ms: 100,
+            content: content.into(),
+            edited_at_ms: None,
+            deleted: false,
+            reply_to: None,
+            attachments: Vec::new(),
+            link_preview: None,
+            reactions: Vec::new(),
+            pinned: false,
+        }
+    }
+
+    #[test]
+    fn hostile_fts5_queries_never_error() {
+        let db = StateDb::open_in_memory().expect("open in-memory db");
+        let gid = GroupId::new("g1");
+        let cid = ChannelId::new("c1");
+        db.upsert_group(&sample_group("g1")).expect("upsert group");
+        db.upsert_message(&sample_msg("m1", "g1", "c1", "hello world foobar test"))
+            .expect("upsert msg 1");
+        db.upsert_message(&sample_msg("m2", "g1", "c1", "fire 🔥 rocket launch"))
+            .expect("upsert msg 2");
+
+        let hostile_queries = [
+            "",
+            "   ",
+            "\"",
+            "\"\"",
+            "\"\"\"",
+            "\"hello",
+            "hello\"",
+            "AND",
+            "OR",
+            "NOT",
+            "NEAR/3",
+            "*",
+            "foo*bar",
+            "(test",
+            "test)",
+            "-",
+            "-foo",
+            "+hello",
+            "^start",
+            "content:hello",
+            "\"\" OR \"\"",
+            "hello\0world",
+            "hello\r\nworld",
+            "(()))***---",
+        ];
+
+        for q in hostile_queries {
+            let res = db.search_messages(&gid, Some(&cid), q, 20);
+            assert!(res.is_ok(), "FTS5 query {q:?} must never fail: {res:?}");
+        }
+
+        // Valid words and emoji still match as expected.
+        assert_eq!(
+            db.search_messages(&gid, Some(&cid), "hello", 10)
+                .expect("hello search")
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.search_messages(&gid, Some(&cid), "\"hello", 10)
+                .expect("unmatched quote hello search")
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.search_messages(&gid, Some(&cid), "test", 10)
+                .expect("test search")
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.search_messages(&gid, Some(&cid), "fire", 10)
+                .expect("fire search")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn schema_creates_hot_path_indexes() {
+        let db = StateDb::open_in_memory().expect("open db");
+        let conn = db.conn.lock();
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+            .expect("query indexes");
+        let names: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .expect("map indexes")
+            .collect::<Result<_, _>>()
+            .expect("collect indexes");
+        for expected in [
+            "idx_channels_group_pos",
+            "idx_members_peer_revoked",
+            "idx_emotes_group_name",
+            "idx_pinned_messages_lookup",
+        ] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "missing expected index {expected}; found {names:?}"
+            );
+        }
     }
 }

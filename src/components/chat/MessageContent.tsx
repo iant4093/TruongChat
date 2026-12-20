@@ -102,8 +102,12 @@ export const MessageContent: React.FC<{
   content: string;
   customEmotes: CustomEmote[];
   linkPreview: LinkPreview | null;
-}> = React.memo(({ content, customEmotes, linkPreview }) => {
-  const blocks = React.useMemo(() => parseMarkdown(content), [content]);
+  mentionNames?: readonly string[];
+}> = React.memo(({ content, customEmotes, linkPreview, mentionNames }) => {
+  const blocks = React.useMemo(
+    () => parseMarkdown(content, mentionNames),
+    [content, mentionNames],
+  );
 
   return (
     <div className="chat-message-content selectable">

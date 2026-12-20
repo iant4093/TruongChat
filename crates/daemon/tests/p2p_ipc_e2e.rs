@@ -316,6 +316,7 @@ async fn p2p_daemon_disk_blobs_and_svg_media_guard_e2e() {
         .request(DaemonRequest::UploadBlob {
             file_path: svg_path.to_string_lossy().into_owned(),
             mime_type: "image/svg+xml".into(),
+            group_id: None,
         })
         .await
         .expect("UploadBlob RPC");
@@ -332,6 +333,7 @@ async fn p2p_daemon_disk_blobs_and_svg_media_guard_e2e() {
         .request(DaemonRequest::UploadBlob {
             file_path: txt_path.to_string_lossy().into_owned(),
             mime_type: "text/plain".into(),
+            group_id: None,
         })
         .await
         .expect("UploadBlob txt RPC")

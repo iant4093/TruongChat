@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
-use truongchat_media_transport::RelayTreeController;
+use truongchat_media_transport::{
+    IrohMediaTransport, MediaEpochCipher, PeerAccessControl, RelayTreeController,
+};
 use truongchat_protocol::{
     CaptureSourceInfo, ChannelId, DaemonEvent, GroupId, PeerId, RelayTelemetry, RelayTreeSnapshot,
     ScreenShareConfig, StreamQualityRung, StreamStatsSnapshot, VideoCodec, ViewerCodecCapabilities,
@@ -50,10 +52,15 @@ struct ViewerWatchSession {
     stats: StreamStatsSnapshot,
 }
 
-/// Manages active screen-share broadcasting and stream-watching state for a daemon backend.
+/// Manages active screen-share broadcasting, stream-watching state, and defense-in-depth
+/// `/truongchat/media/1` security (`PeerAccessControl` + `MediaEpochCipher`) for a daemon backend.
 pub struct VideoSessionManager {
     active_share: Mutex<Option<ActiveShareSession>>,
     viewer_watch: Mutex<Option<ViewerWatchSession>>,
+    access_control: Arc<PeerAccessControl>,
+    media_cipher: Arc<MediaEpochCipher>,
+    media_transport: Mutex<Option<Arc<IrohMediaTransport>>>,
+    security_group: Mutex<Option<GroupId>>,
 }
 
 impl Default for VideoSessionManager {
@@ -68,7 +75,79 @@ impl VideoSessionManager {
         Self {
             active_share: Mutex::new(None),
             viewer_watch: Mutex::new(None),
+            // Fail-closed: strict allowlist and mandatory AEAD media encryption by default.
+            access_control: Arc::new(PeerAccessControl::strict()),
+            media_cipher: Arc::new(MediaEpochCipher::new(true)),
+            media_transport: Mutex::new(None),
+            security_group: Mutex::new(None),
         }
+    }
+
+    /// Returns the shared fail-closed [`PeerAccessControl`] gating `/truongchat/media/1`.
+    #[must_use]
+    pub fn access_control(&self) -> Arc<PeerAccessControl> {
+        Arc::clone(&self.access_control)
+    }
+
+    /// Returns the shared [`MediaEpochCipher`] enforcing ChaCha20-Poly1305 AEAD on media frames.
+    #[must_use]
+    pub fn media_cipher(&self) -> Arc<MediaEpochCipher> {
+        Arc::clone(&self.media_cipher)
+    }
+
+    /// Attaches a live [`IrohMediaTransport`] so peer revocations immediately terminate its
+    /// cached QUIC connection and reset any active outbound GoP streams.
+    pub fn attach_media_transport(&self, transport: Arc<IrohMediaTransport>) {
+        transport.enable_strict_allowlist();
+        transport.set_require_encryption(true);
+        *self.media_transport.lock() = Some(transport);
+    }
+
+    /// Atomically syncs the media allowlist and epoch AEAD cipher with `group_id`'s active
+    /// non-revoked members and current epoch key.
+    pub fn sync_group_media_security<I>(
+        &self,
+        group_id: &GroupId,
+        epoch_id: u32,
+        epoch_key: [u8; 32],
+        allowed_peers: I,
+    ) where
+        I: IntoIterator<Item = PeerId>,
+    {
+        self.access_control.set_enforced(true);
+        self.access_control.replace_allowed(allowed_peers);
+        self.media_cipher.set_require_encryption(true);
+        self.media_cipher.rotate_to_epoch(epoch_id, epoch_key);
+        *self.security_group.lock() = Some(group_id.clone());
+    }
+
+    /// Rotates the media AEAD cipher strictly to `new_epoch_id`, zeroizing all prior epoch keys
+    /// so kicked/revoked members lose media decrypt/inject capability immediately.
+    pub fn rotate_media_epoch(&self, new_epoch_id: u32, new_key: [u8; 32]) {
+        self.media_cipher.rotate_to_epoch(new_epoch_id, new_key);
+    }
+
+    /// Immediately revokes `peer_id` from the media allowlist and closes any active QUIC media
+    /// connection / GoP stream on an attached [`IrohMediaTransport`].
+    pub async fn revoke_media_peer(&self, peer_id: &PeerId) {
+        self.access_control.revoke_peer(peer_id);
+        let transport = self.media_transport.lock().clone();
+        if let Some(t) = transport {
+            t.revoke_peer(peer_id).await;
+        }
+    }
+
+    /// Returns the `GroupId` currently bound to the media security handles, if any.
+    #[must_use]
+    pub fn security_group(&self) -> Option<GroupId> {
+        self.security_group.lock().clone()
+    }
+
+    /// Clears the media allowlist and zeroizes all installed epoch keys (e.g. on leaving voice).
+    pub fn clear_media_security(&self) {
+        self.access_control.replace_allowed(std::iter::empty());
+        self.media_cipher.clear_all_keys();
+        *self.security_group.lock() = None;
     }
 
     /// Safely enumerates OS displays, windows, and apps without panicking when Screen Recording
@@ -363,10 +442,11 @@ impl VideoSessionManager {
             .map(|w| w.relay_tree.snapshot())
     }
 
-    /// Stops all active sharing and watching sessions cleanly.
+    /// Stops all active sharing and watching sessions cleanly and zeroizes media keys.
     pub fn shutdown(&self) {
         self.stop_share();
         let _ = self.viewer_watch.lock().take();
+        self.clear_media_security();
     }
 }
 

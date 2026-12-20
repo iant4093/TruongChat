@@ -41,7 +41,11 @@ export function isSafeHttpUrl(raw: string): boolean {
   }
 }
 
-export function parseInline(input: string, depth = 0): InlineToken[] {
+export function parseInline(
+  input: string,
+  depth = 0,
+  mentionNames?: readonly string[],
+): InlineToken[] {
   if (depth > 4 || input.length === 0) {
     return input.length > 0 ? [{ type: 'text', value: input }] : [];
   }
@@ -86,7 +90,10 @@ export function parseInline(input: string, depth = 0): InlineToken[] {
     if (rest.startsWith('**')) {
       const end = rest.indexOf('**', 2);
       if (end > 2) {
-        tokens.push({ type: 'bold', children: parseInline(rest.slice(2, end), depth + 1) });
+        tokens.push({
+          type: 'bold',
+          children: parseInline(rest.slice(2, end), depth + 1, mentionNames),
+        });
         cursor += end + 2;
         continue;
       }
@@ -96,7 +103,10 @@ export function parseInline(input: string, depth = 0): InlineToken[] {
     if (rest.startsWith('~~')) {
       const end = rest.indexOf('~~', 2);
       if (end > 2) {
-        tokens.push({ type: 'strike', children: parseInline(rest.slice(2, end), depth + 1) });
+        tokens.push({
+          type: 'strike',
+          children: parseInline(rest.slice(2, end), depth + 1, mentionNames),
+        });
         cursor += end + 2;
         continue;
       }
@@ -106,7 +116,10 @@ export function parseInline(input: string, depth = 0): InlineToken[] {
     if (rest[0] === '*' && rest[1] && rest[1] !== ' ' && rest[1] !== '*') {
       const end = rest.indexOf('*', 1);
       if (end > 1 && rest[end - 1] !== ' ') {
-        tokens.push({ type: 'italic', children: parseInline(rest.slice(1, end), depth + 1) });
+        tokens.push({
+          type: 'italic',
+          children: parseInline(rest.slice(1, end), depth + 1, mentionNames),
+        });
         cursor += end + 1;
         continue;
       }
@@ -136,11 +149,28 @@ export function parseInline(input: string, depth = 0): InlineToken[] {
       }
     }
 
-    // @mention
+    // @mention (prefer known multi-word display names before falling back to single-token handle)
     if (
       rest[0] === '@' &&
       (cursor === 0 || /\s|\(/.test(input[cursor - 1]))
     ) {
+      if (mentionNames && mentionNames.length > 0) {
+        const lowerRest = rest.slice(1).toLowerCase();
+        let bestMatch = '';
+        for (const name of mentionNames) {
+          if (!name || name.length <= bestMatch.length) continue;
+          if (!lowerRest.startsWith(name.toLowerCase())) continue;
+          const after = rest[1 + name.length];
+          if (after === undefined || /[\s.,!?;:)\]]/.test(after)) {
+            bestMatch = rest.slice(0, 1 + name.length);
+          }
+        }
+        if (bestMatch) {
+          tokens.push({ type: 'mention', label: bestMatch });
+          cursor += bestMatch.length;
+          continue;
+        }
+      }
       const mentionMatch = rest.match(/^@([a-zA-Z0-9_.-]{1,24})/);
       if (mentionMatch) {
         tokens.push({ type: 'mention', label: mentionMatch[0] });
@@ -156,7 +186,10 @@ export function parseInline(input: string, depth = 0): InlineToken[] {
   return tokens;
 }
 
-export function parseMarkdown(input: string): BlockToken[] {
+export function parseMarkdown(
+  input: string,
+  mentionNames?: readonly string[],
+): BlockToken[] {
   const normalized = input.replace(/\r\n/g, '\n');
   const lines = normalized.split('\n');
   const blocks: BlockToken[] = [];
@@ -186,7 +219,7 @@ export function parseMarkdown(input: string): BlockToken[] {
         quoteLines.push(lines[i].trimStart().slice(2));
         i += 1;
       }
-      blocks.push({ type: 'blockquote', children: parseInline(quoteLines.join('\n')) });
+      blocks.push({ type: 'blockquote', children: parseInline(quoteLines.join('\n'), 0, mentionNames) });
       continue;
     }
 
@@ -194,7 +227,7 @@ export function parseMarkdown(input: string): BlockToken[] {
     if (/^[-*]\s+/.test(line.trimStart())) {
       const items: InlineToken[][] = [];
       while (i < lines.length && /^[-*]\s+/.test(lines[i].trimStart())) {
-        items.push(parseInline(lines[i].trimStart().replace(/^[-*]\s+/, '')));
+        items.push(parseInline(lines[i].trimStart().replace(/^[-*]\s+/, ''), 0, mentionNames));
         i += 1;
       }
       blocks.push({ type: 'list', items });
@@ -219,7 +252,7 @@ export function parseMarkdown(input: string): BlockToken[] {
       paraLines.push(lines[i]);
       i += 1;
     }
-    blocks.push({ type: 'paragraph', children: parseInline(paraLines.join('\n')) });
+    blocks.push({ type: 'paragraph', children: parseInline(paraLines.join('\n'), 0, mentionNames) });
   }
 
   return blocks;

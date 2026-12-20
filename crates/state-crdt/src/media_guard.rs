@@ -130,8 +130,8 @@ fn parse_png_dimensions(bytes: &[u8]) -> Result<(u32, u32), StateCrdtError> {
             "truncated or invalid PNG IHDR header".into(),
         ));
     }
-    let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
-    let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
     Ok((width, height))
 }
 
@@ -141,8 +141,8 @@ fn parse_gif_dimensions(bytes: &[u8]) -> Result<(u32, u32), StateCrdtError> {
             "truncated or invalid GIF header".into(),
         ));
     }
-    let width = u16::from_le_bytes(bytes[6..8].try_into().unwrap()) as u32;
-    let height = u16::from_le_bytes(bytes[8..10].try_into().unwrap()) as u32;
+    let width = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+    let height = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
     Ok((width, height))
 }
 
@@ -171,7 +171,7 @@ fn parse_webp_dimensions(bytes: &[u8]) -> Result<(u32, u32), StateCrdtError> {
                     "truncated or invalid WebP VP8L chunk".into(),
                 ));
             }
-            let bits = u32::from_le_bytes(bytes[21..25].try_into().unwrap());
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
             let width = (bits & 0x3FFF) + 1;
             let height = ((bits >> 14) & 0x3FFF) + 1;
             Ok((width, height))
@@ -187,8 +187,8 @@ fn parse_webp_dimensions(bytes: &[u8]) -> Result<(u32, u32), StateCrdtError> {
                     "invalid WebP VP8 frame start code".into(),
                 ));
             }
-            let width = (u16::from_le_bytes(bytes[26..28].try_into().unwrap()) & 0x3FFF) as u32;
-            let height = (u16::from_le_bytes(bytes[28..30].try_into().unwrap()) & 0x3FFF) as u32;
+            let width = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
+            let height = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
             Ok((width, height))
         }
         _ => Err(StateCrdtError::MediaGuard(

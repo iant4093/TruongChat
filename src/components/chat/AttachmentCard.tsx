@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import type { AttachmentMeta, BlobTransferProgress } from '../../types/ipc';
 import { formatBytes } from '../../lib/format';
+import { isSafeRasterMediaUrl } from './Avatar';
 
 function iconForMime(mime: string) {
   if (mime.startsWith('video/')) return <FileVideo size={18} />;
@@ -25,8 +26,10 @@ function iconForMime(mime: string) {
 export const AttachmentCard: React.FC<{
   attachment: AttachmentMeta;
   progress?: BlobTransferProgress;
+  previewUrl?: string | null;
+  onOpenImage?: (src: string, filename: string, blobHash: string) => void;
   onDownload: (blobHash: string, filename: string) => void;
-}> = React.memo(({ attachment, progress, onDownload }) => {
+}> = React.memo(({ attachment, progress, previewUrl, onOpenImage, onDownload }) => {
   const seeders = progress?.seeder_count ?? attachment.seeder_count;
   const totalBytes = progress?.total_bytes ?? attachment.size_bytes;
   const transferred = progress?.bytes_transferred ?? 0;
@@ -35,6 +38,9 @@ export const AttachmentCard: React.FC<{
   const isOffline = seeders === 0 || progress?.state === 'Unavailable';
   const isTransferring = progress?.state === 'Transferring';
   const isCompleted = progress?.state === 'Completed';
+  const isRasterImage =
+    /^image\/(?:png|jpeg|webp|gif|avif)$/i.test(attachment.mime_type) &&
+    isSafeRasterMediaUrl(previewUrl);
 
   const statusLabel = isCompleted
     ? 'Downloaded'
@@ -43,6 +49,41 @@ export const AttachmentCard: React.FC<{
       : isOffline
         ? 'Waiting for sender to come online'
         : 'Available';
+
+  if (isRasterImage && previewUrl) {
+    return (
+      <div className="chat-image-attachment">
+        <button
+          type="button"
+          className="chat-image-preview-btn"
+          aria-label={`Preview ${attachment.filename}`}
+          onClick={() => onOpenImage?.(previewUrl, attachment.filename, attachment.blob_hash)}
+        >
+          <img
+            src={previewUrl}
+            alt={attachment.filename}
+            className="chat-image-preview-img"
+            decoding="async"
+            loading="lazy"
+          />
+        </button>
+        <div className="chat-image-attachment-caption">
+          <span className="chat-attachment-name" title={attachment.filename}>
+            {attachment.filename}
+          </span>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label={`Download ${attachment.filename}`}
+            title="Download"
+            onClick={() => onDownload(attachment.blob_hash, attachment.filename)}
+          >
+            <Download size={13} />
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="chat-attachment-card">

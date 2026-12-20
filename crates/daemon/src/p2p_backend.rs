@@ -144,7 +144,7 @@ pub struct P2pDaemonBackend {
     service: Arc<TruongP2pService>,
     identity: LocalIdentity,
     voice: VoiceController,
-    video: VideoSessionManager,
+    video: Arc<VideoSessionManager>,
     data_dir: Option<PathBuf>,
     use_relays: bool,
     secret_store: Arc<dyn SecretStore>,
@@ -237,7 +237,7 @@ impl P2pDaemonBackend {
 
         let local_ssrc = derive_local_ssrc(&identity.peer_id());
         let voice = VoiceController::spawn(initial_voice_cfg, local_ssrc, 1);
-        let video = VideoSessionManager::new();
+        let video = Arc::new(VideoSessionManager::new());
 
         let service = {
             let mut attempt = 0u32;
@@ -284,10 +284,33 @@ impl P2pDaemonBackend {
 
         let mut svc_rx = service.subscribe_events();
         let ipc_tx = events.clone();
+        let fwd_service = Arc::clone(&service);
+        let fwd_video = Arc::clone(&video);
         let forwarder = tokio::spawn(async move {
             loop {
                 match svc_rx.recv().await {
                     Ok(evt) => {
+                        match &evt {
+                            DaemonEvent::EpochRotated { group_id, .. }
+                                if fwd_video.security_group().as_ref() == Some(group_id) =>
+                            {
+                                sync_media_security_for_group(&fwd_service, &fwd_video, group_id);
+                            }
+                            DaemonEvent::MemberUpdated { group_id, member }
+                                if fwd_video.security_group().as_ref() == Some(group_id) =>
+                            {
+                                if member.revoked {
+                                    fwd_video.revoke_media_peer(&member.peer_id).await;
+                                } else {
+                                    sync_media_security_for_group(
+                                        &fwd_service,
+                                        &fwd_video,
+                                        group_id,
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
                         let _ = ipc_tx.send(evt);
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -329,6 +352,11 @@ impl P2pDaemonBackend {
     /// Exposes the underlying [`TruongP2pService`] for diagnostics and multi-node tests.
     pub fn service(&self) -> &TruongP2pService {
         &self.service
+    }
+
+    /// Exposes the [`VideoSessionManager`] (including media allowlist and epoch AEAD cipher).
+    pub fn video_session(&self) -> &Arc<VideoSessionManager> {
+        &self.video
     }
 
     fn emit(&self, event: DaemonEvent) {
@@ -767,7 +795,10 @@ impl P2pDaemonBackend {
                 };
                 if left_voice.is_some() {
                     self.video.stop_share();
+                    self.video.clear_media_security();
                     self.voice.stop_voice_session();
+                } else if self.video.security_group().as_ref() == Some(&group_id) {
+                    self.video.clear_media_security();
                 }
                 if let Some(v) = left_voice {
                     self.emit(DaemonEvent::VoicePresenceChanged(VoicePresenceSnapshot {
@@ -844,6 +875,12 @@ impl P2pDaemonBackend {
                 .await
             {
                 Ok(()) => {
+                    // Immediately cut off the kicked peer on /truongchat/media/1 and rotate the
+                    // media AEAD cipher if this group is active in voice/screen share.
+                    self.video.revoke_media_peer(&target_peer).await;
+                    if self.video.security_group().as_ref() == Some(&group_id) {
+                        sync_media_security_for_group(&self.service, &self.video, &group_id);
+                    }
                     if let Ok(members) = self.service.list_members(&group_id)
                         && let Some(member) = members.into_iter().find(|m| m.peer_id == target_peer)
                     {
@@ -1064,6 +1101,7 @@ impl P2pDaemonBackend {
             DaemonRequest::UploadBlob {
                 file_path,
                 mime_type,
+                group_id,
             } => {
                 let path = Path::new(&file_path);
                 if !path.is_file() {
@@ -1077,12 +1115,31 @@ impl P2pDaemonBackend {
                     .and_then(|n| n.to_str())
                     .unwrap_or("attachment")
                     .to_owned();
-                let group_id = GroupId::new("local");
+                let target_group = match group_id {
+                    Some(gid) => {
+                        if gid.as_str().trim().is_empty() {
+                            return Self::err("invalid_group", "Group ID cannot be empty.");
+                        }
+                        gid
+                    }
+                    None => GroupId::new("local"),
+                };
                 self.active_transfers.fetch_add(1, Ordering::SeqCst);
-                let res = self.service.upload_blob(&group_id, path, &mime_type).await;
+                let res = self
+                    .service
+                    .upload_blob(&target_group, path, &mime_type)
+                    .await;
                 self.active_transfers.fetch_sub(1, Ordering::SeqCst);
                 match res {
                     Ok(meta) => {
+                        if target_group.as_str() != "local" {
+                            self.runtime
+                                .lock()
+                                .group_blob_hashes
+                                .entry(target_group)
+                                .or_default()
+                                .insert(meta.blob_hash.clone());
+                        }
                         self.emit(DaemonEvent::BlobProgress(BlobTransferProgress {
                             blob_hash: meta.blob_hash.clone(),
                             filename,
@@ -1198,6 +1255,7 @@ impl P2pDaemonBackend {
                     .map(|g| g.current_epoch.value() as u32)
                     .unwrap_or(1);
                 self.voice.start_voice_session(epoch_id);
+                sync_media_security_for_group(&self.service, &self.video, &group_id);
                 let join_clips: Vec<SoundboardClip> = {
                     let mut rt = self.runtime.lock();
                     rt.voice = Some(ActiveVoiceState {
@@ -1215,9 +1273,9 @@ impl P2pDaemonBackend {
                         .map(|clips| clips.iter().filter(|c| c.is_join_sound).cloned().collect())
                         .unwrap_or_default()
                 };
-                let snap = self
-                    .build_local_voice_snapshot(&group_id)
-                    .expect("voice state just set");
+                let Some(snap) = self.build_local_voice_snapshot(&group_id) else {
+                    return Self::err("internal_error", "Failed to build voice snapshot");
+                };
                 self.emit(DaemonEvent::VoicePresenceChanged(snap.clone()));
                 for clip in &join_clips {
                     self.trigger_soundboard_clip(&group_id, clip);
@@ -1226,6 +1284,7 @@ impl P2pDaemonBackend {
             }
             DaemonRequest::LeaveVoiceChannel => {
                 self.video.stop_share();
+                self.video.clear_media_security();
                 self.voice.stop_voice_session();
                 let prev = self.runtime.lock().voice.take();
                 if let Some(v) = prev {
@@ -1315,6 +1374,7 @@ impl P2pDaemonBackend {
                     preferred_codec: VideoCodec::Hevc,
                     hdr_to_sdr: false,
                 };
+                sync_media_security_for_group(&self.service, &self.video, &group_id);
                 let streamer = self.identity.peer_id();
                 let _ = self.video.start_share(
                     streamer,
@@ -1402,6 +1462,7 @@ impl P2pDaemonBackend {
                     v.screen_resolution = Some("3840x2160".to_owned());
                     rt.loopback_ws_handle.clone()
                 };
+                sync_media_security_for_group(&self.service, &self.video, &group_id);
                 let streamer = self.identity.peer_id();
                 let _ = self.video.start_share(
                     streamer,
@@ -1801,6 +1862,38 @@ impl DaemonBackend for P2pDaemonBackend {
                 handle.abort();
             }
         })
+    }
+}
+
+fn sync_media_security_for_group(
+    service: &TruongP2pService,
+    video: &VideoSessionManager,
+    group_id: &GroupId,
+) {
+    let active_members: Vec<PeerId> = service
+        .list_members(group_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|m| !m.revoked)
+        .map(|m| m.peer_id)
+        .collect();
+    match service.state().current_epoch_key(group_id) {
+        Ok(Some((epoch_id, epoch_key))) => {
+            video.sync_group_media_security(
+                group_id,
+                epoch_id.value() as u32,
+                *epoch_key.as_bytes(),
+                active_members,
+            );
+        }
+        Ok(None) => {
+            tracing::warn!(group = %group_id, "no epoch key found for group; failing closed on media security");
+            video.clear_media_security();
+        }
+        Err(err) => {
+            tracing::warn!(group = %group_id, error = %err, "failed to load group epoch key; failing closed on media security");
+            video.clear_media_security();
+        }
     }
 }
 

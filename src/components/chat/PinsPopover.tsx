@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { Pin, X } from 'lucide-react';
 import { useChatStore } from '../../store/useChatStore';
+import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { formatRelativeTime } from '../../lib/format';
 import { Avatar } from './Avatar';
 
@@ -16,19 +17,25 @@ export const PinsPopover: React.FC<{
   const membersByGroup = useChatStore((s) => s.membersByGroup);
 
   useEffect(() => {
+    const token = pushEscapeLayer();
     const onDown = (e: MouseEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) {
         onClose();
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && isTopEscapeLayer(token)) {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
     };
     document.addEventListener('mousedown', onDown);
-    document.addEventListener('keydown', onKey);
+    document.addEventListener('keydown', onKey, true);
     return () => {
       document.removeEventListener('mousedown', onDown);
-      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('keydown', onKey, true);
+      popEscapeLayer(token);
     };
   }, [onClose]);
 

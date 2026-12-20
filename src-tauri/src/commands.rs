@@ -170,11 +170,17 @@ fn daemon_bridge(app: &AppHandle) -> Result<Arc<DaemonBridge>, String> {
         .ok_or_else(|| "TruongChat is still starting up. Please try again in a moment.".into())
 }
 
-/// Validates that `url` is a well-formed `http://` or `https://` URL with a non-empty host.
+const MAX_EXTERNAL_URL_LEN: usize = 4096;
+
+/// Validates that `url` is a well-formed `http://` or `https://` URL with a non-empty host,
+/// no embedded credentials (`user:pass@`), no control characters, and a bounded length.
 pub(crate) fn validate_external_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err("URL cannot be empty".into());
+    }
+    if trimmed.len() > MAX_EXTERNAL_URL_LEN {
+        return Err("URL exceeds maximum allowed length".into());
     }
     if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return Err("URL contains invalid whitespace or control characters".into());
@@ -183,9 +189,12 @@ pub(crate) fn validate_external_url(url: &str) -> Result<(), String> {
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
         .ok_or_else(|| "Only http:// and https:// URLs are allowed".to_string())?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
     if authority.is_empty() || authority.starts_with(':') {
         return Err("URL must include a valid host".into());
+    }
+    if authority.contains('@') {
+        return Err("Credentialed URLs are not allowed".into());
     }
     Ok(())
 }
@@ -205,5 +214,21 @@ mod tests {
         assert!(validate_external_url("https://example.com/a b").is_err());
         assert!(validate_external_url("https://example.com/\r\ninjected").is_err());
         assert!(validate_external_url("HTTPS://example.com").is_err());
+        // Userinfo spoofing / credentialed URLs
+        assert!(validate_external_url("https://user:pass@example.com").is_err());
+        assert!(validate_external_url("http://trusted.example@evil.example/login").is_err());
+        assert!(validate_external_url("https://user@example.com/path").is_err());
+        // Backslash authority confusion
+        assert!(validate_external_url("https://user@evil.com\\@good.com").is_err());
+        // Control characters
+        assert!(validate_external_url("https://example.com/\0foo").is_err());
+        assert!(validate_external_url("https://example.com/\tfoo").is_err());
+        assert!(validate_external_url("https://example.com/\x7ffoo").is_err());
+        // Oversized URLs (> 4096 chars)
+        let exact_max = format!("https://example.com/{}", "a".repeat(4096 - 20));
+        assert_eq!(exact_max.len(), 4096);
+        assert!(validate_external_url(&exact_max).is_ok());
+        let too_long = format!("https://example.com/{}", "a".repeat(4096));
+        assert!(validate_external_url(&too_long).is_err());
     }
 }

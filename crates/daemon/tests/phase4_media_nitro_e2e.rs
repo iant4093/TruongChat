@@ -495,6 +495,7 @@ async fn phase4_voice_soundboard_screenshare_tcv1_quota_pairing_and_ssrf_e2e() {
         .request(DaemonRequest::UploadBlob {
             file_path: unpinned_file.to_string_lossy().into_owned(),
             mime_type: "text/plain".into(),
+            group_id: None,
         })
         .await
         .expect("UploadBlob unpinned")
@@ -505,6 +506,7 @@ async fn phase4_voice_soundboard_screenshare_tcv1_quota_pairing_and_ssrf_e2e() {
         .request(DaemonRequest::UploadBlob {
             file_path: pinned_file.to_string_lossy().into_owned(),
             mime_type: "text/plain".into(),
+            group_id: None,
         })
         .await
         .expect("UploadBlob pinned")

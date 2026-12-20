@@ -704,11 +704,10 @@ impl LocalDaemonBackend {
                         return Self::err("forbidden", "Insufficient permissions to kick member");
                     }
                     let now = unix_now_ms();
-                    let member = group
-                        .members
-                        .iter_mut()
-                        .find(|m| m.peer_id == target_peer)
-                        .unwrap();
+                    let Some(member) = group.members.iter_mut().find(|m| m.peer_id == target_peer)
+                    else {
+                        return Self::err("member_not_found", "Member not found");
+                    };
                     member.revoked = true;
                     member.revoked_at_ms = Some(now);
                     let updated = member.clone();
@@ -1034,6 +1033,7 @@ impl LocalDaemonBackend {
             DaemonRequest::UploadBlob {
                 file_path,
                 mime_type,
+                group_id: _,
             } => {
                 self.state.write().active_transfers += 1;
                 let res = self.upload_blob(&file_path, mime_type);
@@ -1127,11 +1127,10 @@ impl LocalDaemonBackend {
                         })
                         .unwrap_or_default();
                     let played_by = state.identity.peer_id.clone();
-                    (
-                        Self::build_voice_snapshot(&state, &group_id).unwrap(),
-                        join_clips,
-                        played_by,
-                    )
+                    let Some(snapshot) = Self::build_voice_snapshot(&state, &group_id) else {
+                        return Self::err("internal_error", "Failed to build voice snapshot");
+                    };
+                    (snapshot, join_clips, played_by)
                 };
                 self.emit(DaemonEvent::VoicePresenceChanged(snap.clone()));
                 for clip_id in join_clips {
@@ -1781,6 +1780,7 @@ mod tests {
             .handle_request(DaemonRequest::UploadBlob {
                 file_path: sample.to_string_lossy().into_owned(),
                 mime_type: "text/plain".into(),
+                group_id: None,
             })
             .await
         else {

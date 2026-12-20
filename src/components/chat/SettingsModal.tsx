@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { getVersion } from '@tauri-apps/api/app';
 import {
   AlertTriangle,
@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Copy,
   HardDrive,
+  ImagePlus,
   Info,
   Link2,
   Mic,
@@ -34,9 +35,11 @@ import { toast } from '../../store/feedback';
 import {
   getGroupQuotaMb,
   useChatStore,
+  type MessageDisplayMode,
   type SettingsTab,
+  type VideoCodecPref,
 } from '../../store/useChatStore';
-import { Avatar } from './Avatar';
+import { Avatar, isSafeRasterMediaUrl, ProfileBanner } from './Avatar';
 
 const TABS: ReadonlyArray<{
   id: SettingsTab;
@@ -54,6 +57,23 @@ const STATUS_OPTIONS: ReadonlyArray<readonly [UserStatus, string]> = [
   ['Online', 'Online'],
   ['Idle', 'Idle'],
   ['DoNotDisturb', 'Do Not Disturb'],
+  ['Offline', 'Invisible'],
+];
+
+const MESSAGE_DISPLAY_OPTIONS: ReadonlyArray<readonly [MessageDisplayMode, string]> = [
+  ['cozy', 'Cozy'],
+  ['compact', 'Compact'],
+];
+
+const VIDEO_CODEC_OPTIONS: ReadonlyArray<readonly [VideoCodecPref, string]> = [
+  ['av1', 'AV1'],
+  ['hevc', 'HEVC'],
+  ['h264', 'H.264'],
+];
+
+const VIDEO_FPS_OPTIONS: ReadonlyArray<readonly ['30' | '60', string]> = [
+  ['30', '30 fps'],
+  ['60', '60 fps'],
 ];
 
 const FALLBACK_MIC_OPTIONS: ReadonlyArray<readonly [string, string]> = [
@@ -67,10 +87,36 @@ const FALLBACK_OUTPUT_OPTIONS: ReadonlyArray<readonly [string, string]> = [
 ];
 
 const NOISE_OPTIONS: ReadonlyArray<readonly [ProtocolNoiseMode, string]> = [
-  ['RnNoise', 'Auto'],
-  ['Studio', 'High'],
+  ['RnNoise', 'Standard'],
+  ['Studio', 'Strong'],
   ['Off', 'Off'],
 ];
+
+function statusLabel(status: UserStatus | undefined): string {
+  if (status === 'DoNotDisturb') return 'Do Not Disturb';
+  if (status === 'Offline') return 'Invisible';
+  return status ?? 'Online';
+}
+
+function readRasterImageFile(file: File | undefined, onLoaded: (dataUrl: string) => void): void {
+  if (!file) return;
+  const allowed = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/avif']);
+  if (!allowed.has(file.type.toLowerCase())) {
+    toast.error('Please choose a PNG, JPEG, WebP, GIF, or AVIF image.');
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = () => {
+    const result = typeof reader.result === 'string' ? reader.result : null;
+    if (isSafeRasterMediaUrl(result)) {
+      onLoaded(result);
+    } else {
+      toast.error('That image format is not supported.');
+    }
+  };
+  reader.onerror = () => toast.error('Could not read that image file.');
+  reader.readAsDataURL(file);
+}
 
 const DEFAULT_VOICE_CONFIG: VoiceConfig = {
   input_device_id: null,
@@ -103,6 +149,9 @@ export const SettingsModal: React.FC<{
 
   const [backupOpen, setBackupOpen] = useState(false);
   const [advancedAudioOpen, setAdvancedAudioOpen] = useState(false);
+  const [advancedStorageOpen, setAdvancedStorageOpen] = useState(false);
+  const avatarInputRef = useRef<HTMLInputElement>(null);
+  const bannerInputRef = useRef<HTMLInputElement>(null);
 
   const [passphrase, setPassphrase] = useState('');
   const [exportedBundle, setExportedBundle] = useState<string | null>(null);
@@ -120,8 +169,17 @@ export const SettingsModal: React.FC<{
   const audioDevices = useChatStore((s) => s.audioDevices);
   const voiceConfig = useChatStore((s) => s.voiceConfig);
   const audioPrefs = useChatStore((s) => s.audioPrefs);
+  const videoPrefs = useChatStore((s) => s.videoPrefs);
+  const messageDisplay = useChatStore((s) => s.messageDisplay);
+  const localAvatarUrl = useChatStore((s) => s.localAvatarUrl);
+  const localBannerUrl = useChatStore((s) => s.localBannerUrl);
   const loadAudioState = useChatStore((s) => s.loadAudioState);
   const saveVoiceConfig = useChatStore((s) => s.saveVoiceConfig);
+  const updateAudioPrefs = useChatStore((s) => s.updateAudioPrefs);
+  const updateVideoPrefs = useChatStore((s) => s.updateVideoPrefs);
+  const setMessageDisplay = useChatStore((s) => s.setMessageDisplay);
+  const setLocalAvatarUrl = useChatStore((s) => s.setLocalAvatarUrl);
+  const setLocalBannerUrl = useChatStore((s) => s.setLocalBannerUrl);
   const identity = useChatStore((s) => s.identity);
   const groups = useChatStore((s) => s.groups);
   const storagePrefs = useChatStore((s) => s.storagePrefs);
@@ -388,20 +446,45 @@ export const SettingsModal: React.FC<{
               <div className="stack-md">
                 <div className="card">
                   <div className="card-body stack-md">
-                    <div className="row" style={{ gap: 14 }}>
-                      <Avatar
-                        name={displayName || identity?.profile.display_name || 'You'}
-                        size="lg"
-                        status={identity?.profile.status ?? 'Online'}
-                        avatarBlob={identity?.profile.avatar_blob}
-                      />
-                      <div className="stack" style={{ gap: 2 }}>
-                        <strong>{identity?.profile.display_name || 'You'}</strong>
-                        <span className="muted" style={{ fontSize: 12 }}>
-                          {identity?.profile.status === 'DoNotDisturb'
-                            ? 'Do Not Disturb'
-                            : (identity?.profile.status ?? 'Online')}
-                        </span>
+                    <div className="row-between" style={{ gap: 14 }}>
+                      <div className="row" style={{ gap: 14 }}>
+                        <Avatar
+                          name={displayName || identity?.profile.display_name || 'You'}
+                          size="lg"
+                          status={identity?.profile.status ?? 'Online'}
+                          avatarBlob={identity?.profile.avatar_blob}
+                          avatarUrl={localAvatarUrl}
+                        />
+                        <div className="stack" style={{ gap: 2 }}>
+                          <strong>{identity?.profile.display_name || 'You'}</strong>
+                          <span className="muted" style={{ fontSize: 12 }}>
+                            {statusLabel(identity?.profile.status)}
+                          </span>
+                        </div>
+                      </div>
+                      <div>
+                        <input
+                          ref={avatarInputRef}
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
+                          style={{ display: 'none' }}
+                          aria-label="Avatar image file"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            e.target.value = '';
+                            readRasterImageFile(file, (url) => {
+                              setLocalAvatarUrl(url);
+                              toast.success('Avatar updated');
+                            });
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="button"
+                          onClick={() => avatarInputRef.current?.click()}
+                        >
+                          <ImagePlus size={14} /> Change Avatar
+                        </button>
                       </div>
                     </div>
 
@@ -455,26 +538,73 @@ export const SettingsModal: React.FC<{
                   onClick={() => setBackupOpen((v) => !v)}
                 >
                   {backupOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                  <span>Account Backup &amp; Linked Devices</span>
+                  <span>Advanced</span>
                 </button>
 
                 {backupOpen && (
                   <div className="stack-md" data-testid="account-backup-section">
                     <div className="card">
+                      <div className="card-body stack" style={{ gap: 10 }}>
+                        <div className="row-between">
+                          <strong>Profile Banner</strong>
+                          <div className="row" style={{ gap: 6 }}>
+                            <input
+                              ref={bannerInputRef}
+                              type="file"
+                              accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
+                              style={{ display: 'none' }}
+                              aria-label="Banner image file"
+                              onChange={(e) => {
+                                const file = e.target.files?.[0];
+                                e.target.value = '';
+                                readRasterImageFile(file, (url) => {
+                                  setLocalBannerUrl(url);
+                                  toast.success('Profile banner updated');
+                                });
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="button"
+                              onClick={() => bannerInputRef.current?.click()}
+                            >
+                              <ImagePlus size={13} /> Upload Banner
+                            </button>
+                            {localBannerUrl && (
+                              <button
+                                type="button"
+                                className="button button-quiet"
+                                onClick={() => setLocalBannerUrl(null)}
+                              >
+                                Remove
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        {localBannerUrl && (
+                          <ProfileBanner
+                            name={displayName || identity?.profile.display_name || 'You'}
+                            bannerUrl={localBannerUrl}
+                          />
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="card">
                       <div className="card-body stack">
                         <div className="row-between">
-                          <strong>Account ID</strong>
+                          <strong>User ID</strong>
                           <button
                             type="button"
                             className="button"
                             onClick={() => {
                               if (!identity?.peer_id) return;
                               void copyText(identity.peer_id).then((ok) => {
-                                if (ok) toast.success('Account ID copied');
+                                if (ok) toast.success('User ID copied');
                               });
                             }}
                           >
-                            <Copy size={13} /> Copy
+                            <Copy size={13} /> Copy User ID
                           </button>
                         </div>
                         <div className="mono selectable muted" style={{ wordBreak: 'break-all' }}>
@@ -648,6 +778,24 @@ export const SettingsModal: React.FC<{
                   />
                 </label>
 
+                <label className="settings-field">
+                  <span>
+                    Output Volume:{' '}
+                    <strong className="tabular">
+                      {Math.round(effectiveConfig.output_gain * 100)}%
+                    </strong>
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="Output volume"
+                    min={0}
+                    max={200}
+                    step={5}
+                    value={Math.round(effectiveConfig.output_gain * 100)}
+                    onChange={(e) => patchVoice({ output_gain: Number(e.target.value) / 100 })}
+                  />
+                </label>
+
                 <div className="settings-field">
                   <span>Noise Suppression</span>
                   <SegmentedControl
@@ -659,12 +807,6 @@ export const SettingsModal: React.FC<{
 
                 <div className="card">
                   <div className="card-body stack" style={{ gap: 10 }}>
-                    <ToggleRow
-                      label="Echo Cancellation"
-                      description="Keeps audio from your speakers out of your microphone."
-                      checked={effectiveConfig.echo_cancellation}
-                      onChange={(echo_cancellation) => patchVoice({ echo_cancellation })}
-                    />
                     <ToggleRow
                       label="Push-to-Talk"
                       description="Hold a key to speak instead of always-on mic."
@@ -696,6 +838,12 @@ export const SettingsModal: React.FC<{
                         </div>
                       </div>
                     )}
+                    <ToggleRow
+                      label="Voice Sounds"
+                      description="Play subtle cues when joining, leaving, or muting."
+                      checked={audioPrefs.voiceSounds}
+                      onChange={(voiceSounds) => updateAudioPrefs({ voiceSounds })}
+                    />
                   </div>
                 </div>
 
@@ -706,12 +854,19 @@ export const SettingsModal: React.FC<{
                   onClick={() => setAdvancedAudioOpen((v) => !v)}
                 >
                   {advancedAudioOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                  <span>Advanced Audio</span>
+                  <span>Advanced</span>
                 </button>
 
                 {advancedAudioOpen && (
                   <div className="card" data-testid="advanced-audio-section">
                     <div className="card-body stack" style={{ gap: 12 }}>
+                      <ToggleRow
+                        label="Echo Cancellation"
+                        description="Keeps audio from your speakers out of your microphone."
+                        checked={effectiveConfig.echo_cancellation}
+                        onChange={(echo_cancellation) => patchVoice({ echo_cancellation })}
+                      />
+
                       <ToggleRow
                         label="Stereo Music Mode"
                         description="Higher quality stereo sound for music or instruments."
@@ -728,7 +883,7 @@ export const SettingsModal: React.FC<{
 
                       <label className="settings-field">
                         <span>
-                          Audio Quality:{' '}
+                          Custom Audio Bitrate:{' '}
                           <strong className="tabular">{effectiveConfig.bitrate_kbps} kbps</strong>
                         </span>
                         <input
@@ -744,7 +899,7 @@ export const SettingsModal: React.FC<{
 
                       <label className="settings-field">
                         <span>
-                          Lower Stream Volume When Friends Speak:{' '}
+                          Screen-Share Audio Ducking:{' '}
                           <strong className="tabular">
                             {effectiveConfig.duck_screen_share_pct}%
                           </strong>
@@ -761,6 +916,53 @@ export const SettingsModal: React.FC<{
                           }
                         />
                       </label>
+
+                      <div className="chat-settings-divider" />
+
+                      <div className="settings-field">
+                        <span>Default Video Codec</span>
+                        <SegmentedControl
+                          value={videoPrefs.codec}
+                          options={VIDEO_CODEC_OPTIONS}
+                          onChange={(codec) => updateVideoPrefs({ codec })}
+                        />
+                      </div>
+
+                      <div className="settings-field">
+                        <span>Default Stream Frame Rate</span>
+                        <SegmentedControl
+                          value={videoPrefs.fps === 30 ? '30' : '60'}
+                          options={VIDEO_FPS_OPTIONS}
+                          onChange={(fps) => updateVideoPrefs({ fps: fps === '30' ? 30 : 60 })}
+                        />
+                      </div>
+
+                      <label className="settings-field">
+                        <span>
+                          Max Video Bitrate:{' '}
+                          <strong className="tabular">
+                            {(videoPrefs.maxBitrateKbps / 1000).toFixed(0)} Mbps
+                          </strong>
+                        </span>
+                        <input
+                          type="range"
+                          aria-label="Max video bitrate"
+                          min={4000}
+                          max={40000}
+                          step={2000}
+                          value={videoPrefs.maxBitrateKbps}
+                          onChange={(e) =>
+                            updateVideoPrefs({ maxBitrateKbps: Number(e.target.value) })
+                          }
+                        />
+                      </label>
+
+                      <ToggleRow
+                        label="HDR to SDR Tone Mapping"
+                        description="Keep HDR screen shares natural on standard displays."
+                        checked={videoPrefs.hdrToSdr}
+                        onChange={(hdrToSdr) => updateVideoPrefs({ hdrToSdr })}
+                      />
                     </div>
                   </div>
                 )}
@@ -771,14 +973,25 @@ export const SettingsModal: React.FC<{
               <div className="stack-md">
                 <SectionTitle>Theme</SectionTitle>
                 <ThemePicker />
+
+                <SectionTitle>Message Display</SectionTitle>
+                <div className="card">
+                  <div className="card-body settings-field">
+                    <span>Density</span>
+                    <SegmentedControl
+                      value={messageDisplay}
+                      options={MESSAGE_DISPLAY_OPTIONS}
+                      onChange={setMessageDisplay}
+                    />
+                  </div>
+                </div>
               </div>
             )}
 
             {settingsTab === 'storage' && (
               <div className="stack-md">
                 <p className="muted" style={{ margin: 0 }}>
-                  Control how much disk space cached images and downloads can use. Clearing cached
-                  files frees up space — your chat messages stay safe.
+                  Clearing cached files frees disk space — your chat messages stay safe.
                 </p>
 
                 {groups.length === 0 ? (
@@ -788,79 +1001,125 @@ export const SettingsModal: React.FC<{
                     </div>
                   </div>
                 ) : (
-                  groups.map((grp) => {
-                    const quota = storageQuotasByGroup[grp.id];
-                    const quotaMb = quota
-                      ? Math.round(quota.max_cache_bytes / (1024 * 1024))
-                      : getGroupQuotaMb(storagePrefs, grp.id);
-                    const quotaGb = Math.max(0.5, Math.round((quotaMb / 1024) * 2) / 2);
-                    const maxAgeDays = quota?.max_blob_age_days ?? 30;
-                    const usedBytes =
-                      quota?.used_cache_bytes ?? storagePrefs.usedBytesByGroup[grp.id] ?? 0;
-                    const pct = Math.min(
-                      100,
-                      Math.round((usedBytes / Math.max(1, quotaMb * 1024 * 1024)) * 100),
-                    );
-                    return (
-                      <div key={grp.id} className="card">
-                        <div className="card-body stack">
-                          <div className="row-between">
-                            <strong>{grp.name}</strong>
-                            <span className="muted tabular">
-                              {formatBytes(usedBytes)} / {quotaGb} GB
-                            </span>
-                          </div>
-                          <div className="progress-bar">
-                            <div style={{ width: `${pct}%` }} />
-                          </div>
-                          <label className="settings-field">
-                            <span>Media Cache Limit: {quotaGb} GB</span>
-                            <input
-                              type="range"
-                              aria-label={`${grp.name} media cache limit GB`}
-                              min={1}
-                              max={32}
-                              step={1}
-                              value={Math.max(1, Math.round(quotaGb))}
-                              onChange={(e) => {
-                                const nextBytes = Number(e.target.value) * 1024 * 1024 * 1024;
-                                void updateStorageQuota(grp.id, nextBytes, maxAgeDays);
-                              }}
-                            />
-                          </label>
-                          <label className="settings-field">
-                            <span>Keep Cached Files: {maxAgeDays} days</span>
-                            <input
-                              type="range"
-                              aria-label={`${grp.name} keep cached files days`}
-                              min={7}
-                              max={365}
-                              step={7}
-                              value={maxAgeDays}
-                              onChange={(e) => {
-                                const nextDays = Number(e.target.value);
-                                const currentBytes =
-                                  quota?.max_cache_bytes ?? quotaMb * 1024 * 1024;
-                                void updateStorageQuota(grp.id, currentBytes, nextDays);
-                              }}
-                            />
-                          </label>
-                          <div className="row">
-                            <button
-                              type="button"
-                              className="button button-danger-quiet"
-                              onClick={() => {
-                                clearGroupCache(grp.id);
-                                toast.success(`Cleared cached files for ${grp.name}`);
-                              }}
-                            >
-                              <Trash2 size={13} /> Clear Cached Files
-                            </button>
+                  <>
+                    {(() => {
+                      const totalUsedBytes = groups.reduce(
+                        (sum, grp) =>
+                          sum +
+                          (storageQuotasByGroup[grp.id]?.used_cache_bytes ??
+                            storagePrefs.usedBytesByGroup[grp.id] ??
+                            0),
+                        0,
+                      );
+                      const totalQuotaBytes = groups.reduce((sum, grp) => {
+                        const q = storageQuotasByGroup[grp.id];
+                        const mb = q
+                          ? Math.round(q.max_cache_bytes / (1024 * 1024))
+                          : getGroupQuotaMb(storagePrefs, grp.id);
+                        return sum + mb * 1024 * 1024;
+                      }, 0);
+                      const pct = Math.min(
+                        100,
+                        Math.round((totalUsedBytes / Math.max(1, totalQuotaBytes)) * 100),
+                      );
+                      return (
+                        <div className="card">
+                          <div className="card-body stack" style={{ gap: 10 }}>
+                            <div className="row-between">
+                              <strong>Cache Usage</strong>
+                              <span className="muted tabular">
+                                {formatBytes(totalUsedBytes)} / {formatBytes(totalQuotaBytes)}
+                              </span>
+                            </div>
+                            <div className="progress-bar">
+                              <div style={{ width: `${pct}%` }} />
+                            </div>
+                            <div className="row">
+                              <button
+                                type="button"
+                                className="button button-danger-quiet"
+                                onClick={() => {
+                                  for (const grp of groups) clearGroupCache(grp.id);
+                                  toast.success('Cleared cached files');
+                                }}
+                              >
+                                <Trash2 size={13} /> Clear Cache
+                              </button>
+                            </div>
                           </div>
                         </div>
+                      );
+                    })()}
+
+                    <button
+                      type="button"
+                      className="chat-disclosure-btn"
+                      aria-expanded={advancedStorageOpen}
+                      onClick={() => setAdvancedStorageOpen((v) => !v)}
+                    >
+                      {advancedStorageOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                      <span>Advanced</span>
+                    </button>
+
+                    {advancedStorageOpen && (
+                      <div className="stack-md" data-testid="storage-advanced-section">
+                        {groups.map((grp) => {
+                          const quota = storageQuotasByGroup[grp.id];
+                          const quotaMb = quota
+                            ? Math.round(quota.max_cache_bytes / (1024 * 1024))
+                            : getGroupQuotaMb(storagePrefs, grp.id);
+                          const quotaGb = Math.max(0.5, Math.round((quotaMb / 1024) * 2) / 2);
+                          const maxAgeDays = quota?.max_blob_age_days ?? 30;
+                          const usedBytes =
+                            quota?.used_cache_bytes ?? storagePrefs.usedBytesByGroup[grp.id] ?? 0;
+                          return (
+                            <div key={grp.id} className="card">
+                              <div className="card-body stack">
+                                <div className="row-between">
+                                  <strong>{grp.name}</strong>
+                                  <span className="muted tabular">
+                                    {formatBytes(usedBytes)} / {quotaGb} GB
+                                  </span>
+                                </div>
+                                <label className="settings-field">
+                                  <span>Max Cache Limit: {quotaGb} GB</span>
+                                  <input
+                                    type="range"
+                                    aria-label={`${grp.name} media cache limit GB`}
+                                    min={1}
+                                    max={32}
+                                    step={1}
+                                    value={Math.max(1, Math.round(quotaGb))}
+                                    onChange={(e) => {
+                                      const nextBytes = Number(e.target.value) * 1024 * 1024 * 1024;
+                                      void updateStorageQuota(grp.id, nextBytes, maxAgeDays);
+                                    }}
+                                  />
+                                </label>
+                                <label className="settings-field">
+                                  <span>Auto-Cleanup After: {maxAgeDays} days</span>
+                                  <input
+                                    type="range"
+                                    aria-label={`${grp.name} keep cached files days`}
+                                    min={7}
+                                    max={365}
+                                    step={7}
+                                    value={maxAgeDays}
+                                    onChange={(e) => {
+                                      const nextDays = Number(e.target.value);
+                                      const currentBytes =
+                                        quota?.max_cache_bytes ?? quotaMb * 1024 * 1024;
+                                      void updateStorageQuota(grp.id, currentBytes, nextDays);
+                                    }}
+                                  />
+                                </label>
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
-                    );
-                  })
+                    )}
+                  </>
                 )}
               </div>
             )}

@@ -18,13 +18,16 @@ use bytes::Bytes;
 use rand::Rng;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::task::JoinSet;
 use truongchat_protocol::{
     LOOPBACK_FLAG_KEYFRAME, LOOPBACK_VIDEO_HEADER_BYTES, LOOPBACK_VIDEO_MAGIC, encode_hex,
 };
 
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CONCURRENT_WS_CLIENTS: usize = 32;
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const BROADCAST_RING_CAPACITY: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -121,12 +124,17 @@ impl LoopbackWsServer {
     }
 
     /// Serves authenticated WebSocket clients until `shutdown` becomes `true`.
+    ///
+    /// Enforces [`MAX_CONCURRENT_WS_CLIENTS`] and drains/aborts all client tasks on shutdown.
     pub async fn serve(self, mut shutdown: watch::Receiver<bool>) {
         let expected_host = self.addr.to_string();
         let expected_token = Arc::new(self.token);
         let binary_tx = self.binary_tx;
+        let client_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_WS_CLIENTS));
+        let mut client_tasks: JoinSet<()> = JoinSet::new();
 
         loop {
+            while client_tasks.try_join_next().is_some() {}
             if *shutdown.borrow() {
                 break;
             }
@@ -138,7 +146,20 @@ impl LoopbackWsServer {
                 }
                 accepted = self.listener.accept() => {
                     match accepted {
-                        Ok((stream, _peer)) => {
+                        Ok((mut stream, _peer)) => {
+                            let Ok(permit) = Arc::clone(&client_permits).try_acquire_owned() else {
+                                tracing::warn!(
+                                    max_clients = MAX_CONCURRENT_WS_CLIENTS,
+                                    "loopback WS client limit reached; rejecting connection"
+                                );
+                                let _ = write_http_error(
+                                    &mut stream,
+                                    "503 Service Unavailable",
+                                    "Too many concurrent loopback clients",
+                                )
+                                .await;
+                                continue;
+                            };
                             if let Err(err) = stream.set_nodelay(true) {
                                 tracing::debug!(error = %err, "failed to enable TCP_NODELAY on loopback WS");
                             }
@@ -146,7 +167,8 @@ impl LoopbackWsServer {
                             let token = Arc::clone(&expected_token);
                             let rx = binary_tx.subscribe();
                             let conn_shutdown = shutdown.clone();
-                            tokio::spawn(async move {
+                            client_tasks.spawn(async move {
+                                let _permit = permit;
                                 handle_connection(stream, &host, &token, rx, conn_shutdown).await;
                             });
                         }
@@ -156,6 +178,17 @@ impl LoopbackWsServer {
                     }
                 }
             }
+        }
+
+        drop(self.listener);
+        if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
+            while client_tasks.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            client_tasks.abort_all();
+            while client_tasks.join_next().await.is_some() {}
         }
     }
 }
@@ -745,5 +778,51 @@ mod tests {
 
         let _ = tx.send(true);
         let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn loopback_ws_enforces_max_concurrent_clients_and_shuts_down_cleanly() {
+        let server = LoopbackWsServer::bind().await.expect("bind loopback ws");
+        let addr = server.local_addr();
+        let handle = server.handle();
+        let host = addr.to_string();
+        let token = handle.token().to_string();
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn(server.serve(rx));
+
+        let mut clients = Vec::with_capacity(MAX_CONCURRENT_WS_CLIENTS);
+        for _ in 0..MAX_CONCURRENT_WS_CLIENTS {
+            let mut client = TcpStream::connect(addr).await.expect("connect ws client");
+            let req = format!(
+                "GET / HTTP/1.1\r\nHost: {host}\r\nOrigin: tauri://localhost\r\nAuthorization: Bearer {token}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            );
+            client
+                .write_all(req.as_bytes())
+                .await
+                .expect("write upgrade");
+            let mut resp = [0u8; 256];
+            let n = client.read(&mut resp).await.expect("read upgrade resp");
+            assert!(String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 101"));
+            clients.push(client);
+        }
+
+        // The 33rd concurrent connection must be rejected with 503.
+        let mut overflow = TcpStream::connect(addr).await.expect("connect overflow");
+        let mut buf = [0u8; 256];
+        let n = tokio::time::timeout(Duration::from_secs(2), overflow.read(&mut buf))
+            .await
+            .expect("overflow response timeout")
+            .expect("read overflow resp");
+        let resp_str = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 503"),
+            "expected 503 on overflow client, got {resp_str:?}"
+        );
+
+        let _ = tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("clean shutdown timeout")
+            .expect("server task join");
     }
 }

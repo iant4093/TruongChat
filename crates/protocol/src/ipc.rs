@@ -211,6 +211,8 @@ pub enum DaemonRequest {
     UploadBlob {
         file_path: String,
         mime_type: String,
+        #[serde(default)]
+        group_id: Option<GroupId>,
     },
     DownloadBlob {
         blob_hash: BlobHash,

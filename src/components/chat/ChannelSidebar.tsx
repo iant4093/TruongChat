@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  CheckCheck,
   ChevronDown,
   ChevronRight,
+  Copy,
   Hash,
   HeadphoneOff,
   Headphones,
@@ -15,16 +17,20 @@ import {
   Plus,
   Settings,
   Settings2,
+  Trash2,
   UserPlus,
   Volume2,
   Wifi,
 } from 'lucide-react';
-import { MAX_GROUP_MEMBERS } from '../../types/ipc';
+import { MAX_GROUP_MEMBERS, type ChannelMeta } from '../../types/ipc';
 import { StatusBanner } from '../Feedback';
 import { useAppStore } from '../../store/useAppStore';
 import { useChatStore } from '../../store/useChatStore';
+import { copyText } from '../../lib/clipboard';
+import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { toast } from '../../store/feedback';
 import { Avatar } from './Avatar';
+import { ChatContextMenu, type ChatContextMenuEntry } from './ChatContextMenu';
 import { SoundboardPopover } from './SoundboardPopover';
 
 export const ChannelSidebar: React.FC = () => {
@@ -32,15 +38,22 @@ export const ChannelSidebar: React.FC = () => {
   const [voiceCollapsed, setVoiceCollapsed] = useState(false);
   const [soundboardOpen, setSoundboardOpen] = useState(false);
   const [groupMenuOpen, setGroupMenuOpen] = useState(false);
+  const [channelMenu, setChannelMenu] = useState<{
+    x: number;
+    y: number;
+    channel: ChannelMeta;
+  } | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
   const setPage = useAppStore((s) => s.setPage);
 
   const identity = useChatStore((s) => s.identity);
+  const localAvatarUrl = useChatStore((s) => s.localAvatarUrl);
   const groups = useChatStore((s) => s.groups);
   const activeGroupId = useChatStore((s) => s.activeGroupId);
   const activeChannelId = useChatStore((s) => s.activeChannelId);
   const channelsByGroup = useChatStore((s) => s.channelsByGroup);
+  const unreadByChannel = useChatStore((s) => s.unreadByChannel);
   const membersByGroup = useChatStore((s) => s.membersByGroup);
   const voiceByGroup = useChatStore((s) => s.voiceByGroup);
   const metricsByGroup = useChatStore((s) => s.metricsByGroup);
@@ -54,6 +67,8 @@ export const ChannelSidebar: React.FC = () => {
   const sidebarWidth = useChatStore((s) => s.sidebarWidth);
 
   const selectChannel = useChatStore((s) => s.selectChannel);
+  const markChannelRead = useChatStore((s) => s.markChannelRead);
+  const deleteChannel = useChatStore((s) => s.deleteChannel);
   const joinVoice = useChatStore((s) => s.joinVoice);
   const leaveVoice = useChatStore((s) => s.leaveVoice);
   const watchStream = useChatStore((s) => s.watchStream);
@@ -67,19 +82,25 @@ export const ChannelSidebar: React.FC = () => {
 
   useEffect(() => {
     if (!groupMenuOpen) return;
+    const token = pushEscapeLayer();
     const onDown = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         setGroupMenuOpen(false);
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setGroupMenuOpen(false);
+      if (e.key === 'Escape' && isTopEscapeLayer(token)) {
+        e.preventDefault();
+        e.stopPropagation();
+        setGroupMenuOpen(false);
+      }
     };
     document.addEventListener('mousedown', onDown);
-    document.addEventListener('keydown', onKey);
+    document.addEventListener('keydown', onKey, true);
     return () => {
       document.removeEventListener('mousedown', onDown);
-      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('keydown', onKey, true);
+      popEscapeLayer(token);
     };
   }, [groupMenuOpen]);
 
@@ -95,6 +116,55 @@ export const ChannelSidebar: React.FC = () => {
   const voiceChannels = channels.filter((c) => c.kind === 'Voice');
   const memberCount = members.length || activeGroup?.member_count || 0;
   const isGroupFull = memberCount >= MAX_GROUP_MEMBERS;
+  const localMember = members.find((m) => m.peer_id === identity?.peer_id);
+  const canManageChannels = localMember?.role === 'Owner' || localMember?.role === 'Admin';
+
+  const openChannelMenu = (e: React.MouseEvent, channel: ChannelMeta) => {
+    e.preventDefault();
+    setChannelMenu({ x: e.clientX, y: e.clientY, channel });
+  };
+
+  const channelMenuItems: ChatContextMenuEntry[] = channelMenu
+    ? [
+        {
+          label: 'Mark as Read',
+          icon: <CheckCheck size={14} />,
+          disabled: (unreadByChannel[channelMenu.channel.id] ?? 0) === 0,
+          onSelect: () => {
+            markChannelRead(channelMenu.channel.id);
+            toast.success(`Marked #${channelMenu.channel.name} as read`);
+          },
+        },
+        {
+          label: 'Copy Channel Name',
+          icon: <Copy size={14} />,
+          onSelect: async () => {
+            const label =
+              channelMenu.channel.kind === 'Text'
+                ? `#${channelMenu.channel.name}`
+                : channelMenu.channel.name;
+            const ok = await copyText(label);
+            if (ok) toast.success(`Copied ${label}`);
+          },
+        },
+        ...(canManageChannels && activeGroupId
+          ? [
+              { type: 'separator' as const },
+              {
+                label: 'Delete Channel',
+                icon: <Trash2 size={14} />,
+                danger: true,
+                onSelect: () => {
+                  const name = channelMenu.channel.name;
+                  void deleteChannel(activeGroupId, channelMenu.channel.id).then(() => {
+                    toast.success(`Deleted ${name}`);
+                  });
+                },
+              },
+            ]
+          : []),
+      ]
+    : [];
 
   const avgRtt =
     metrics.length > 0
@@ -281,17 +351,26 @@ export const ChannelSidebar: React.FC = () => {
             <div className="chat-channel-list">
               {textChannels.map((channel) => {
                 const active = channel.id === activeChannelId;
+                const unread = !active && (unreadByChannel[channel.id] ?? 0) > 0;
                 return (
-                  <button
-                    key={channel.id}
-                    type="button"
-                    className={`chat-channel-item${active ? ' is-active' : ''}`}
-                    aria-current={active ? 'page' : undefined}
-                    onClick={() => void selectChannel(channel.id)}
-                  >
-                    <Hash size={15} className="chat-channel-icon" />
-                    <span className="chat-channel-name">{channel.name}</span>
-                  </button>
+                  <div key={channel.id} className="chat-channel-row-wrap">
+                    {unread && (
+                      <span
+                        className="chat-channel-unread-dot"
+                        aria-label="Unread messages"
+                      />
+                    )}
+                    <button
+                      type="button"
+                      className={`chat-channel-item${active ? ' is-active' : ''}${unread ? ' is-unread' : ''}`}
+                      aria-current={active ? 'page' : undefined}
+                      onClick={() => void selectChannel(channel.id)}
+                      onContextMenu={(e) => openChannelMenu(e, channel)}
+                    >
+                      <Hash size={15} className="chat-channel-icon" />
+                      <span className="chat-channel-name">{channel.name}</span>
+                    </button>
+                  </div>
                 );
               })}
             </div>
@@ -344,6 +423,7 @@ export const ChannelSidebar: React.FC = () => {
                       onClick={() => {
                         if (activeGroupId) void joinVoice(activeGroupId, channel.id);
                       }}
+                      onContextMenu={(e) => openChannelMenu(e, channel)}
                     >
                       <Volume2 size={15} className="chat-channel-icon" />
                       <span className="chat-channel-name">{channel.name}</span>
@@ -476,6 +556,7 @@ export const ChannelSidebar: React.FC = () => {
               size="sm"
               status={myStatus}
               avatarBlob={identity?.profile.avatar_blob}
+              avatarUrl={localAvatarUrl}
             />
             <div className="chat-user-bar-info">
               <div className="chat-user-bar-name">{myName}</div>
@@ -525,6 +606,16 @@ export const ChannelSidebar: React.FC = () => {
         aria-label="Resize channel sidebar"
         onMouseDown={onResizeStart}
       />
+
+      {channelMenu && (
+        <ChatContextMenu
+          x={channelMenu.x}
+          y={channelMenu.y}
+          label="Channel actions"
+          items={channelMenuItems}
+          onClose={() => setChannelMenu(null)}
+        />
+      )}
     </aside>
   );
 };

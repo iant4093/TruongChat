@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Shield, UserMinus, UserPlus, Volume2, X } from 'lucide-react';
 import { MAX_GROUP_MEMBERS, type MemberRecord, type MemberRole } from '../../types/ipc';
 import { useChatStore } from '../../store/useChatStore';
+import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { Avatar } from './Avatar';
 
 const ROLE_ORDER: MemberRole[] = ['Owner', 'Admin', 'Moderator', 'Member'];
@@ -27,19 +28,25 @@ export const RightInspector: React.FC = () => {
 
   useEffect(() => {
     if (!selectedPeerId) return;
+    const token = pushEscapeLayer();
     const onDown = (e: MouseEvent) => {
       if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
         setSelectedPeerId(null);
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setSelectedPeerId(null);
+      if (e.key === 'Escape' && isTopEscapeLayer(token)) {
+        e.preventDefault();
+        e.stopPropagation();
+        setSelectedPeerId(null);
+      }
     };
     document.addEventListener('mousedown', onDown);
-    document.addEventListener('keydown', onKey);
+    document.addEventListener('keydown', onKey, true);
     return () => {
       document.removeEventListener('mousedown', onDown);
-      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('keydown', onKey, true);
+      popEscapeLayer(token);
     };
   }, [selectedPeerId]);
 
@@ -73,6 +80,10 @@ export const RightInspector: React.FC = () => {
         className={`chat-member-row${isOffline ? ' is-offline' : ''}${isSelected ? ' is-selected' : ''}`}
         aria-expanded={isSelected}
         onClick={() => setSelectedPeerId((prev) => (prev === m.peer_id ? null : m.peer_id))}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setSelectedPeerId(m.peer_id);
+        }}
       >
         <Avatar
           name={m.profile.display_name}

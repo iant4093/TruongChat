@@ -38,12 +38,15 @@ import {
 } from '../lib/daemonClient';
 import { DEMO_BLOB_TRANSFERS, DEMO_PEER_METRICS } from '../lib/demoData';
 import { probeViewerCodecCapabilities } from '../lib/videoStageClient';
+import { playVoiceSound } from '../lib/voiceSounds';
 import { toast } from './feedback';
+import { isSafeRasterMediaUrl } from '../components/chat/Avatar';
 
 export type StageMode = 'text' | 'voice' | 'split';
 export type InspectorTab = 'members' | 'pins' | 'media';
 export type NoiseSuppressionMode = 'rnnoise' | 'studio' | 'off';
 export type VideoCodecPref = 'av1' | 'hevc' | 'h264';
+export type MessageDisplayMode = 'cozy' | 'compact';
 export type SettingsTab =
   | 'account'
   | 'voice'
@@ -65,6 +68,7 @@ export interface AudioPrefs {
   pttEnabled: boolean;
   pttKeybind: string;
   bluetoothHfpDetected: boolean;
+  voiceSounds: boolean;
 }
 
 export interface VideoPrefs {
@@ -239,6 +243,9 @@ interface ChatStore {
   hasMoreByChannel: Record<ChannelId, boolean>;
   loadingOlderByChannel: Record<ChannelId, boolean>;
   channelAccessOrder: ChannelId[];
+  unreadByChannel: Record<ChannelId, number>;
+  lastReadMessageIdByChannel: Record<ChannelId, MessageId | null>;
+  attachmentPreviewUrls: Record<string, string>;
   voiceByGroup: Record<GroupId, VoicePresenceSnapshot[]>;
   metricsByGroup: Record<GroupId, PeerNetworkMetrics[]>;
   blobTransfers: Record<string, BlobTransferProgress>;
@@ -266,6 +273,10 @@ interface ChatStore {
   inspectorTab: InspectorTab;
   sidebarWidth: number;
   activeModal: ActiveModal;
+  quickSwitcherOpen: boolean;
+  messageDisplay: MessageDisplayMode;
+  localAvatarUrl: string | null;
+  localBannerUrl: string | null;
   settingsTab: SettingsTab;
   statsForNerds: boolean;
   watchingStreamPeerId: PeerId | null;
@@ -297,11 +308,17 @@ interface ChatStore {
 
   selectGroup: (groupId: GroupId) => Promise<void>;
   selectChannel: (channelId: ChannelId) => Promise<void>;
+  selectGroupAndChannel: (groupId: GroupId, channelId: ChannelId) => Promise<void>;
+  markChannelRead: (channelId: ChannelId) => void;
   setStageMode: (mode: StageMode) => void;
   toggleInspector: () => void;
   setInspectorTab: (tab: InspectorTab) => void;
   setSidebarWidth: (width: number) => void;
   openModal: (modal: ActiveModal) => void;
+  setQuickSwitcherOpen: (open: boolean) => void;
+  setMessageDisplay: (mode: MessageDisplayMode) => void;
+  setLocalAvatarUrl: (url: string | null) => void;
+  setLocalBannerUrl: (url: string | null) => void;
   setSettingsTab: (tab: SettingsTab) => void;
   setStatsForNerds: (enabled: boolean) => void;
   setWatchingStreamPeerId: (peerId: PeerId | null) => void;
@@ -366,6 +383,7 @@ interface ChatStore {
   setReplyToMessage: (msg: ChatMessage | null) => void;
   setEditingMessageId: (id: MessageId | null) => void;
   stageAttachmentPaths: (paths: string[]) => Promise<void>;
+  stageAttachmentFiles: (files: File[]) => Promise<void>;
   removePendingAttachment: (blobHash: string) => void;
   downloadBlob: (blobHash: string, filename: string) => Promise<void>;
 
@@ -399,6 +417,43 @@ function guessMime(path: string): string {
   return 'application/octet-stream';
 }
 
+function readFileAsRasterDataUrl(file: File): Promise<string | null> {
+  const allowed = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/avif']);
+  if (!allowed.has(file.type.toLowerCase())) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : null;
+      resolve(isSafeRasterMediaUrl(result) ? result : null);
+    };
+    reader.onerror = () => resolve(null);
+    reader.readAsDataURL(file);
+  });
+}
+
+function isSvgFile(name: string, mimeType?: string): boolean {
+  return (
+    mimeType?.toLowerCase() === 'image/svg+xml' ||
+    name.trim().toLowerCase().endsWith('.svg') ||
+    name.trim().toLowerCase().endsWith('.svgz')
+  );
+}
+
+function syntheticBlobHash(seed: string): string {
+  let out = '';
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i += 1) {
+    h ^= seed.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  for (let i = 0; i < 64; i += 1) {
+    h ^= i + seed.charCodeAt(i % Math.max(1, seed.length));
+    h = Math.imul(h, 16777619);
+    out += ((h >>> 0) % 16).toString(16);
+  }
+  return out;
+}
+
 export const useChatStore = create<ChatStore>((set, get) => ({
   initialized: false,
   ready: false,
@@ -412,6 +467,9 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   hasMoreByChannel: {},
   loadingOlderByChannel: {},
   channelAccessOrder: [],
+  unreadByChannel: {},
+  lastReadMessageIdByChannel: {},
+  attachmentPreviewUrls: {},
   voiceByGroup: {},
   metricsByGroup: DEMO_PEER_METRICS,
   blobTransfers: DEMO_BLOB_TRANSFERS,
@@ -438,6 +496,10 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   inspectorTab: 'members',
   sidebarWidth: 240,
   activeModal: null,
+  quickSwitcherOpen: false,
+  messageDisplay: 'cozy',
+  localAvatarUrl: null,
+  localBannerUrl: null,
   settingsTab: 'appearance',
   statsForNerds: false,
   watchingStreamPeerId: null,
@@ -464,6 +526,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     pttEnabled: false,
     pttKeybind: 'Space',
     bluetoothHfpDetected: true,
+    voiceSounds: true,
   },
   videoPrefs: {
     codec: 'av1',
@@ -568,7 +631,11 @@ export const useChatStore = create<ChatStore>((set, get) => ({
 
       if (msgBatch.size > 0) {
         let nextMessages = s.messagesByChannel;
+        let nextUnread = s.unreadByChannel;
+        let nextLastRead = s.lastReadMessageIdByChannel;
         let msgChanged = false;
+        let unreadChanged = false;
+        let lastReadChanged = false;
         for (const [cid, incoming] of msgBatch) {
           const current = nextMessages[cid] ?? [];
           const existingIds = new Set(current.map((m) => m.id));
@@ -585,6 +652,22 @@ export const useChatStore = create<ChatStore>((set, get) => ({
               msgChanged = true;
             }
             nextMessages[cid] = [...current, ...additions];
+
+            if (cid !== s.activeChannelId) {
+              if (!unreadChanged) {
+                nextUnread = { ...s.unreadByChannel };
+                unreadChanged = true;
+              }
+              const prevCount = nextUnread[cid] ?? 0;
+              nextUnread[cid] = prevCount + additions.length;
+              if (prevCount === 0 && !(cid in nextLastRead)) {
+                if (!lastReadChanged) {
+                  nextLastRead = { ...s.lastReadMessageIdByChannel };
+                  lastReadChanged = true;
+                }
+                nextLastRead[cid] = current[current.length - 1]?.id ?? null;
+              }
+            }
           }
         }
         if (msgChanged) {
@@ -598,6 +681,12 @@ export const useChatStore = create<ChatStore>((set, get) => ({
           if (trimmed.trimmed) {
             patch.hasMoreByChannel = trimmed.hasMoreByChannel;
           }
+        }
+        if (unreadChanged) {
+          patch.unreadByChannel = nextUnread;
+        }
+        if (lastReadChanged) {
+          patch.lastReadMessageIdByChannel = nextLastRead;
         }
       }
 
@@ -962,11 +1051,20 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         channelId,
         nextOrder,
       );
+      const nextUnread = s.unreadByChannel[channelId]
+        ? { ...s.unreadByChannel, [channelId]: 0 }
+        : s.unreadByChannel;
+      const nextLastRead =
+        s.activeChannelId && s.activeChannelId !== channelId && s.activeChannelId in s.lastReadMessageIdByChannel
+          ? { ...s.lastReadMessageIdByChannel, [s.activeChannelId]: null }
+          : s.lastReadMessageIdByChannel;
       return {
         activeChannelId: channelId,
         channelAccessOrder: nextOrder,
         messagesByChannel: trimmed.messagesByChannel,
         hasMoreByChannel: trimmed.hasMoreByChannel,
+        unreadByChannel: nextUnread,
+        lastReadMessageIdByChannel: nextLastRead,
         replyToMessage: null,
         editingMessageId: null,
         stageMode: ch?.kind === 'Voice' ? 'voice' : 'text',
@@ -1020,11 +1118,39 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     }
   },
 
+  selectGroupAndChannel: async (groupId, channelId) => {
+    const state = get();
+    if (state.activeGroupId !== groupId) {
+      await state.selectGroup(groupId);
+    }
+    const ch = (get().channelsByGroup[groupId] ?? []).find((c) => c.id === channelId);
+    if (ch?.kind === 'Voice') {
+      await get().joinVoice(groupId, channelId);
+    } else {
+      await get().selectChannel(channelId);
+    }
+  },
+
+  markChannelRead: (channelId) =>
+    set((s) => {
+      if (!s.unreadByChannel[channelId] && s.lastReadMessageIdByChannel[channelId] == null) {
+        return s;
+      }
+      return {
+        unreadByChannel: { ...s.unreadByChannel, [channelId]: 0 },
+        lastReadMessageIdByChannel: { ...s.lastReadMessageIdByChannel, [channelId]: null },
+      };
+    }),
+
   setStageMode: (mode) => set({ stageMode: mode }),
   toggleInspector: () => set((s) => ({ inspectorOpen: !s.inspectorOpen })),
   setInspectorTab: (tab) => set({ inspectorTab: tab, inspectorOpen: true }),
   setSidebarWidth: (width) => set({ sidebarWidth: Math.max(196, Math.min(340, width)) }),
   openModal: (modal) => set({ activeModal: modal }),
+  setQuickSwitcherOpen: (open) => set({ quickSwitcherOpen: open }),
+  setMessageDisplay: (mode) => set({ messageDisplay: mode }),
+  setLocalAvatarUrl: (url) => set({ localAvatarUrl: url }),
+  setLocalBannerUrl: (url) => set({ localBannerUrl: url }),
   setSettingsTab: (tab) => set({ settingsTab: tab }),
   setStatsForNerds: (enabled) => set({ statsForNerds: enabled }),
   setWatchingStreamPeerId: (peerId) => set({ watchingStreamPeerId: peerId }),
@@ -1546,10 +1672,16 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   setEditingMessageId: (id) => set({ editingMessageId: id }),
 
   stageAttachmentPaths: async (paths) => {
+    const groupId = get().activeGroupId;
     const staged: AttachmentMeta[] = [];
     for (const filePath of paths) {
+      const mimeType = guessMime(filePath);
+      if (isSvgFile(filePath, mimeType)) {
+        toast.error('SVG files are not supported for security reasons. Please upload PNG, JPEG, WebP, GIF, or AVIF.');
+        continue;
+      }
       const res = await daemonRequest({
-        UploadBlob: { file_path: filePath, mime_type: guessMime(filePath) },
+        UploadBlob: { file_path: filePath, mime_type: mimeType, group_id: groupId },
       }).catch(() => null);
       if (hasVariant(res, 'BlobUploaded')) {
         staged.push(res.BlobUploaded);
@@ -1562,10 +1694,58 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     }
   },
 
+  stageAttachmentFiles: async (files) => {
+    const groupId = get().activeGroupId;
+    const staged: AttachmentMeta[] = [];
+    const previews: Record<string, string> = {};
+    for (const file of files) {
+      const fileName = file.name || `image-${Date.now()}.png`;
+      const mimeType = file.type || guessMime(fileName);
+      if (isSvgFile(fileName, mimeType)) {
+        toast.error('SVG files are not supported for security reasons. Please upload PNG, JPEG, WebP, GIF, or AVIF.');
+        continue;
+      }
+      const res = await daemonRequest({
+        UploadBlob: { file_path: fileName, mime_type: mimeType, group_id: groupId },
+      }).catch(() => null);
+      const dataUrl = await readFileAsRasterDataUrl(file);
+      if (hasVariant(res, 'BlobUploaded')) {
+        const meta = { ...res.BlobUploaded, filename: fileName, mime_type: mimeType, size_bytes: file.size || res.BlobUploaded.size_bytes };
+        staged.push(meta);
+        if (dataUrl) previews[meta.blob_hash] = dataUrl;
+      } else {
+        const hash = syntheticBlobHash(`${fileName}-${file.size}-${Date.now()}`);
+        staged.push({
+          blob_hash: hash,
+          filename: fileName,
+          mime_type: mimeType,
+          size_bytes: file.size,
+          width: null,
+          height: null,
+          blurhash: null,
+          thumb_blob_hash: null,
+          seeder_count: 1,
+        });
+        if (dataUrl) previews[hash] = dataUrl;
+      }
+    }
+    if (staged.length > 0) {
+      set((s) => ({
+        pendingAttachments: [...s.pendingAttachments, ...staged].slice(0, 10),
+        attachmentPreviewUrls: { ...s.attachmentPreviewUrls, ...previews },
+      }));
+    }
+  },
+
   removePendingAttachment: (blobHash) =>
-    set((s) => ({
-      pendingAttachments: s.pendingAttachments.filter((a) => a.blob_hash !== blobHash),
-    })),
+    set((s) => {
+      const nextPreviews = { ...s.attachmentPreviewUrls };
+      delete nextPreviews[blobHash];
+      return {
+        pendingAttachments: s.pendingAttachments.filter((a) => a.blob_hash !== blobHash),
+        attachmentPreviewUrls: nextPreviews,
+      };
+    }),
 
   downloadBlob: async (blobHash, filename) => {
     await daemonRequest({
@@ -1603,6 +1783,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     const res = await daemonRequest({
       JoinVoiceChannel: { group_id: groupId, channel_id: channelId },
     }).catch(() => null);
+    playVoiceSound('join', get().audioPrefs.voiceSounds);
     set({
       joinedVoiceGroupId: groupId,
       joinedVoiceChannelId: channelId,
@@ -1629,6 +1810,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     const prevGroupId = get().activeGroupId;
     const prevChannelId = get().activeChannelId;
     await daemonRequest('LeaveVoiceChannel').catch(() => null);
+    playVoiceSound('leave', get().audioPrefs.voiceSounds);
     const channels = prevGroupId ? (get().channelsByGroup[prevGroupId] ?? []) : [];
     const onVoiceChannel = channels.some((c) => c.id === prevChannelId && c.kind === 'Voice');
     const firstText = channels.find((c) => c.kind === 'Text');
@@ -1645,6 +1827,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   toggleMute: async () => {
     const nextMuted = !get().muted;
     set({ muted: nextMuted });
+    playVoiceSound(nextMuted ? 'mute' : 'unmute', get().audioPrefs.voiceSounds);
     await daemonRequest({ SetVoiceState: { muted: nextMuted, deafened: get().deafened } }).catch(
       () => null,
     );
@@ -1654,6 +1837,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     const nextDeafened = !get().deafened;
     const nextMuted = nextDeafened ? true : get().muted;
     set({ deafened: nextDeafened, muted: nextMuted });
+    playVoiceSound(nextDeafened ? 'mute' : 'unmute', get().audioPrefs.voiceSounds);
     await daemonRequest({ SetVoiceState: { muted: nextMuted, deafened: nextDeafened } }).catch(
       () => null,
     );
