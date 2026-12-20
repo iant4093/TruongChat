@@ -3,7 +3,8 @@
 //! Privacy & SSRF invariants:
 //! - Only invoked explicitly by the message sender (`DaemonRequest::GenerateLinkPreview`);
 //!   message receivers NEVER fetch remote URLs.
-//! - Permits `http://` and `https://` schemes ONLY (rejects `file://`, `javascript:`, `data:`, etc.).
+//! - Permits `https://` scheme ONLY (rejects plaintext `http://`, `file://`, `javascript:`,
+//!   `data:`, etc.) so an ISP or Wi-Fi attacker cannot observe or MITM preview requests.
 //! - Strictly blocks loopback, RFC 1918 private, link-local / cloud IMDS (`169.254.0.0/16`),
 //!   unspecified (`0.0.0.0/8`, `::`), IPv6 ULA (`fc00::/7`), IPv6 link-local (`fe80::/10`),
 //!   IPv4-mapped IPv6 private ranges, `localhost`, and `*.local` hosts both pre-DNS and post-DNS.
@@ -14,8 +15,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, lookup_host};
+use tokio::net::lookup_host;
 use truongchat_protocol::LinkPreview;
 
 /// Maximum response bytes read when extracting OpenGraph metadata (128 KiB).
@@ -39,7 +39,7 @@ pub enum LinkPreviewError {
     FetchFailed(String),
 }
 
-/// Validated `http://` or `https://` target components.
+/// Validated `https://` target components.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedPreviewUrl {
     pub scheme: UrlScheme,
@@ -51,13 +51,12 @@ pub struct ParsedPreviewUrl {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UrlScheme {
-    Http,
     Https,
 }
 
 /// Parses and validates a candidate preview URL without performing network I/O.
 ///
-/// Enforces `http://` or `https://` scheme, rejects embedded credentials and control chars,
+/// Enforces `https://` scheme only, rejects embedded credentials and control chars,
 /// and rejects blocked local hostnames (`localhost`, `*.local`) and non-public IP literals.
 pub fn validate_preview_url(raw_url: &str) -> Result<ParsedPreviewUrl, LinkPreviewError> {
     let trimmed = raw_url.trim();
@@ -77,11 +76,9 @@ pub fn validate_preview_url(raw_url: &str) -> Result<ParsedPreviewUrl, LinkPrevi
 
     let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
         (UrlScheme::Https, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        (UrlScheme::Http, r)
     } else {
         return Err(LinkPreviewError::InvalidUrl(
-            "Only http:// and https:// schemes are permitted".into(),
+            "Only HTTPS links support previews to protect your privacy.".into(),
         ));
     };
 
@@ -109,10 +106,7 @@ pub fn validate_preview_url(raw_url: &str) -> Result<ParsedPreviewUrl, LinkPrevi
         ));
     }
 
-    let default_port = match scheme {
-        UrlScheme::Http => 80,
-        UrlScheme::Https => 443,
-    };
+    let default_port = 443;
 
     let (host_raw, port) = if let Some(bracketed) = authority.strip_prefix('[') {
         let Some((ipv6_host, after)) = bracketed.split_once(']') else {
@@ -340,53 +334,9 @@ pub async fn generate_link_preview(raw_url: &str) -> Result<Option<LinkPreview>,
     let parsed = validate_preview_url(raw_url)?;
     let addr = resolve_public_addr(&parsed).await?;
 
-    let html = match parsed.scheme {
-        UrlScheme::Http => fetch_http_html(addr, &parsed).await?,
-        UrlScheme::Https => fetch_https_html(addr, &parsed).await?,
-    };
+    let html = fetch_https_html(addr, &parsed).await?;
 
     Ok(parse_opengraph_html(&parsed.normalized_url, &html))
-}
-
-async fn fetch_http_html(
-    addr: SocketAddr,
-    parsed: &ParsedPreviewUrl,
-) -> Result<String, LinkPreviewError> {
-    tokio::time::timeout(PREVIEW_FETCH_TIMEOUT, async {
-        let mut stream = TcpStream::connect(addr)
-            .await
-            .map_err(|e| LinkPreviewError::FetchFailed(format!("TCP connect failed: {e}")))?;
-
-        let host_header = if parsed.port == 80 {
-            parsed.host.clone()
-        } else {
-            format!("{}:{}", parsed.host, parsed.port)
-        };
-        let req = format!(
-            "GET {} HTTP/1.1\r\n\
-             Host: {host_header}\r\n\
-             User-Agent: TruongChat-LinkPreview/1.0\r\n\
-             Accept: text/html, application/xhtml+xml;q=0.9\r\n\
-             Accept-Encoding: identity\r\n\
-             Connection: close\r\n\r\n",
-            parsed.path_and_query
-        );
-        stream
-            .write_all(req.as_bytes())
-            .await
-            .map_err(|e| LinkPreviewError::FetchFailed(format!("HTTP write failed: {e}")))?;
-
-        let mut raw = Vec::with_capacity(8192);
-        let mut limited = stream.take((MAX_PREVIEW_FETCH_BYTES + 8192) as u64);
-        limited
-            .read_to_end(&mut raw)
-            .await
-            .map_err(|e| LinkPreviewError::FetchFailed(format!("HTTP read failed: {e}")))?;
-
-        extract_http_html_body(&raw)
-    })
-    .await
-    .map_err(|_| LinkPreviewError::FetchFailed("HTTP fetch timed out".into()))?
 }
 
 async fn fetch_https_html(
@@ -434,74 +384,6 @@ async fn fetch_https_html(
     }
     let slice = &output.stdout[..output.stdout.len().min(MAX_PREVIEW_FETCH_BYTES)];
     Ok(String::from_utf8_lossy(slice).into_owned())
-}
-
-fn extract_http_html_body(raw: &[u8]) -> Result<String, LinkPreviewError> {
-    let Some(split_pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return Err(LinkPreviewError::FetchFailed(
-            "Malformed HTTP response".into(),
-        ));
-    };
-    let head = String::from_utf8_lossy(&raw[..split_pos]);
-    let status_line = head.lines().next().unwrap_or("");
-    let status_code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    if !(200..300).contains(&status_code) {
-        return Err(LinkPreviewError::FetchFailed(format!(
-            "HTTP status {status_code}"
-        )));
-    }
-
-    let mut is_chunked = false;
-    let mut is_html = true;
-    for line in head.lines().skip(1) {
-        if let Some((name, value)) = line.split_once(':') {
-            let val = value.trim().to_ascii_lowercase();
-            if name.eq_ignore_ascii_case("transfer-encoding") && val.contains("chunked") {
-                is_chunked = true;
-            } else if name.eq_ignore_ascii_case("content-type") {
-                is_html = val.contains("text/html") || val.contains("application/xhtml");
-            }
-        }
-    }
-    if !is_html {
-        return Ok(String::new());
-    }
-
-    let body_raw = &raw[split_pos + 4..];
-    let capped = &body_raw[..body_raw.len().min(MAX_PREVIEW_FETCH_BYTES)];
-    let body_bytes = if is_chunked {
-        decode_chunked_capped(capped, MAX_PREVIEW_FETCH_BYTES)
-    } else {
-        capped.to_vec()
-    };
-    Ok(String::from_utf8_lossy(&body_bytes).into_owned())
-}
-
-fn decode_chunked_capped(input: &[u8], cap: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut pos = 0;
-    while pos < input.len() && out.len() < cap {
-        let Some(crlf) = input[pos..].windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let size_line = std::str::from_utf8(&input[pos..pos + crlf]).unwrap_or("");
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
-            break;
-        };
-        pos += crlf + 2;
-        if chunk_len == 0 || pos >= input.len() {
-            break;
-        }
-        let avail = (input.len() - pos).min(chunk_len).min(cap - out.len());
-        out.extend_from_slice(&input[pos..pos + avail]);
-        pos = pos.saturating_add(chunk_len).saturating_add(2);
-    }
-    out
 }
 
 /// Parses OpenGraph `<meta property="og:title|og:description|og:site_name">` and `<title>` tags
@@ -704,9 +586,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_schemes_and_rejects_non_http() {
+    fn validates_https_only_and_rejects_http_and_other_schemes() {
         assert!(validate_preview_url("https://example.com/article").is_ok());
-        assert!(validate_preview_url("http://example.com:8080/page?a=1#top").is_ok());
+        assert!(validate_preview_url("https://example.com:8443/page?a=1#top").is_ok());
+
+        for bad_http in [
+            "http://example.com/",
+            "http://example.com:8080/page?a=1#top",
+        ] {
+            assert_eq!(
+                validate_preview_url(bad_http),
+                Err(LinkPreviewError::InvalidUrl(
+                    "Only HTTPS links support previews to protect your privacy.".into(),
+                )),
+                "expected HTTPS-only rejection for {bad_http:?}"
+            );
+        }
 
         for bad in [
             "",
@@ -732,33 +627,33 @@ mod tests {
     #[test]
     fn strictly_blocks_all_ssrf_private_loopback_and_local_targets() {
         let blocked_urls = [
-            "http://127.0.0.1/",
-            "http://127.0.0.2:8080/secret",
-            "http://127.255.255.254/",
-            "http://10.0.0.1/admin",
-            "http://10.255.0.5/",
-            "http://172.16.0.1/",
-            "http://172.31.255.254/",
-            "http://192.168.0.1/",
-            "http://192.168.1.100:9000/",
-            "http://169.254.169.254/latest/meta-data/",
-            "http://0.0.0.0/",
-            "http://0.1.2.3/",
-            "http://[::1]/",
-            "http://[::]/",
-            "http://[fc00::1]/",
-            "http://[fd12:3456:789a::1]/",
-            "http://[fe80::1]/",
-            "http://[::ffff:127.0.0.1]/",
-            "http://[::ffff:10.0.0.1]/",
-            "http://[::ffff:169.254.169.254]/",
-            "http://localhost/metrics",
+            "https://127.0.0.1/",
+            "https://127.0.0.2:8080/secret",
+            "https://127.255.255.254/",
+            "https://10.0.0.1/admin",
+            "https://10.255.0.5/",
+            "https://172.16.0.1/",
+            "https://172.31.255.254/",
+            "https://192.168.0.1/",
+            "https://192.168.1.100:9000/",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://0.0.0.0/",
+            "https://0.1.2.3/",
+            "https://[::1]/",
+            "https://[::]/",
+            "https://[fc00::1]/",
+            "https://[fd12:3456:789a::1]/",
+            "https://[fe80::1]/",
+            "https://[::ffff:127.0.0.1]/",
+            "https://[::ffff:10.0.0.1]/",
+            "https://[::ffff:169.254.169.254]/",
+            "https://localhost/metrics",
             "https://sub.localhost/",
-            "http://printer.local/",
-            "http://router.LOCAL/",
-            "http://2130706433/",
-            "http://0x7f000001/",
-            "http://100.64.0.1/",
+            "https://printer.local/",
+            "https://router.LOCAL/",
+            "https://2130706433/",
+            "https://0x7f000001/",
+            "https://100.64.0.1/",
         ];
 
         for url in blocked_urls {
@@ -826,8 +721,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn generate_link_preview_blocks_loopback_http_server() {
-        let res = generate_link_preview("http://127.0.0.1:80/secret").await;
+    async fn generate_link_preview_blocks_loopback_and_plaintext_http() {
+        let res = generate_link_preview("https://127.0.0.1:443/secret").await;
         assert!(matches!(res, Err(LinkPreviewError::SsrfBlocked(_))));
+        let http_res = generate_link_preview("http://example.com/").await;
+        assert_eq!(
+            http_res,
+            Err(LinkPreviewError::InvalidUrl(
+                "Only HTTPS links support previews to protect your privacy.".into(),
+            ))
+        );
     }
 }

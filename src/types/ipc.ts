@@ -318,6 +318,23 @@ export interface VoiceRosterEntry {
   joined_at_ms: number;
 }
 
+export interface AppLockStatus {
+  enabled: boolean;
+  locked: boolean;
+  auto_lock_minutes: number;
+  failed_attempts: number;
+  retry_after_ms: number;
+  storage_encrypted_at_rest: boolean;
+}
+
+export interface PeerSafetyNumber {
+  peer_id: PeerId;
+  fingerprint: string;
+  formatted_groups: string[];
+  verified: boolean;
+  verified_at_ms: number | null;
+}
+
 // ---------------------------------------------------------------------------
 // Daemon <-> UI IPC Contracts
 // ---------------------------------------------------------------------------
@@ -729,7 +746,18 @@ export type DaemonRequest =
   | { ClearGroupBlobCache: { group_id: GroupId } }
   | { GenerateLinkPreview: { url: string } }
   | 'CreateDevicePairingChallenge'
-  | { CompleteDevicePairing: { code: string; device_name: string } };
+  | { CompleteDevicePairing: { code: string; device_name: string } }
+  // Encryption-at-rest, app passcode lock & MITM safety number verification
+  | 'GetLockStatus'
+  | { EnablePasscode: { passcode: string; auto_lock_minutes: number } }
+  | { ChangePasscode: { current_passcode: string; new_passcode: string } }
+  | { DisablePasscode: { current_passcode: string } }
+  | { SetAutoLockMinutes: { minutes: number } }
+  | 'LockApp'
+  | { UnlockApp: { passcode: string } }
+  | 'TouchActivity'
+  | { GetPeerSafetyNumber: { peer_id: PeerId } }
+  | { SetPeerVerified: { peer_id: PeerId; verified: boolean } };
 
 export type DaemonResponse =
   | { Pong: { protocol_version: number; timestamp_ms: number } }
@@ -761,7 +789,10 @@ export type DaemonResponse =
   | { SoundboardClips: SoundboardClip[] }
   | { StorageQuota: StorageQuotaConfig }
   | { LinkPreview: LinkPreview | null }
-  | { DevicePairing: DevicePairingChallenge };
+  | { DevicePairing: DevicePairingChallenge }
+  // Encryption-at-rest, app passcode lock & MITM safety number verification
+  | { LockStatus: AppLockStatus }
+  | { PeerSafetyNumber: PeerSafetyNumber };
 
 export type DaemonEvent =
   | { StatusChanged: DaemonStatus }
@@ -799,7 +830,11 @@ export type DaemonEvent =
   | { AudioDeviceChanged: AudioDeviceInfo[] }
   | { RelayTreeUpdated: RelayTreeSnapshot }
   | { StreamStatsUpdated: StreamStatsSnapshot }
-  | { SoundboardPlayed: { group_id: GroupId; clip_id: string; played_by: PeerId } };
+  | { SoundboardPlayed: { group_id: GroupId; clip_id: string; played_by: PeerId } }
+  // Encryption-at-rest, app passcode lock & MITM safety number verification
+  | 'AppLocked'
+  | { AppUnlocked: AppLockStatus }
+  | { PeerVerificationChanged: { peer_id: PeerId; verified: boolean } };
 
 export interface IpcRequestFrame {
   request_id: number;

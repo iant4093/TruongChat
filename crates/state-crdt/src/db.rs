@@ -9,11 +9,14 @@ use rusqlite::{Connection, OptionalExtension, params};
 use truongchat_protocol::{
     AttachmentMeta, BlobHash, ChannelId, ChannelKind, ChannelMeta, ChatMessage, CustomEmote,
     DeviceRecord, EpochId, GroupId, GroupSummary, LinkPreview, MemberRecord, MemberRole, MessageId,
-    PeerId, ReactionSummary, ReactionUpdate, SearchResult, UserProfile, X25519PublicKey,
+    PeerId, PeerSafetyNumber, ReactionSummary, ReactionUpdate, SearchResult, UserProfile,
+    X25519PublicKey,
 };
 
 use crate::StateCrdtError;
-use crate::crypto::EpochKey;
+use crate::app_lock::{StorageKey, restrict_file_permissions};
+use crate::crypto::{EpochKey, compute_safety_number, constant_time_eq};
+use crate::now_ms;
 
 /// Metadata record for a cached content-addressed blob managed by LRU quota GC.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,8 +40,13 @@ pub struct KnownPeerRecord {
 }
 
 /// Thread-safe SQLite WAL + FTS5 database handle.
+///
+/// When opened with a [`StorageKey`], sensitive columns are encrypted at rest with `TCAT`
+/// (`ChaCha20-Poly1305`) and FTS5 lives strictly inside an attached `:memory:` database
+/// (`mem_fts.messages_fts`) so zero plaintext ever touches disk.
 pub struct StateDb {
     conn: Mutex<Connection>,
+    storage_key: Option<StorageKey>,
 }
 
 impl Drop for StateDb {
@@ -50,22 +58,55 @@ impl Drop for StateDb {
 }
 
 impl StateDb {
-    /// Opens (or creates) a WAL-mode SQLite database at `path`.
+    /// Opens (or creates) a WAL-mode SQLite database at `path` (legacy unencrypted mode).
     pub fn open(path: &Path) -> Result<Self, StateCrdtError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
-        Self::init_conn(conn)
+        Self::init_conn(conn, None)
+    }
+
+    /// Opens (or creates) an encrypted-at-rest WAL-mode SQLite database at `path`.
+    ///
+    /// Sensitive columns are AEAD-encrypted with `storage_key`, any legacy plaintext rows or
+    /// on-disk `main.messages_fts` index are migrated and vacuumed in place, and full-text search
+    /// runs exclusively in an attached `:memory:` FTS5 database.
+    pub fn open_encrypted(path: &Path, storage_key: StorageKey) -> Result<Self, StateCrdtError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        restrict_file_permissions(path);
+        Self::init_conn(conn, Some(storage_key))
     }
 
     /// Opens an in-memory SQLite database with FTS5 enabled (ideal for tests).
     pub fn open_in_memory() -> Result<Self, StateCrdtError> {
         let conn = Connection::open_in_memory()?;
-        Self::init_conn(conn)
+        Self::init_conn(conn, None)
     }
 
-    fn init_conn(conn: Connection) -> Result<Self, StateCrdtError> {
+    /// Opens an in-memory SQLite database with column encryption and `:memory:` FTS5 enabled.
+    pub fn open_in_memory_encrypted(storage_key: StorageKey) -> Result<Self, StateCrdtError> {
+        let conn = Connection::open_in_memory()?;
+        Self::init_conn(conn, Some(storage_key))
+    }
+
+    /// Alias for [`Self::open_in_memory_encrypted`].
+    pub fn in_memory_encrypted(storage_key: StorageKey) -> Result<Self, StateCrdtError> {
+        Self::open_in_memory_encrypted(storage_key)
+    }
+
+    /// Returns `true` when this database encrypts sensitive columns at rest and keeps FTS5 in RAM.
+    pub fn is_encrypted(&self) -> bool {
+        self.storage_key.is_some()
+    }
+
+    fn init_conn(
+        mut conn: Connection,
+        storage_key: Option<StorageKey>,
+    ) -> Result<Self, StateCrdtError> {
         // Must be set before any tables are created so new DB files physically shrink on vacuum.
         conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
         conn.execute_batch(
@@ -78,13 +119,33 @@ impl StateDb {
              PRAGMA mmap_size = 67108864;",
         )?;
         conn.execute_batch(SCHEMA_SQL)?;
-        migrate_messages_fts_if_needed(&conn)?;
+
+        if let Some(ref key) = storage_key {
+            conn.execute_batch("PRAGMA secure_delete = ON;")?;
+            migrate_to_encrypted_and_drop_disk_fts(&mut conn, key)?;
+            verify_encryption_key_against_sample(&conn, key)?;
+            attach_and_populate_memory_fts(&mut conn, key)?;
+        } else {
+            migrate_messages_fts_if_needed(&conn)?;
+        }
+
         Ok(Self {
             conn: Mutex::new(conn),
+            storage_key,
         })
     }
 
     pub fn upsert_group(&self, group: &GroupSummary) -> Result<(), StateCrdtError> {
+        let (name, description) = match &self.storage_key {
+            Some(key) => (
+                key.encrypt_text_at_rest(&aad_group_name(group.id.as_str()), &group.name)?,
+                key.encrypt_opt_text_at_rest(
+                    &aad_group_desc(group.id.as_str()),
+                    group.description.as_deref(),
+                )?,
+            ),
+            None => (group.name.clone(), group.description.clone()),
+        };
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO groups (id, name, description, icon_blob, current_epoch, member_count, unread_count, mention_count, created_at_ms)
@@ -99,8 +160,8 @@ impl StateDb {
                mention_count = excluded.mention_count",
             params![
                 group.id.as_str(),
-                group.name,
-                group.description,
+                name,
+                description,
                 group.icon_blob.as_ref().map(BlobHash::as_str),
                 group.current_epoch.value() as i64,
                 group.member_count as i64,
@@ -114,14 +175,16 @@ impl StateDb {
 
     pub fn get_group(&self, group_id: &GroupId) -> Result<Option<GroupSummary>, StateCrdtError> {
         let conn = self.conn.lock();
-        conn.query_row(
-            "SELECT id, name, description, icon_blob, current_epoch, member_count, unread_count, mention_count, created_at_ms
-             FROM groups WHERE id = ?1",
-            params![group_id.as_str()],
-            row_to_group,
-        )
-        .optional()
-        .map_err(Into::into)
+        let raw = conn
+            .query_row(
+                "SELECT id, name, description, icon_blob, current_epoch, member_count, unread_count, mention_count, created_at_ms
+                 FROM groups WHERE id = ?1",
+                params![group_id.as_str()],
+                read_raw_group,
+            )
+            .optional()?;
+        raw.map(|g| decrypt_group_row(g, self.storage_key.as_ref()))
+            .transpose()
     }
 
     pub fn list_groups(&self) -> Result<Vec<GroupSummary>, StateCrdtError> {
@@ -131,12 +194,15 @@ impl StateDb {
              FROM groups ORDER BY created_at_ms ASC, id ASC",
         )?;
         let rows = stmt
-            .query_map([], row_to_group)?
+            .query_map([], read_raw_group)?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        rows.into_iter()
+            .map(|g| decrypt_group_row(g, self.storage_key.as_ref()))
+            .collect()
     }
 
     pub fn delete_group(&self, group_id: &GroupId) -> Result<(), StateCrdtError> {
+        let encrypted = self.storage_key.is_some();
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         {
@@ -157,8 +223,8 @@ impl StateDb {
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             for (rid, content, author_id, gid, cid, mid) in rows {
-                if !content.trim().is_empty() {
-                    fts_delete_entry(&tx, rid, &content, &author_id, &gid, &cid, &mid)?;
+                if encrypted || !content.trim().is_empty() {
+                    fts_delete_entry(&tx, encrypted, rid, &content, &author_id, &gid, &cid, &mid)?;
                 }
             }
         }
@@ -171,6 +237,16 @@ impl StateDb {
     }
 
     pub fn upsert_channel(&self, channel: &ChannelMeta) -> Result<(), StateCrdtError> {
+        let (name, topic) = match &self.storage_key {
+            Some(key) => (
+                key.encrypt_text_at_rest(&aad_channel_name(channel.id.as_str()), &channel.name)?,
+                key.encrypt_opt_text_at_rest(
+                    &aad_channel_topic(channel.id.as_str()),
+                    channel.topic.as_deref(),
+                )?,
+            ),
+            None => (channel.name.clone(), channel.topic.clone()),
+        };
         let conn = self.conn.lock();
         let kind_str = match channel.kind {
             ChannelKind::Text => "text",
@@ -188,8 +264,8 @@ impl StateDb {
             params![
                 channel.id.as_str(),
                 channel.group_id.as_str(),
-                channel.name,
-                channel.topic,
+                name,
+                topic,
                 kind_str,
                 channel.position as i64,
                 channel.created_at_ms as i64,
@@ -200,6 +276,7 @@ impl StateDb {
     }
 
     pub fn delete_channel(&self, channel_id: &ChannelId) -> Result<(), StateCrdtError> {
+        let encrypted = self.storage_key.is_some();
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         {
@@ -220,8 +297,8 @@ impl StateDb {
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             for (rid, content, author_id, gid, cid, mid) in rows {
-                if !content.trim().is_empty() {
-                    fts_delete_entry(&tx, rid, &content, &author_id, &gid, &cid, &mid)?;
+                if encrypted || !content.trim().is_empty() {
+                    fts_delete_entry(&tx, encrypted, rid, &content, &author_id, &gid, &cid, &mid)?;
                 }
             }
         }
@@ -263,7 +340,19 @@ impl StateDb {
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        if let Some(ref key) = self.storage_key {
+            rows.into_iter()
+                .map(|mut ch| {
+                    ch.name =
+                        key.decrypt_text_at_rest(&aad_channel_name(ch.id.as_str()), &ch.name)?;
+                    ch.topic =
+                        key.decrypt_opt_text_at_rest(&aad_channel_topic(ch.id.as_str()), ch.topic)?;
+                    Ok(ch)
+                })
+                .collect()
+        } else {
+            Ok(rows)
+        }
     }
 
     pub fn upsert_member(
@@ -271,10 +360,23 @@ impl StateDb {
         group_id: &GroupId,
         member: &MemberRecord,
     ) -> Result<(), StateCrdtError> {
-        let profile_json = serde_json::to_string(&member.profile)
+        let raw_profile_json = serde_json::to_string(&member.profile)
             .map_err(|e| StateCrdtError::Codec(e.to_string()))?;
-        let devices_json = serde_json::to_string(&member.devices)
+        let raw_devices_json = serde_json::to_string(&member.devices)
             .map_err(|e| StateCrdtError::Codec(e.to_string()))?;
+        let (profile_json, devices_json) = match &self.storage_key {
+            Some(key) => (
+                key.encrypt_text_at_rest(
+                    &aad_member_profile(group_id.as_str(), member.peer_id.as_str()),
+                    &raw_profile_json,
+                )?,
+                key.encrypt_text_at_rest(
+                    &aad_member_devices(group_id.as_str(), member.peer_id.as_str()),
+                    &raw_devices_json,
+                )?,
+            ),
+            None => (raw_profile_json, raw_devices_json),
+        };
         let role_str = role_to_str(member.role);
 
         let conn = self.conn.lock();
@@ -311,32 +413,68 @@ impl StateDb {
         )?;
         let rows = stmt
             .query_map(params![group_id.as_str()], |row| {
-                let role_str: String = row.get(2)?;
-                let profile_json: String = row.get(3)?;
-                let devices_json: String = row.get(7)?;
-                let profile: UserProfile = serde_json::from_str(&profile_json).unwrap_or_default();
-                let devices: Vec<DeviceRecord> =
-                    serde_json::from_str(&devices_json).unwrap_or_default();
-                Ok(MemberRecord {
-                    peer_id: PeerId(row.get(0)?),
-                    x25519_pubkey: X25519PublicKey(row.get(1)?),
-                    role: str_to_role(&role_str),
-                    profile,
-                    joined_at_ms: row.get::<_, i64>(4)? as u64,
-                    revoked: row.get::<_, i64>(5)? != 0,
-                    revoked_at_ms: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
-                    devices,
-                })
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)? as u64,
+                    row.get::<_, i64>(5)? != 0,
+                    row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+                    row.get::<_, String>(7)?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        let gid = group_id.as_str();
+        rows.into_iter()
+            .map(
+                |(
+                    peer_id,
+                    x25519_pubkey,
+                    role_str,
+                    profile_raw,
+                    joined_at_ms,
+                    revoked,
+                    revoked_at_ms,
+                    devices_raw,
+                )| {
+                    let (profile_json, devices_json) = match &self.storage_key {
+                        Some(key) => (
+                            key.decrypt_text_at_rest(
+                                &aad_member_profile(gid, &peer_id),
+                                &profile_raw,
+                            )?,
+                            key.decrypt_text_at_rest(
+                                &aad_member_devices(gid, &peer_id),
+                                &devices_raw,
+                            )?,
+                        ),
+                        None => (profile_raw, devices_raw),
+                    };
+                    let profile: UserProfile =
+                        serde_json::from_str(&profile_json).unwrap_or_default();
+                    let devices: Vec<DeviceRecord> =
+                        serde_json::from_str(&devices_json).unwrap_or_default();
+                    Ok(MemberRecord {
+                        peer_id: PeerId(peer_id),
+                        x25519_pubkey: X25519PublicKey(x25519_pubkey),
+                        role: str_to_role(&role_str),
+                        profile,
+                        joined_at_ms,
+                        revoked,
+                        revoked_at_ms,
+                        devices,
+                    })
+                },
+            )
+            .collect()
     }
 
     /// Inserts or updates a chat message and keeps `messages_fts` strictly synchronized.
     pub fn upsert_message(&self, msg: &ChatMessage) -> Result<(), StateCrdtError> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        upsert_message_on_conn(&tx, msg)?;
+        upsert_message_on_conn(&tx, msg, self.storage_key.as_ref())?;
         tx.commit()?;
         Ok(())
     }
@@ -349,13 +487,14 @@ impl StateDb {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         for msg in msgs {
-            upsert_message_on_conn(&tx, msg)?;
+            upsert_message_on_conn(&tx, msg, self.storage_key.as_ref())?;
         }
         tx.commit()?;
         Ok(())
     }
 
     pub fn mark_message_deleted(&self, message_id: &MessageId) -> Result<(), StateCrdtError> {
+        let encrypted = self.storage_key.is_some();
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         let existing: Option<(i64, String, String, String, String, String, i64)> = tx
@@ -386,10 +525,11 @@ impl StateDb {
             old_deleted,
         )) = existing
             && old_deleted == 0
-            && !old_content.trim().is_empty()
+            && (encrypted || !old_content.trim().is_empty())
         {
             fts_delete_entry(
                 &tx,
+                encrypted,
                 rid,
                 &old_content,
                 &old_author_id,
@@ -398,9 +538,13 @@ impl StateDb {
                 &old_id,
             )?;
         }
+        let empty_content = match &self.storage_key {
+            Some(key) => key.encrypt_text_at_rest(&aad_msg_content(message_id.as_str()), "")?,
+            None => String::new(),
+        };
         tx.execute(
-            "UPDATE messages SET deleted = 1, content = '' WHERE id = ?1",
-            params![message_id.as_str()],
+            "UPDATE messages SET deleted = 1, content = ?1 WHERE id = ?2",
+            params![empty_content, message_id.as_str()],
         )?;
         tx.commit()?;
         Ok(())
@@ -474,20 +618,22 @@ impl StateDb {
         message_id: &MessageId,
     ) -> Result<Option<ChatMessage>, StateCrdtError> {
         let conn = self.conn.lock();
-        let mut msg = conn
+        let raw = conn
             .query_row(
                 "SELECT id, group_id, channel_id, author_id, timestamp_ms, content, edited_at_ms, deleted, reply_to, attachments_json, link_preview_json, pinned
                  FROM messages WHERE id = ?1",
                 params![message_id.as_str()],
-                row_to_message,
+                read_raw_message,
             )
             .optional()?;
-        if let Some(ref mut m) = msg {
-            m.reactions = load_reactions_for_messages(&conn, std::slice::from_ref(&m.id))?
-                .remove(&m.id)
-                .unwrap_or_default();
-        }
-        Ok(msg)
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let mut msg = decrypt_message_row(raw, self.storage_key.as_ref())?;
+        msg.reactions = load_reactions_for_messages(&conn, std::slice::from_ref(&msg.id))?
+            .remove(&msg.id)
+            .unwrap_or_default();
+        Ok(Some(msg))
     }
 
     /// Queries paginated messages in chronological order (`oldest -> newest`),
@@ -501,7 +647,7 @@ impl StateDb {
     ) -> Result<(Vec<ChatMessage>, bool), StateCrdtError> {
         let fetch_limit = (limit.max(1) as i64) + 1;
         let conn = self.conn.lock();
-        let mut msgs = if let Some(before) = before_timestamp_ms {
+        let mut raw_msgs = if let Some(before) = before_timestamp_ms {
             let mut stmt = conn.prepare(
                 "SELECT id, group_id, channel_id, author_id, timestamp_ms, content, edited_at_ms, deleted, reply_to, attachments_json, link_preview_json, pinned
                  FROM messages
@@ -516,7 +662,7 @@ impl StateDb {
                     before as i64,
                     fetch_limit
                 ],
-                row_to_message,
+                read_raw_message,
             )?
             .collect::<Result<Vec<_>, _>>()?
         } else {
@@ -529,17 +675,21 @@ impl StateDb {
             )?;
             stmt.query_map(
                 params![group_id.as_str(), channel_id.as_str(), fetch_limit],
-                row_to_message,
+                read_raw_message,
             )?
             .collect::<Result<Vec<_>, _>>()?
         };
 
-        let has_more = msgs.len() as i64 > limit.max(1) as i64;
+        let has_more = raw_msgs.len() as i64 > limit.max(1) as i64;
         if has_more {
-            msgs.pop();
+            raw_msgs.pop();
         }
-        msgs.reverse();
+        raw_msgs.reverse();
 
+        let mut msgs: Vec<ChatMessage> = raw_msgs
+            .into_iter()
+            .map(|r| decrypt_message_row(r, self.storage_key.as_ref()))
+            .collect::<Result<Vec<_>, _>>()?;
         let ids: Vec<MessageId> = msgs.iter().map(|m| m.id.clone()).collect();
         let mut reactions_map = load_reactions_for_messages(&conn, &ids)?;
         for m in &mut msgs {
@@ -551,6 +701,9 @@ impl StateDb {
     }
 
     /// Full-text search powered by SQLite FTS5 `bm25` ranking and highlighted snippets.
+    ///
+    /// When encrypted, queries strictly against the attached `:memory:` `mem_fts.messages_fts`
+    /// index so zero plaintext search terms or tokens ever hit disk.
     pub fn search_messages(
         &self,
         group_id: &GroupId,
@@ -565,48 +718,103 @@ impl StateDb {
 
         let conn = self.conn.lock();
         let max_rows = limit.max(1) as i64;
-        let mut hits: Vec<(ChatMessage, String, f64)> = if let Some(ch) = channel_id {
-            let mut stmt = conn.prepare(
-                "SELECT m.id, m.group_id, m.channel_id, m.author_id, m.timestamp_ms, m.content, m.edited_at_ms, m.deleted, m.reply_to, m.attachments_json, m.link_preview_json, m.pinned,
-                        snippet(messages_fts, 0, '<b>', '</b>', '…', 16),
-                        bm25(messages_fts)
-                 FROM messages_fts
-                 JOIN messages m ON m.rowid = messages_fts.rowid
-                 WHERE messages_fts MATCH ?1 AND m.group_id = ?2 AND m.channel_id = ?3 AND m.deleted = 0
-                 ORDER BY bm25(messages_fts) ASC, m.timestamp_ms DESC, m.id ASC
-                 LIMIT ?4",
-            )?;
-            stmt.query_map(
-                params![fts_query, group_id.as_str(), ch.as_str(), max_rows],
-                |row| {
+        let encrypted = self.storage_key.is_some();
+        let mut raw_hits: Vec<(RawMessageRow, String, f64)> = match (encrypted, channel_id) {
+            (true, Some(ch)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT m.id, m.group_id, m.channel_id, m.author_id, m.timestamp_ms, m.content, m.edited_at_ms, m.deleted, m.reply_to, m.attachments_json, m.link_preview_json, m.pinned,
+                            snippet(messages_fts, 0, '<b>', '</b>', '…', 16),
+                            bm25(messages_fts)
+                     FROM mem_fts.messages_fts
+                     JOIN main.messages m ON m.rowid = mem_fts.messages_fts.rowid
+                     WHERE messages_fts MATCH ?1 AND m.group_id = ?2 AND m.channel_id = ?3 AND m.deleted = 0
+                     ORDER BY bm25(messages_fts) ASC, m.timestamp_ms DESC, m.id ASC
+                     LIMIT ?4",
+                )?;
+                stmt.query_map(
+                    params![fts_query, group_id.as_str(), ch.as_str(), max_rows],
+                    |row| {
+                        Ok((
+                            read_raw_message(row)?,
+                            row.get::<_, String>(12)?,
+                            row.get::<_, f64>(13)?,
+                        ))
+                    },
+                )?
+                .collect::<Result<Vec<_>, _>>()?
+            }
+            (true, None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT m.id, m.group_id, m.channel_id, m.author_id, m.timestamp_ms, m.content, m.edited_at_ms, m.deleted, m.reply_to, m.attachments_json, m.link_preview_json, m.pinned,
+                            snippet(messages_fts, 0, '<b>', '</b>', '…', 16),
+                            bm25(messages_fts)
+                     FROM mem_fts.messages_fts
+                     JOIN main.messages m ON m.rowid = mem_fts.messages_fts.rowid
+                     WHERE messages_fts MATCH ?1 AND m.group_id = ?2 AND m.deleted = 0
+                     ORDER BY bm25(messages_fts) ASC, m.timestamp_ms DESC, m.id ASC
+                     LIMIT ?3",
+                )?;
+                stmt.query_map(params![fts_query, group_id.as_str(), max_rows], |row| {
                     Ok((
-                        row_to_message(row)?,
+                        read_raw_message(row)?,
                         row.get::<_, String>(12)?,
                         row.get::<_, f64>(13)?,
                     ))
-                },
-            )?
-            .collect::<Result<Vec<_>, _>>()?
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT m.id, m.group_id, m.channel_id, m.author_id, m.timestamp_ms, m.content, m.edited_at_ms, m.deleted, m.reply_to, m.attachments_json, m.link_preview_json, m.pinned,
-                        snippet(messages_fts, 0, '<b>', '</b>', '…', 16),
-                        bm25(messages_fts)
-                 FROM messages_fts
-                 JOIN messages m ON m.rowid = messages_fts.rowid
-                 WHERE messages_fts MATCH ?1 AND m.group_id = ?2 AND m.deleted = 0
-                 ORDER BY bm25(messages_fts) ASC, m.timestamp_ms DESC, m.id ASC
-                 LIMIT ?3",
-            )?;
-            stmt.query_map(params![fts_query, group_id.as_str(), max_rows], |row| {
-                Ok((
-                    row_to_message(row)?,
-                    row.get::<_, String>(12)?,
-                    row.get::<_, f64>(13)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+            }
+            (false, Some(ch)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT m.id, m.group_id, m.channel_id, m.author_id, m.timestamp_ms, m.content, m.edited_at_ms, m.deleted, m.reply_to, m.attachments_json, m.link_preview_json, m.pinned,
+                            snippet(messages_fts, 0, '<b>', '</b>', '…', 16),
+                            bm25(messages_fts)
+                     FROM messages_fts
+                     JOIN messages m ON m.rowid = messages_fts.rowid
+                     WHERE messages_fts MATCH ?1 AND m.group_id = ?2 AND m.channel_id = ?3 AND m.deleted = 0
+                     ORDER BY bm25(messages_fts) ASC, m.timestamp_ms DESC, m.id ASC
+                     LIMIT ?4",
+                )?;
+                stmt.query_map(
+                    params![fts_query, group_id.as_str(), ch.as_str(), max_rows],
+                    |row| {
+                        Ok((
+                            read_raw_message(row)?,
+                            row.get::<_, String>(12)?,
+                            row.get::<_, f64>(13)?,
+                        ))
+                    },
+                )?
+                .collect::<Result<Vec<_>, _>>()?
+            }
+            (false, None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT m.id, m.group_id, m.channel_id, m.author_id, m.timestamp_ms, m.content, m.edited_at_ms, m.deleted, m.reply_to, m.attachments_json, m.link_preview_json, m.pinned,
+                            snippet(messages_fts, 0, '<b>', '</b>', '…', 16),
+                            bm25(messages_fts)
+                     FROM messages_fts
+                     JOIN messages m ON m.rowid = messages_fts.rowid
+                     WHERE messages_fts MATCH ?1 AND m.group_id = ?2 AND m.deleted = 0
+                     ORDER BY bm25(messages_fts) ASC, m.timestamp_ms DESC, m.id ASC
+                     LIMIT ?3",
+                )?;
+                stmt.query_map(params![fts_query, group_id.as_str(), max_rows], |row| {
+                    Ok((
+                        read_raw_message(row)?,
+                        row.get::<_, String>(12)?,
+                        row.get::<_, f64>(13)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+            }
         };
+
+        let mut hits: Vec<(ChatMessage, String, f64)> = raw_hits
+            .drain(..)
+            .map(|(raw, snippet, rank)| {
+                let msg = decrypt_message_row(raw, self.storage_key.as_ref())?;
+                Ok((msg, snippet, rank))
+            })
+            .collect::<Result<Vec<_>, StateCrdtError>>()?;
 
         let ids: Vec<MessageId> = hits.iter().map(|(m, _, _)| m.id.clone()).collect();
         let mut reactions_map = load_reactions_for_messages(&conn, &ids)?;
@@ -626,6 +834,10 @@ impl StateDb {
     }
 
     pub fn upsert_emote(&self, emote: &CustomEmote) -> Result<(), StateCrdtError> {
+        let name = match &self.storage_key {
+            Some(key) => key.encrypt_text_at_rest(&aad_emote_name(&emote.id), &emote.name)?,
+            None => emote.name.clone(),
+        };
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO emotes (id, group_id, name, blob_hash, animated, mime_type, uploader_id, created_at_ms)
@@ -638,7 +850,7 @@ impl StateDb {
             params![
                 emote.id,
                 emote.group_id.as_str(),
-                emote.name,
+                name,
                 emote.blob_hash.as_str(),
                 emote.animated as i64,
                 emote.mime_type,
@@ -669,7 +881,20 @@ impl StateDb {
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        if let Some(ref key) = self.storage_key {
+            let mut decrypted: Vec<CustomEmote> = rows
+                .into_iter()
+                .map(|mut emote| {
+                    emote.name =
+                        key.decrypt_text_at_rest(&aad_emote_name(&emote.id), &emote.name)?;
+                    Ok(emote)
+                })
+                .collect::<Result<Vec<_>, StateCrdtError>>()?;
+            decrypted.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+            Ok(decrypted)
+        } else {
+            Ok(rows)
+        }
     }
 
     pub fn list_pinned(
@@ -678,7 +903,7 @@ impl StateDb {
         channel_id: Option<&ChannelId>,
     ) -> Result<Vec<ChatMessage>, StateCrdtError> {
         let conn = self.conn.lock();
-        let mut msgs = if let Some(ch) = channel_id {
+        let raw_msgs = if let Some(ch) = channel_id {
             let mut stmt = conn.prepare(
                 "SELECT m.id, m.group_id, m.channel_id, m.author_id, m.timestamp_ms, m.content, m.edited_at_ms, m.deleted, m.reply_to, m.attachments_json, m.link_preview_json, m.pinned
                  FROM pinned_messages p
@@ -686,7 +911,7 @@ impl StateDb {
                  WHERE p.group_id = ?1 AND p.channel_id = ?2 AND m.deleted = 0
                  ORDER BY p.pinned_at_ms DESC",
             )?;
-            stmt.query_map(params![group_id.as_str(), ch.as_str()], row_to_message)?
+            stmt.query_map(params![group_id.as_str(), ch.as_str()], read_raw_message)?
                 .collect::<Result<Vec<_>, _>>()?
         } else {
             let mut stmt = conn.prepare(
@@ -696,10 +921,14 @@ impl StateDb {
                  WHERE p.group_id = ?1 AND m.deleted = 0
                  ORDER BY p.pinned_at_ms DESC",
             )?;
-            stmt.query_map(params![group_id.as_str()], row_to_message)?
+            stmt.query_map(params![group_id.as_str()], read_raw_message)?
                 .collect::<Result<Vec<_>, _>>()?
         };
 
+        let mut msgs: Vec<ChatMessage> = raw_msgs
+            .into_iter()
+            .map(|r| decrypt_message_row(r, self.storage_key.as_ref()))
+            .collect::<Result<Vec<_>, _>>()?;
         let ids: Vec<MessageId> = msgs.iter().map(|m| m.id.clone()).collect();
         let mut reactions_map = load_reactions_for_messages(&conn, &ids)?;
         for m in &mut msgs {
@@ -717,6 +946,13 @@ impl StateDb {
         key: &EpochKey,
         created_at_ms: u64,
     ) -> Result<(), StateCrdtError> {
+        let key_bytes: Vec<u8> = match &self.storage_key {
+            Some(sk) => sk.encrypt_at_rest(
+                &aad_epoch_key(group_id.as_str(), epoch_id.value() as i64),
+                key.as_bytes(),
+            )?,
+            None => key.as_bytes().to_vec(),
+        };
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO epoch_keys (group_id, epoch_id, key_bytes, created_at_ms)
@@ -725,7 +961,7 @@ impl StateDb {
             params![
                 group_id.as_str(),
                 epoch_id.value() as i64,
-                key.as_bytes().as_slice(),
+                key_bytes,
                 created_at_ms as i64,
             ],
         )?;
@@ -746,7 +982,14 @@ impl StateDb {
             )
             .optional()?;
         raw.map(|bytes| {
-            let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+            let plain = match &self.storage_key {
+                Some(sk) => sk.decrypt_at_rest(
+                    &aad_epoch_key(group_id.as_str(), epoch_id.value() as i64),
+                    &bytes,
+                )?,
+                None => bytes,
+            };
+            let arr: [u8; 32] = plain.try_into().map_err(|_| {
                 StateCrdtError::Crypto("stored epoch key has invalid byte length".into())
             })?;
             Ok(EpochKey::from_bytes(arr))
@@ -767,7 +1010,11 @@ impl StateDb {
             )
             .optional()?;
         row.map(|(epoch, bytes)| {
-            let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+            let plain = match &self.storage_key {
+                Some(sk) => sk.decrypt_at_rest(&aad_epoch_key(group_id.as_str(), epoch), &bytes)?,
+                None => bytes,
+            };
+            let arr: [u8; 32] = plain.try_into().map_err(|_| {
                 StateCrdtError::Crypto("stored epoch key has invalid byte length".into())
             })?;
             Ok((EpochId(epoch.max(1) as u64), EpochKey::from_bytes(arr)))
@@ -983,6 +1230,10 @@ impl StateDb {
         bytes: &[u8],
         updated_at_ms: u64,
     ) -> Result<(), StateCrdtError> {
+        let data: Vec<u8> = match &self.storage_key {
+            Some(sk) => sk.encrypt_at_rest(&aad_crdt_snapshot(key), bytes)?,
+            None => bytes.to_vec(),
+        };
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO crdt_snapshots (shard_key, kind, data, updated_at_ms)
@@ -991,7 +1242,7 @@ impl StateDb {
                kind = excluded.kind,
                data = excluded.data,
                updated_at_ms = excluded.updated_at_ms",
-            params![key, kind, bytes, updated_at_ms as i64],
+            params![key, kind, data, updated_at_ms as i64],
         )?;
         Ok(())
     }
@@ -1001,13 +1252,21 @@ impl StateDb {
         key: &str,
     ) -> Result<Option<(String, Vec<u8>)>, StateCrdtError> {
         let conn = self.conn.lock();
-        conn.query_row(
-            "SELECT kind, data FROM crdt_snapshots WHERE shard_key = ?1",
-            params![key],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(Into::into)
+        let row: Option<(String, Vec<u8>)> = conn
+            .query_row(
+                "SELECT kind, data FROM crdt_snapshots WHERE shard_key = ?1",
+                params![key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(kind, data)| {
+            let plain = match &self.storage_key {
+                Some(sk) => sk.decrypt_at_rest(&aad_crdt_snapshot(key), &data)?,
+                None => data,
+            };
+            Ok((kind, plain))
+        })
+        .transpose()
     }
 
     pub fn list_crdt_snapshot_keys(&self, kind: &str) -> Result<Vec<String>, StateCrdtError> {
@@ -1031,10 +1290,14 @@ impl StateDb {
     }
 
     pub fn append_crdt_delta(&self, key: &str, bytes: &[u8]) -> Result<(), StateCrdtError> {
+        let data: Vec<u8> = match &self.storage_key {
+            Some(sk) => sk.encrypt_at_rest(&aad_crdt_delta(key), bytes)?,
+            None => bytes.to_vec(),
+        };
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO crdt_deltas (shard_key, data) VALUES (?1, ?2)",
-            params![key, bytes],
+            params![key, data],
         )?;
         Ok(())
     }
@@ -1044,9 +1307,16 @@ impl StateDb {
         let mut stmt =
             conn.prepare("SELECT data FROM crdt_deltas WHERE shard_key = ?1 ORDER BY seq ASC")?;
         let rows = stmt
-            .query_map(params![key], |row| row.get(0))?
+            .query_map(params![key], |row| row.get::<_, Vec<u8>>(0))?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        if let Some(ref sk) = self.storage_key {
+            let aad = aad_crdt_delta(key);
+            rows.into_iter()
+                .map(|d| sk.decrypt_at_rest(&aad, &d))
+                .collect()
+        } else {
+            Ok(rows)
+        }
     }
 
     pub fn delete_crdt_deltas(&self, key: &str) -> Result<(), StateCrdtError> {
@@ -1089,8 +1359,22 @@ impl StateDb {
     /// Caps retained entries per group to `MAX_KNOWN_PEERS_PER_GROUP` (pruning oldest).
     pub fn upsert_known_peer(&self, record: &KnownPeerRecord) -> Result<(), StateCrdtError> {
         const MAX_KNOWN_PEERS_PER_GROUP: i64 = 128;
-        let direct_addrs_json = serde_json::to_string(&record.direct_addrs)
+        let raw_direct_json = serde_json::to_string(&record.direct_addrs)
             .map_err(|e| StateCrdtError::Codec(e.to_string()))?;
+        let direct_empty = record.direct_addrs.is_empty() as i64;
+        let (relay_url, direct_addrs_json) = match &self.storage_key {
+            Some(sk) => (
+                sk.encrypt_opt_text_at_rest(
+                    &aad_known_peer_relay(record.group_id.as_str(), record.peer_id.as_str()),
+                    record.relay_url.as_deref(),
+                )?,
+                sk.encrypt_text_at_rest(
+                    &aad_known_peer_addrs(record.group_id.as_str(), record.peer_id.as_str()),
+                    &raw_direct_json,
+                )?,
+            ),
+            None => (record.relay_url.clone(), raw_direct_json),
+        };
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO known_peers (group_id, peer_id, relay_url, direct_addrs_json, last_seen_ms)
@@ -1098,16 +1382,17 @@ impl StateDb {
              ON CONFLICT(group_id, peer_id) DO UPDATE SET
                relay_url = COALESCE(excluded.relay_url, known_peers.relay_url),
                direct_addrs_json = CASE
-                 WHEN excluded.direct_addrs_json = '[]' THEN known_peers.direct_addrs_json
+                 WHEN ?6 = 1 THEN known_peers.direct_addrs_json
                  ELSE excluded.direct_addrs_json
                END,
                last_seen_ms = MAX(known_peers.last_seen_ms, excluded.last_seen_ms)",
             params![
                 record.group_id.as_str(),
                 record.peer_id.as_str(),
-                record.relay_url,
+                relay_url,
                 direct_addrs_json,
                 record.last_seen_ms as i64,
+                direct_empty,
             ],
         )?;
         conn.execute(
@@ -1138,19 +1423,108 @@ impl StateDb {
         )?;
         let rows = stmt
             .query_map(params![group_id.as_str()], |row| {
-                let direct_json: String = row.get(3)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)? as u64,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|(gid, pid, relay_opt, direct_raw, last_seen_ms)| {
+                let (relay_url, direct_json) = match &self.storage_key {
+                    Some(sk) => (
+                        sk.decrypt_opt_text_at_rest(&aad_known_peer_relay(&gid, &pid), relay_opt)?,
+                        sk.decrypt_text_at_rest(&aad_known_peer_addrs(&gid, &pid), &direct_raw)?,
+                    ),
+                    None => (relay_opt, direct_raw),
+                };
                 let direct_addrs: Vec<String> =
                     serde_json::from_str(&direct_json).unwrap_or_default();
                 Ok(KnownPeerRecord {
-                    group_id: GroupId::new(row.get::<_, String>(0)?),
-                    peer_id: PeerId(row.get(1)?),
-                    relay_url: row.get(2)?,
+                    group_id: GroupId::new(gid),
+                    peer_id: PeerId(pid),
+                    relay_url,
                     direct_addrs,
-                    last_seen_ms: row.get::<_, i64>(4)? as u64,
+                    last_seen_ms,
                 })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+            })
+            .collect()
+    }
+
+    /// Computes the symmetric Signal-style safety number for `(local_peer, remote_peer)` and
+    /// checks whether that exact fingerprint is persisted in `verified_peers`.
+    ///
+    /// If the remote peer's fingerprint ever changes (e.g., key rebind), `verified` automatically
+    /// returns `false` until re-verified.
+    pub fn get_peer_safety_number(
+        &self,
+        local_peer: &PeerId,
+        remote_peer: &PeerId,
+    ) -> Result<PeerSafetyNumber, StateCrdtError> {
+        let (fingerprint, formatted_groups) = compute_safety_number(local_peer, remote_peer);
+        let conn = self.conn.lock();
+        let stored: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT fingerprint, verified_at_ms FROM verified_peers WHERE peer_id = ?1",
+                params![remote_peer.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (verified, verified_at_ms) = match stored {
+            Some((stored_fp, ts))
+                if constant_time_eq(stored_fp.as_bytes(), fingerprint.as_bytes()) =>
+            {
+                (true, Some(ts.max(0) as u64))
+            }
+            _ => (false, None),
+        };
+        Ok(PeerSafetyNumber {
+            peer_id: remote_peer.clone(),
+            fingerprint,
+            formatted_groups,
+            verified,
+            verified_at_ms,
+        })
+    }
+
+    /// Marks `remote_peer` as verified (pinning its current canonical safety number) or clears
+    /// its verification record.
+    pub fn set_peer_verified(
+        &self,
+        local_peer: &PeerId,
+        remote_peer: &PeerId,
+        verified: bool,
+    ) -> Result<PeerSafetyNumber, StateCrdtError> {
+        let (fingerprint, formatted_groups) = compute_safety_number(local_peer, remote_peer);
+        let conn = self.conn.lock();
+        let verified_at_ms = if verified {
+            let ts = now_ms();
+            conn.execute(
+                "INSERT INTO verified_peers (peer_id, fingerprint, verified_at_ms)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(peer_id) DO UPDATE SET
+                   fingerprint = excluded.fingerprint,
+                   verified_at_ms = excluded.verified_at_ms",
+                params![remote_peer.as_str(), fingerprint, ts as i64],
+            )?;
+            Some(ts)
+        } else {
+            conn.execute(
+                "DELETE FROM verified_peers WHERE peer_id = ?1",
+                params![remote_peer.as_str()],
+            )?;
+            None
+        };
+        Ok(PeerSafetyNumber {
+            peer_id: remote_peer.clone(),
+            fingerprint,
+            formatted_groups,
+            verified,
+            verified_at_ms,
+        })
     }
 
     /// Deletes all `crdt_snapshots` and `crdt_deltas` rows belonging to `group_id`.
@@ -1182,10 +1556,7 @@ impl StateDb {
     /// and truncates the WAL file. Used after purging an entire group so disk space returns immediately.
     pub fn optimize_and_full_incremental_vacuum(&self) -> Result<(), StateCrdtError> {
         let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO messages_fts(messages_fts) VALUES('optimize')",
-            [],
-        )?;
+        fts_optimize(&conn, self.storage_key.is_some())?;
         conn.execute_batch("PRAGMA optimize;")?;
         run_incremental_vacuum(&conn, None)?;
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
@@ -1205,10 +1576,7 @@ impl StateDb {
         truncate: bool,
     ) -> Result<(), StateCrdtError> {
         let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO messages_fts(messages_fts) VALUES('optimize')",
-            [],
-        )?;
+        fts_optimize(&conn, self.storage_key.is_some())?;
         conn.execute_batch("PRAGMA optimize;")?;
         if truncate {
             run_incremental_vacuum(&conn, Some(200))?;
@@ -1375,15 +1743,10 @@ CREATE TABLE IF NOT EXISTS crdt_deltas (
 CREATE INDEX IF NOT EXISTS idx_crdt_deltas_shard
     ON crdt_deltas (shard_key, seq ASC);
 
-CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-    content,
-    author_id UNINDEXED,
-    group_id UNINDEXED,
-    channel_id UNINDEXED,
-    id UNINDEXED,
-    content='messages',
-    content_rowid='rowid',
-    tokenize='unicode61 remove_diacritics 2'
+CREATE TABLE IF NOT EXISTS verified_peers (
+    peer_id TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL,
+    verified_at_ms INTEGER NOT NULL
 );
 ";
 
@@ -1415,6 +1778,460 @@ fn run_incremental_vacuum(conn: &Connection, max_pages: Option<u32>) -> Result<(
     while steps < max_steps && rows.next()?.is_some() {
         steps += 1;
     }
+    Ok(())
+}
+
+fn aad_group_name(id: &str) -> Vec<u8> {
+    format!("groups.name:{id}").into_bytes()
+}
+
+fn aad_group_desc(id: &str) -> Vec<u8> {
+    format!("groups.description:{id}").into_bytes()
+}
+
+fn aad_channel_name(id: &str) -> Vec<u8> {
+    format!("channels.name:{id}").into_bytes()
+}
+
+fn aad_channel_topic(id: &str) -> Vec<u8> {
+    format!("channels.topic:{id}").into_bytes()
+}
+
+fn aad_member_profile(group_id: &str, peer_id: &str) -> Vec<u8> {
+    format!("members.profile_json:{group_id}:{peer_id}").into_bytes()
+}
+
+fn aad_member_devices(group_id: &str, peer_id: &str) -> Vec<u8> {
+    format!("members.devices_json:{group_id}:{peer_id}").into_bytes()
+}
+
+fn aad_emote_name(id: &str) -> Vec<u8> {
+    format!("emotes.name:{id}").into_bytes()
+}
+
+fn aad_msg_content(id: &str) -> Vec<u8> {
+    format!("messages.content:{id}").into_bytes()
+}
+
+fn aad_msg_attachments(id: &str) -> Vec<u8> {
+    format!("messages.attachments_json:{id}").into_bytes()
+}
+
+fn aad_msg_link_preview(id: &str) -> Vec<u8> {
+    format!("messages.link_preview_json:{id}").into_bytes()
+}
+
+fn aad_epoch_key(group_id: &str, epoch_id: i64) -> Vec<u8> {
+    format!("epoch_keys.key_bytes:{group_id}:{epoch_id}").into_bytes()
+}
+
+fn aad_crdt_snapshot(shard_key: &str) -> Vec<u8> {
+    format!("crdt_snapshots.data:{shard_key}").into_bytes()
+}
+
+fn aad_crdt_delta(shard_key: &str) -> Vec<u8> {
+    format!("crdt_deltas.data:{shard_key}").into_bytes()
+}
+
+fn aad_known_peer_relay(group_id: &str, peer_id: &str) -> Vec<u8> {
+    format!("known_peers.relay_url:{group_id}:{peer_id}").into_bytes()
+}
+
+fn aad_known_peer_addrs(group_id: &str, peer_id: &str) -> Vec<u8> {
+    format!("known_peers.direct_addrs_json:{group_id}:{peer_id}").into_bytes()
+}
+
+/// Migrates any legacy v1.0.7 plaintext rows across all sensitive columns to `TCAT`/`TCAT1:`
+/// inside a single atomic transaction, drops any on-disk `main.messages_fts` index, and runs
+/// `VACUUM` + `wal_checkpoint(TRUNCATE)` so zero plaintext bytes remain anywhere on disk.
+fn migrate_to_encrypted_and_drop_disk_fts(
+    conn: &mut Connection,
+    key: &StorageKey,
+) -> Result<(), StateCrdtError> {
+    let has_disk_fts: bool = conn
+        .query_row(
+            "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'messages_fts'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+
+    let mut migrated_any = false;
+    let tx = conn.transaction()?;
+
+    // groups.{name, description}
+    {
+        let mut stmt = tx.prepare("SELECT id, name, description FROM groups")?;
+        let rows: Vec<(String, String, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (id, name, desc_opt) in rows {
+            let need_name = !StorageKey::is_encrypted_text(&name);
+            let need_desc = desc_opt
+                .as_deref()
+                .is_some_and(|s| !StorageKey::is_encrypted_text(s));
+            if need_name || need_desc {
+                let enc_name = if need_name {
+                    key.encrypt_text_at_rest(&aad_group_name(&id), &name)?
+                } else {
+                    name
+                };
+                let enc_desc = match desc_opt {
+                    Some(d) if !StorageKey::is_encrypted_text(&d) => {
+                        Some(key.encrypt_text_at_rest(&aad_group_desc(&id), &d)?)
+                    }
+                    other => other,
+                };
+                tx.execute(
+                    "UPDATE groups SET name = ?1, description = ?2 WHERE id = ?3",
+                    params![enc_name, enc_desc, id],
+                )?;
+                migrated_any = true;
+            }
+        }
+    }
+
+    // channels.{name, topic}
+    {
+        let mut stmt = tx.prepare("SELECT id, name, topic FROM channels")?;
+        let rows: Vec<(String, String, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (id, name, topic_opt) in rows {
+            let need_name = !StorageKey::is_encrypted_text(&name);
+            let need_topic = topic_opt
+                .as_deref()
+                .is_some_and(|s| !StorageKey::is_encrypted_text(s));
+            if need_name || need_topic {
+                let enc_name = if need_name {
+                    key.encrypt_text_at_rest(&aad_channel_name(&id), &name)?
+                } else {
+                    name
+                };
+                let enc_topic = match topic_opt {
+                    Some(t) if !StorageKey::is_encrypted_text(&t) => {
+                        Some(key.encrypt_text_at_rest(&aad_channel_topic(&id), &t)?)
+                    }
+                    other => other,
+                };
+                tx.execute(
+                    "UPDATE channels SET name = ?1, topic = ?2 WHERE id = ?3",
+                    params![enc_name, enc_topic, id],
+                )?;
+                migrated_any = true;
+            }
+        }
+    }
+
+    // members.{profile_json, devices_json}
+    {
+        let mut stmt =
+            tx.prepare("SELECT group_id, peer_id, profile_json, devices_json FROM members")?;
+        let rows: Vec<(String, String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (gid, pid, profile_raw, devices_raw) in rows {
+            let need_profile = !StorageKey::is_encrypted_text(&profile_raw);
+            let need_devices = !StorageKey::is_encrypted_text(&devices_raw);
+            if need_profile || need_devices {
+                let enc_profile = if need_profile {
+                    key.encrypt_text_at_rest(&aad_member_profile(&gid, &pid), &profile_raw)?
+                } else {
+                    profile_raw
+                };
+                let enc_devices = if need_devices {
+                    key.encrypt_text_at_rest(&aad_member_devices(&gid, &pid), &devices_raw)?
+                } else {
+                    devices_raw
+                };
+                tx.execute(
+                    "UPDATE members SET profile_json = ?1, devices_json = ?2 WHERE group_id = ?3 AND peer_id = ?4",
+                    params![enc_profile, enc_devices, gid, pid],
+                )?;
+                migrated_any = true;
+            }
+        }
+    }
+
+    // emotes.name
+    {
+        let mut stmt = tx.prepare("SELECT id, name FROM emotes")?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (id, name) in rows {
+            if !StorageKey::is_encrypted_text(&name) {
+                let enc = key.encrypt_text_at_rest(&aad_emote_name(&id), &name)?;
+                tx.execute(
+                    "UPDATE emotes SET name = ?1 WHERE id = ?2",
+                    params![enc, id],
+                )?;
+                migrated_any = true;
+            }
+        }
+    }
+
+    // messages.{content, attachments_json, link_preview_json}
+    {
+        let mut stmt =
+            tx.prepare("SELECT id, content, attachments_json, link_preview_json FROM messages")?;
+        let rows: Vec<(String, String, String, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (id, content, attachments_json, link_preview_opt) in rows {
+            let need_content = !StorageKey::is_encrypted_text(&content);
+            let need_attach = !StorageKey::is_encrypted_text(&attachments_json);
+            let need_preview = link_preview_opt
+                .as_deref()
+                .is_some_and(|s| !StorageKey::is_encrypted_text(s));
+            if need_content || need_attach || need_preview {
+                let enc_content = if need_content {
+                    key.encrypt_text_at_rest(&aad_msg_content(&id), &content)?
+                } else {
+                    content
+                };
+                let enc_attach = if need_attach {
+                    key.encrypt_text_at_rest(&aad_msg_attachments(&id), &attachments_json)?
+                } else {
+                    attachments_json
+                };
+                let enc_preview = match link_preview_opt {
+                    Some(s) if !StorageKey::is_encrypted_text(&s) => {
+                        Some(key.encrypt_text_at_rest(&aad_msg_link_preview(&id), &s)?)
+                    }
+                    other => other,
+                };
+                tx.execute(
+                    "UPDATE messages SET content = ?1, attachments_json = ?2, link_preview_json = ?3 WHERE id = ?4",
+                    params![enc_content, enc_attach, enc_preview, id],
+                )?;
+                migrated_any = true;
+            }
+        }
+    }
+
+    // epoch_keys.key_bytes (legacy rows are strictly 32 bytes; encrypted TCAT is 64 bytes)
+    {
+        let mut stmt = tx.prepare("SELECT group_id, epoch_id, key_bytes FROM epoch_keys")?;
+        let rows: Vec<(String, i64, Vec<u8>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (gid, epoch_id, bytes) in rows {
+            if bytes.len() == 32 || !StorageKey::is_encrypted_at_rest(&bytes) {
+                let enc = key.encrypt_at_rest(&aad_epoch_key(&gid, epoch_id), &bytes)?;
+                tx.execute(
+                    "UPDATE epoch_keys SET key_bytes = ?1 WHERE group_id = ?2 AND epoch_id = ?3",
+                    params![enc, gid, epoch_id],
+                )?;
+                migrated_any = true;
+            }
+        }
+    }
+
+    // crdt_snapshots.data
+    {
+        let mut stmt = tx.prepare("SELECT shard_key, data FROM crdt_snapshots")?;
+        let rows: Vec<(String, Vec<u8>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (sk, data) in rows {
+            if !StorageKey::is_encrypted_at_rest(&data) {
+                let enc = key.encrypt_at_rest(&aad_crdt_snapshot(&sk), &data)?;
+                tx.execute(
+                    "UPDATE crdt_snapshots SET data = ?1 WHERE shard_key = ?2",
+                    params![enc, sk],
+                )?;
+                migrated_any = true;
+            }
+        }
+    }
+
+    // crdt_deltas.data
+    {
+        let mut stmt = tx.prepare("SELECT seq, shard_key, data FROM crdt_deltas")?;
+        let rows: Vec<(i64, String, Vec<u8>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (seq, sk, data) in rows {
+            if !StorageKey::is_encrypted_at_rest(&data) {
+                let enc = key.encrypt_at_rest(&aad_crdt_delta(&sk), &data)?;
+                tx.execute(
+                    "UPDATE crdt_deltas SET data = ?1 WHERE seq = ?2",
+                    params![enc, seq],
+                )?;
+                migrated_any = true;
+            }
+        }
+    }
+
+    // known_peers.{relay_url, direct_addrs_json}
+    {
+        let mut stmt =
+            tx.prepare("SELECT group_id, peer_id, relay_url, direct_addrs_json FROM known_peers")?;
+        let rows: Vec<(String, String, Option<String>, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (gid, pid, relay_opt, addrs_raw) in rows {
+            let need_relay = relay_opt
+                .as_deref()
+                .is_some_and(|s| !StorageKey::is_encrypted_text(s));
+            let need_addrs = !StorageKey::is_encrypted_text(&addrs_raw);
+            if need_relay || need_addrs {
+                let enc_relay = match relay_opt {
+                    Some(s) if !StorageKey::is_encrypted_text(&s) => {
+                        Some(key.encrypt_text_at_rest(&aad_known_peer_relay(&gid, &pid), &s)?)
+                    }
+                    other => other,
+                };
+                let enc_addrs = if need_addrs {
+                    key.encrypt_text_at_rest(&aad_known_peer_addrs(&gid, &pid), &addrs_raw)?
+                } else {
+                    addrs_raw
+                };
+                tx.execute(
+                    "UPDATE known_peers SET relay_url = ?1, direct_addrs_json = ?2 WHERE group_id = ?3 AND peer_id = ?4",
+                    params![enc_relay, enc_addrs, gid, pid],
+                )?;
+                migrated_any = true;
+            }
+        }
+    }
+
+    if has_disk_fts {
+        tx.execute_batch("DROP TABLE IF EXISTS main.messages_fts;")?;
+    }
+    tx.commit()?;
+
+    if has_disk_fts || migrated_any {
+        // Rewrite the entire database file and truncate WAL so zero legacy plaintext pages linger.
+        conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+    }
+    Ok(())
+}
+
+/// Fail-closed check ensuring the supplied `StorageKey` can decrypt existing rows even when
+/// `messages` happens to be empty.
+fn verify_encryption_key_against_sample(
+    conn: &Connection,
+    key: &StorageKey,
+) -> Result<(), StateCrdtError> {
+    if let Some((id, name)) = conn
+        .query_row("SELECT id, name FROM groups LIMIT 1", [], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .optional()?
+    {
+        key.decrypt_text_at_rest(&aad_group_name(&id), &name)?;
+        return Ok(());
+    }
+    if let Some((id, desc)) = conn
+        .query_row(
+            "SELECT id, description FROM groups WHERE description IS NOT NULL LIMIT 1",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    {
+        key.decrypt_text_at_rest(&aad_group_desc(&id), &desc)?;
+        return Ok(());
+    }
+    if let Some((id, topic)) = conn
+        .query_row(
+            "SELECT id, topic FROM channels WHERE topic IS NOT NULL LIMIT 1",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    {
+        key.decrypt_text_at_rest(&aad_channel_topic(&id), &topic)?;
+        return Ok(());
+    }
+    if let Some((gid, epoch_id, bytes)) = conn
+        .query_row(
+            "SELECT group_id, epoch_id, key_bytes FROM epoch_keys LIMIT 1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            },
+        )
+        .optional()?
+    {
+        key.decrypt_at_rest(&aad_epoch_key(&gid, epoch_id), &bytes)?;
+        return Ok(());
+    }
+    if let Some((sk, data)) = conn
+        .query_row(
+            "SELECT shard_key, data FROM crdt_snapshots LIMIT 1",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
+        )
+        .optional()?
+    {
+        key.decrypt_at_rest(&aad_crdt_snapshot(&sk), &data)?;
+        return Ok(());
+    }
+    Ok(())
+}
+
+/// Attaches a private `:memory:` SQLite database (`mem_fts`), creates a standalone FTS5 virtual
+/// table strictly in RAM, and indexes all non-deleted decrypted messages from `main.messages`.
+fn attach_and_populate_memory_fts(
+    conn: &mut Connection,
+    key: &StorageKey,
+) -> Result<(), StateCrdtError> {
+    conn.execute_batch(
+        "ATTACH DATABASE ':memory:' AS mem_fts;
+         CREATE VIRTUAL TABLE mem_fts.messages_fts USING fts5(
+             content,
+             author_id UNINDEXED,
+             group_id UNINDEXED,
+             channel_id UNINDEXED,
+             id UNINDEXED,
+             tokenize='unicode61 remove_diacritics 2'
+         );",
+    )?;
+
+    let tx = conn.transaction()?;
+    {
+        let mut read_stmt = tx.prepare(
+            "SELECT rowid, id, group_id, channel_id, author_id, content
+             FROM main.messages
+             WHERE deleted = 0",
+        )?;
+        let mut insert_stmt = tx.prepare(
+            "INSERT INTO mem_fts.messages_fts(rowid, content, author_id, group_id, channel_id, id)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        let mut rows = read_stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let rowid: i64 = row.get(0)?;
+            let id: String = row.get(1)?;
+            let group_id: String = row.get(2)?;
+            let channel_id: String = row.get(3)?;
+            let author_id: String = row.get(4)?;
+            let stored_content: String = row.get(5)?;
+            let content = key.decrypt_text_at_rest(&aad_msg_content(&id), &stored_content)?;
+            if !content.trim().is_empty() {
+                insert_stmt
+                    .execute(params![rowid, content, author_id, group_id, channel_id, id])?;
+            }
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -1456,8 +2273,10 @@ fn migrate_messages_fts_if_needed(conn: &Connection) -> Result<(), StateCrdtErro
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fts_delete_entry(
     conn: &Connection,
+    encrypted: bool,
     rowid: i64,
     content: &str,
     author_id: &str,
@@ -1465,16 +2284,25 @@ fn fts_delete_entry(
     channel_id: &str,
     id: &str,
 ) -> Result<(), StateCrdtError> {
-    conn.execute(
-        "INSERT INTO messages_fts(messages_fts, rowid, content, author_id, group_id, channel_id, id)
-         VALUES('delete', ?1, ?2, ?3, ?4, ?5, ?6)",
-        params![rowid, content, author_id, group_id, channel_id, id],
-    )?;
+    if encrypted {
+        conn.execute(
+            "DELETE FROM mem_fts.messages_fts WHERE rowid = ?1",
+            params![rowid],
+        )?;
+    } else {
+        conn.execute(
+            "INSERT INTO main.messages_fts(messages_fts, rowid, content, author_id, group_id, channel_id, id)
+             VALUES('delete', ?1, ?2, ?3, ?4, ?5, ?6)",
+            params![rowid, content, author_id, group_id, channel_id, id],
+        )?;
+    }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fts_insert_entry(
     conn: &Connection,
+    encrypted: bool,
     rowid: i64,
     content: &str,
     author_id: &str,
@@ -1482,57 +2310,157 @@ fn fts_insert_entry(
     channel_id: &str,
     id: &str,
 ) -> Result<(), StateCrdtError> {
-    conn.execute(
-        "INSERT INTO messages_fts(rowid, content, author_id, group_id, channel_id, id)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-        params![rowid, content, author_id, group_id, channel_id, id],
-    )?;
+    if encrypted {
+        conn.execute(
+            "INSERT INTO mem_fts.messages_fts(rowid, content, author_id, group_id, channel_id, id)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![rowid, content, author_id, group_id, channel_id, id],
+        )?;
+    } else {
+        conn.execute(
+            "INSERT INTO main.messages_fts(rowid, content, author_id, group_id, channel_id, id)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![rowid, content, author_id, group_id, channel_id, id],
+        )?;
+    }
     Ok(())
 }
 
-fn row_to_group(row: &rusqlite::Row<'_>) -> rusqlite::Result<GroupSummary> {
-    Ok(GroupSummary {
-        id: GroupId::new(row.get::<_, String>(0)?),
+fn fts_optimize(conn: &Connection, encrypted: bool) -> Result<(), StateCrdtError> {
+    let sql = if encrypted {
+        "INSERT INTO mem_fts.messages_fts(messages_fts) VALUES('optimize')"
+    } else {
+        "INSERT INTO main.messages_fts(messages_fts) VALUES('optimize')"
+    };
+    conn.execute(sql, [])?;
+    Ok(())
+}
+
+struct RawGroupRow {
+    id: String,
+    name: String,
+    description: Option<String>,
+    icon_blob: Option<String>,
+    current_epoch: i64,
+    member_count: i64,
+    unread_count: i64,
+    mention_count: i64,
+    created_at_ms: i64,
+}
+
+fn read_raw_group(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawGroupRow> {
+    Ok(RawGroupRow {
+        id: row.get(0)?,
         name: row.get(1)?,
         description: row.get(2)?,
-        icon_blob: row.get::<_, Option<String>>(3)?.map(BlobHash),
-        current_epoch: EpochId(row.get::<_, i64>(4)?.max(1) as u64),
-        member_count: row.get::<_, i64>(5)? as u8,
-        unread_count: row.get::<_, i64>(6)? as u32,
-        mention_count: row.get::<_, i64>(7)? as u32,
-        created_at_ms: row.get::<_, i64>(8)? as u64,
+        icon_blob: row.get(3)?,
+        current_epoch: row.get(4)?,
+        member_count: row.get(5)?,
+        unread_count: row.get(6)?,
+        mention_count: row.get(7)?,
+        created_at_ms: row.get(8)?,
     })
 }
 
-fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
-    let attachments_json: String = row.get(9)?;
-    let link_preview_json: Option<String> = row.get(10)?;
+fn decrypt_group_row(
+    raw: RawGroupRow,
+    key: Option<&StorageKey>,
+) -> Result<GroupSummary, StateCrdtError> {
+    let (name, description) = match key {
+        Some(sk) => (
+            sk.decrypt_text_at_rest(&aad_group_name(&raw.id), &raw.name)?,
+            sk.decrypt_opt_text_at_rest(&aad_group_desc(&raw.id), raw.description)?,
+        ),
+        None => (raw.name, raw.description),
+    };
+    Ok(GroupSummary {
+        id: GroupId::new(raw.id),
+        name,
+        description,
+        icon_blob: raw.icon_blob.map(BlobHash),
+        current_epoch: EpochId(raw.current_epoch.max(1) as u64),
+        member_count: raw.member_count as u8,
+        unread_count: raw.unread_count as u32,
+        mention_count: raw.mention_count as u32,
+        created_at_ms: raw.created_at_ms as u64,
+    })
+}
+
+struct RawMessageRow {
+    id: String,
+    group_id: String,
+    channel_id: String,
+    author_id: String,
+    timestamp_ms: i64,
+    content: String,
+    edited_at_ms: Option<i64>,
+    deleted: i64,
+    reply_to: Option<String>,
+    attachments_json: String,
+    link_preview_json: Option<String>,
+    pinned: i64,
+}
+
+fn read_raw_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawMessageRow> {
+    Ok(RawMessageRow {
+        id: row.get(0)?,
+        group_id: row.get(1)?,
+        channel_id: row.get(2)?,
+        author_id: row.get(3)?,
+        timestamp_ms: row.get(4)?,
+        content: row.get(5)?,
+        edited_at_ms: row.get(6)?,
+        deleted: row.get(7)?,
+        reply_to: row.get(8)?,
+        attachments_json: row.get(9)?,
+        link_preview_json: row.get(10)?,
+        pinned: row.get(11)?,
+    })
+}
+
+fn decrypt_message_row(
+    raw: RawMessageRow,
+    key: Option<&StorageKey>,
+) -> Result<ChatMessage, StateCrdtError> {
+    let (content, attachments_json, link_preview_json) = match key {
+        Some(sk) => (
+            sk.decrypt_text_at_rest(&aad_msg_content(&raw.id), &raw.content)?,
+            sk.decrypt_text_at_rest(&aad_msg_attachments(&raw.id), &raw.attachments_json)?,
+            sk.decrypt_opt_text_at_rest(&aad_msg_link_preview(&raw.id), raw.link_preview_json)?,
+        ),
+        None => (raw.content, raw.attachments_json, raw.link_preview_json),
+    };
     let attachments: Vec<AttachmentMeta> =
         serde_json::from_str(&attachments_json).unwrap_or_default();
     let link_preview: Option<LinkPreview> =
         link_preview_json.and_then(|s| serde_json::from_str(&s).ok());
 
     Ok(ChatMessage {
-        id: MessageId::new(row.get::<_, String>(0)?),
-        group_id: GroupId::new(row.get::<_, String>(1)?),
-        channel_id: ChannelId::new(row.get::<_, String>(2)?),
-        author_id: PeerId(row.get(3)?),
-        timestamp_ms: row.get::<_, i64>(4)? as u64,
-        content: row.get(5)?,
-        edited_at_ms: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
-        deleted: row.get::<_, i64>(7)? != 0,
-        reply_to: row.get::<_, Option<String>>(8)?.map(MessageId::new),
+        id: MessageId::new(raw.id),
+        group_id: GroupId::new(raw.group_id),
+        channel_id: ChannelId::new(raw.channel_id),
+        author_id: PeerId(raw.author_id),
+        timestamp_ms: raw.timestamp_ms as u64,
+        content,
+        edited_at_ms: raw.edited_at_ms.map(|v| v as u64),
+        deleted: raw.deleted != 0,
+        reply_to: raw.reply_to.map(MessageId::new),
         attachments,
         link_preview,
         reactions: Vec::new(),
-        pinned: row.get::<_, i64>(11)? != 0,
+        pinned: raw.pinned != 0,
     })
 }
 
-fn upsert_message_on_conn(conn: &Connection, msg: &ChatMessage) -> Result<(), StateCrdtError> {
-    let attachments_json = serde_json::to_string(&msg.attachments)
+fn upsert_message_on_conn(
+    conn: &Connection,
+    msg: &ChatMessage,
+    storage_key: Option<&StorageKey>,
+) -> Result<(), StateCrdtError> {
+    let encrypted = storage_key.is_some();
+    let raw_attachments_json = serde_json::to_string(&msg.attachments)
         .map_err(|e| StateCrdtError::Codec(e.to_string()))?;
-    let link_preview_json = msg
+    let raw_link_preview_json = msg
         .link_preview
         .as_ref()
         .map(serde_json::to_string)
@@ -1565,6 +2493,22 @@ fn upsert_message_on_conn(conn: &Connection, msg: &ChatMessage) -> Result<(), St
     } else {
         msg.content.as_str()
     };
+    let (stored_content, stored_attachments_json, stored_link_preview_json) = match storage_key {
+        Some(sk) => (
+            sk.encrypt_text_at_rest(&aad_msg_content(msg.id.as_str()), effective_content)?,
+            sk.encrypt_text_at_rest(&aad_msg_attachments(msg.id.as_str()), &raw_attachments_json)?,
+            sk.encrypt_opt_text_at_rest(
+                &aad_msg_link_preview(msg.id.as_str()),
+                raw_link_preview_json.as_deref(),
+            )?,
+        ),
+        None => (
+            effective_content.to_owned(),
+            raw_attachments_json,
+            raw_link_preview_json,
+        ),
+    };
+
     // `ON CONFLICT(id) DO UPDATE` preserves the original author_id/group_id/channel_id columns,
     // so FTS5 must index those exact persisted values to prevent index drift on conflicting ids.
     let (fts_author, fts_group, fts_channel) = match &existing {
@@ -1580,20 +2524,26 @@ fn upsert_message_on_conn(conn: &Connection, msg: &ChatMessage) -> Result<(), St
         ),
     };
 
-    // Keep external-content FTS5 synchronized using the exact delete-command protocol
-    // with the prior row's indexed values before updating `messages`.
+    // Keep FTS5 synchronized:
+    // - Encrypted mode uses standalone `mem_fts.messages_fts`, so delete-by-rowid + insert is O(1).
+    // - Legacy unencrypted mode uses external-content `main.messages_fts` delete-command protocol.
     let old_indexed = existing
         .as_ref()
         .is_some_and(|(_, old_content, _, _, _, _, old_deleted)| {
-            *old_deleted == 0 && !old_content.trim().is_empty()
+            *old_deleted == 0 && (encrypted || !old_content.trim().is_empty())
         });
     let new_indexed = !msg.deleted && !effective_content.trim().is_empty();
-    let fts_unchanged = match &existing {
-        Some((_, old_content, _, _, _, old_id, _)) => {
-            old_indexed == new_indexed
-                && (!new_indexed || (old_content == effective_content && old_id == msg.id.as_str()))
+    let fts_unchanged = if encrypted {
+        false
+    } else {
+        match &existing {
+            Some((_, old_content, _, _, _, old_id, _)) => {
+                old_indexed == new_indexed
+                    && (!new_indexed
+                        || (old_content == effective_content && old_id == msg.id.as_str()))
+            }
+            None => !new_indexed,
         }
-        None => !new_indexed,
     };
 
     if !fts_unchanged
@@ -1602,6 +2552,7 @@ fn upsert_message_on_conn(conn: &Connection, msg: &ChatMessage) -> Result<(), St
     {
         fts_delete_entry(
             conn,
+            encrypted,
             *rid,
             old_content,
             old_author,
@@ -1627,12 +2578,12 @@ fn upsert_message_on_conn(conn: &Connection, msg: &ChatMessage) -> Result<(), St
             msg.channel_id.as_str(),
             msg.author_id.as_str(),
             msg.timestamp_ms as i64,
-            effective_content,
+            stored_content,
             msg.edited_at_ms.map(|v| v as i64),
             msg.deleted as i64,
             msg.reply_to.as_ref().map(MessageId::as_str),
-            attachments_json,
-            link_preview_json,
+            stored_attachments_json,
+            stored_link_preview_json,
             msg.pinned as i64,
         ],
     )?;
@@ -1641,6 +2592,7 @@ fn upsert_message_on_conn(conn: &Connection, msg: &ChatMessage) -> Result<(), St
         let rowid = existing_rowid.unwrap_or_else(|| conn.last_insert_rowid());
         fts_insert_entry(
             conn,
+            encrypted,
             rowid,
             effective_content,
             fts_author,
@@ -2076,7 +3028,7 @@ mod tests {
                 .unwrap();
             conn.execute_batch(SCHEMA_SQL).unwrap();
             conn.execute_batch(
-                "DROP TABLE messages_fts;
+                "DROP TABLE IF EXISTS messages_fts;
                  CREATE VIRTUAL TABLE messages_fts USING fts5(
                      message_id UNINDEXED,
                      group_id UNINDEXED,

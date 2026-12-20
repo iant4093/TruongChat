@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Shield, UserMinus, UserPlus, Volume2, X } from 'lucide-react';
+import { Shield, ShieldCheck, UserMinus, UserPlus, Volume2, X } from 'lucide-react';
 import { MAX_GROUP_MEMBERS, type MemberRecord, type MemberRole } from '../../types/ipc';
 import { useChatStore } from '../../store/useChatStore';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
@@ -21,6 +21,8 @@ export const RightInspector: React.FC = () => {
   const setMemberRole = useChatStore((s) => s.setMemberRole);
   const kickMember = useChatStore((s) => s.kickMember);
   const openModal = useChatStore((s) => s.openModal);
+  const verifiedPeers = useChatStore((s) => s.verifiedPeers);
+  const openSafetyNumber = useChatStore((s) => s.openSafetyNumber);
 
   useEffect(() => {
     setSelectedPeerId(null);
@@ -72,6 +74,7 @@ export const RightInspector: React.FC = () => {
     const isOffline = m.profile.status === 'Offline';
     const isSpeaking = audioLevelsByPeer[m.peer_id]?.is_speaking ?? false;
     const isSelected = selectedPeerId === m.peer_id;
+    const isVerified = Boolean(verifiedPeers[m.peer_id]);
 
     return (
       <button
@@ -95,6 +98,13 @@ export const RightInspector: React.FC = () => {
         <div className="chat-member-info">
           <div className="chat-member-name-row">
             <span className="chat-member-name">{m.profile.display_name}</span>
+            {isVerified && (
+              <ShieldCheck
+                size={13}
+                className="chat-verified-icon"
+                aria-label="Verified"
+              />
+            )}
             {m.role !== 'Member' && (
               <span className={`chat-role-badge is-${m.role.toLowerCase()}`}>{m.role}</span>
             )}
@@ -164,6 +174,13 @@ export const RightInspector: React.FC = () => {
             <div className="chat-member-popover-identity">
               <div className="chat-member-name-row">
                 <strong>{selectedMember.profile.display_name}</strong>
+                {verifiedPeers[selectedMember.peer_id] && (
+                  <ShieldCheck
+                    size={13}
+                    className="chat-verified-icon"
+                    aria-label="Verified"
+                  />
+                )}
                 {selectedMember.role !== 'Member' && (
                   <span className={`chat-role-badge is-${selectedMember.role.toLowerCase()}`}>
                     {selectedMember.role}
@@ -208,6 +225,18 @@ export const RightInspector: React.FC = () => {
                   setMemberVolume(selectedMember.peer_id, Number(e.target.value))
                 }
               />
+              <button
+                type="button"
+                className="button button-quiet chat-mini-btn chat-verify-btn"
+                onClick={() => {
+                  const peerId = selectedMember.peer_id;
+                  setSelectedPeerId(null);
+                  openSafetyNumber(peerId);
+                }}
+              >
+                <ShieldCheck size={12} />
+                <span>Verify Safety Number</span>
+              </button>
             </div>
           )}
 

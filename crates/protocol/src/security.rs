@@ -183,6 +183,27 @@ pub struct VoiceRosterEntry {
     pub joined_at_ms: u64,
 }
 
+/// Current state of the local app passcode lock and encryption-at-rest protection.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AppLockStatus {
+    pub enabled: bool,
+    pub locked: bool,
+    pub auto_lock_minutes: u32,
+    pub failed_attempts: u32,
+    pub retry_after_ms: u64,
+    pub storage_encrypted_at_rest: bool,
+}
+
+/// Out-of-band MITM verification fingerprint / safety number for a remote peer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerSafetyNumber {
+    pub peer_id: PeerId,
+    pub fingerprint: String,
+    pub formatted_groups: Vec<String>,
+    pub verified: bool,
+    pub verified_at_ms: Option<u64>,
+}
+
 /// Top-level wire frame carried over `iroh-gossip` topics and direct sync streams.
 ///
 /// Uses standard externally-tagged enum serialization for full compatibility with both

@@ -9,6 +9,7 @@ import {
   Hash,
   HeadphoneOff,
   Headphones,
+  Lock,
   LogOut,
   Mic,
   MicOff,
@@ -90,6 +91,8 @@ export const ChannelSidebar: React.FC = () => {
   const openModal = useChatStore((s) => s.openModal);
   const leaveGroup = useChatStore((s) => s.leaveGroup);
   const setSidebarWidth = useChatStore((s) => s.setSidebarWidth);
+  const lockStatus = useChatStore((s) => s.lockStatus);
+  const lockApp = useChatStore((s) => s.lockApp);
 
   useEffect(() => {
     if (!groupMenuOpen) return;
@@ -650,6 +653,17 @@ export const ChannelSidebar: React.FC = () => {
             >
               {deafened ? <HeadphoneOff size={15} /> : <Headphones size={15} />}
             </button>
+            {lockStatus.enabled && (
+              <button
+                type="button"
+                className="icon-button chat-user-btn"
+                aria-label="Lock app"
+                title="Lock App (⌘⇧L)"
+                onClick={() => void lockApp()}
+              >
+                <Lock size={15} />
+              </button>
+            )}
             <button
               type="button"
               className="icon-button chat-user-btn"

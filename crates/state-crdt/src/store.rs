@@ -17,10 +17,11 @@ use parking_lot::Mutex;
 use truongchat_protocol::{
     BlobHash, CapabilityMutation, ChannelId, ChannelKind, ChannelMeta, ChatMessage, CustomEmote,
     EpochId, EpochKeyBundle, GroupId, GroupSummary, MemberRecord, MemberRole, MessageId, PeerId,
-    ReactionUpdate, SearchResult, ShardKey, SignedCapability, UserProfile,
+    PeerSafetyNumber, ReactionUpdate, SearchResult, ShardKey, SignedCapability, UserProfile,
 };
 
 use crate::StateCrdtError;
+use crate::app_lock::{StorageKey, atomic_write_private};
 use crate::crdt::{ChannelShardDoc, GroupCrdtDoc, year_month_from_timestamp_ms};
 use crate::crypto::{EpochKey, create_epoch_key_bundle, sign_capability, unwrap_epoch_key};
 use crate::db::StateDb;
@@ -201,6 +202,7 @@ pub struct StateStore {
     db: Arc<StateDb>,
     local_peer: PeerId,
     shards_dir: Option<PathBuf>,
+    storage_key: Option<StorageKey>,
     config: StateStoreConfig,
     groups: Mutex<BTreeMap<GroupId, Arc<GroupCrdtDoc>>>,
     shards: Mutex<ShardLruCache>,
@@ -222,15 +224,62 @@ impl StateStore {
         local_peer: PeerId,
         config: StateStoreConfig,
     ) -> Result<Self, StateCrdtError> {
+        Self::open_internal(data_dir, local_peer, config, None)
+    }
+
+    /// Opens a zero-plaintext encrypted-at-rest `StateStore` inside `data_dir`.
+    ///
+    /// Encrypts sensitive SQLite columns, runs FTS5 strictly in `:memory:`, wraps all `.snap`,
+    /// `.delta.log` frames, and `.archive.gz` files in `TCAT` AEAD envelopes, and seamlessly
+    /// migrates any legacy unencrypted v1.0.7 files on open.
+    pub fn open_encrypted(
+        data_dir: &Path,
+        local_peer: PeerId,
+        storage_key: StorageKey,
+    ) -> Result<Self, StateCrdtError> {
+        Self::open_with_config_and_key(
+            data_dir,
+            local_peer,
+            StateStoreConfig::default(),
+            storage_key,
+        )
+    }
+
+    /// Opens an encrypted-at-rest `StateStore` with custom LRU cache and compaction thresholds.
+    pub fn open_with_config_and_key(
+        data_dir: &Path,
+        local_peer: PeerId,
+        config: StateStoreConfig,
+        storage_key: StorageKey,
+    ) -> Result<Self, StateCrdtError> {
+        Self::open_internal(data_dir, local_peer, config, Some(storage_key))
+    }
+
+    fn open_internal(
+        data_dir: &Path,
+        local_peer: PeerId,
+        config: StateStoreConfig,
+        storage_key: Option<StorageKey>,
+    ) -> Result<Self, StateCrdtError> {
         fs::create_dir_all(data_dir)?;
         let shards_dir = data_dir.join("shards");
         fs::create_dir_all(&shards_dir)?;
-        let db = Arc::new(StateDb::open(&data_dir.join("truongchat.db"))?);
+        let db = match storage_key.clone() {
+            Some(key) => Arc::new(StateDb::open_encrypted(
+                &data_dir.join("truongchat.db"),
+                key,
+            )?),
+            None => Arc::new(StateDb::open(&data_dir.join("truongchat.db"))?),
+        };
+        if let Some(ref key) = storage_key {
+            migrate_legacy_shard_files(&shards_dir, key)?;
+        }
         let max_shards = config.max_cached_shards.max(1);
         Ok(Self {
             db,
             local_peer,
             shards_dir: Some(shards_dir),
+            storage_key,
             config,
             groups: Mutex::new(BTreeMap::new()),
             shards: Mutex::new(ShardLruCache::new(max_shards)),
@@ -250,12 +299,45 @@ impl StateStore {
         local_peer: PeerId,
         config: StateStoreConfig,
     ) -> Result<Self, StateCrdtError> {
-        let db = Arc::new(StateDb::open_in_memory()?);
+        Self::open_in_memory_internal(local_peer, config, None)
+    }
+
+    /// Opens an ephemeral in-memory `StateStore` with encryption-at-rest and `:memory:` FTS5.
+    pub fn open_in_memory_encrypted(
+        local_peer: PeerId,
+        storage_key: StorageKey,
+    ) -> Result<Self, StateCrdtError> {
+        Self::open_in_memory_with_config_and_key(
+            local_peer,
+            StateStoreConfig::default(),
+            storage_key,
+        )
+    }
+
+    /// Opens an ephemeral in-memory encrypted `StateStore` with custom cache/compaction thresholds.
+    pub fn open_in_memory_with_config_and_key(
+        local_peer: PeerId,
+        config: StateStoreConfig,
+        storage_key: StorageKey,
+    ) -> Result<Self, StateCrdtError> {
+        Self::open_in_memory_internal(local_peer, config, Some(storage_key))
+    }
+
+    fn open_in_memory_internal(
+        local_peer: PeerId,
+        config: StateStoreConfig,
+        storage_key: Option<StorageKey>,
+    ) -> Result<Self, StateCrdtError> {
+        let db = match storage_key.clone() {
+            Some(key) => Arc::new(StateDb::open_in_memory_encrypted(key)?),
+            None => Arc::new(StateDb::open_in_memory()?),
+        };
         let max_shards = config.max_cached_shards.max(1);
         Ok(Self {
             db,
             local_peer,
             shards_dir: None,
+            storage_key,
             config,
             groups: Mutex::new(BTreeMap::new()),
             shards: Mutex::new(ShardLruCache::new(max_shards)),
@@ -263,6 +345,31 @@ impl StateStore {
             latest_ym: Mutex::new(None),
             counters: WriteCounters::default(),
         })
+    }
+
+    /// Returns `true` when this store encrypts SQLite columns and shard files at rest.
+    pub fn is_encrypted_at_rest(&self) -> bool {
+        self.storage_key.is_some()
+    }
+
+    /// Computes the symmetric Signal-style safety number for `remote_peer` and checks whether
+    /// it is pinned as verified in SQLite.
+    pub fn get_peer_safety_number(
+        &self,
+        remote_peer: &PeerId,
+    ) -> Result<PeerSafetyNumber, StateCrdtError> {
+        self.db
+            .get_peer_safety_number(&self.local_peer, remote_peer)
+    }
+
+    /// Marks `remote_peer` as verified (or unverified) against the current safety number.
+    pub fn set_peer_verified(
+        &self,
+        remote_peer: &PeerId,
+        verified: bool,
+    ) -> Result<PeerSafetyNumber, StateCrdtError> {
+        self.db
+            .set_peer_verified(&self.local_peer, remote_peer, verified)
     }
 
     pub fn db(&self) -> &Arc<StateDb> {
@@ -958,14 +1065,26 @@ impl StateStore {
 
             let base = if snap_path.exists() {
                 let raw = fs::read(&snap_path)?;
-                let bytes = decode_snapshot_bytes(&raw)?;
+                let decoded_enc = decode_shard_file_bytes(
+                    &snap_path,
+                    &aad_shard_snap(key),
+                    &raw,
+                    self.storage_key.as_ref(),
+                )?;
+                let bytes = decode_snapshot_bytes(&decoded_enc)?;
                 Arc::new(ChannelShardDoc::from_snapshot(
                     shard_key.clone(),
                     Some(&self.local_peer),
                     &bytes,
                 )?)
             } else if archive_path.exists() {
-                let bytes = fs::read(&archive_path)?;
+                let raw = fs::read(&archive_path)?;
+                let bytes = decode_shard_file_bytes(
+                    &archive_path,
+                    &aad_shard_archive(key),
+                    &raw,
+                    self.storage_key.as_ref(),
+                )?;
                 Arc::new(ChannelShardDoc::from_archived_shallow_snapshot(
                     shard_key.clone(),
                     Some(&self.local_peer),
@@ -998,6 +1117,9 @@ impl StateStore {
 
             if delta_path.exists() {
                 let raw_log = fs::read(&delta_path)?;
+                let delta_aad = aad_shard_delta(key);
+                let mut rewritten_frames: Option<Vec<u8>> = None;
+                let mut saw_legacy_frame = false;
                 let mut offset = 0usize;
                 while offset + 4 <= raw_log.len() {
                     let len = u32::from_le_bytes([
@@ -1016,10 +1138,36 @@ impl StateStore {
                         );
                         break;
                     }
-                    base.import_delta(&raw_log[offset..offset + len])?;
+                    let frame = &raw_log[offset..offset + len];
                     offset += len;
+                    let plain_delta = match &self.storage_key {
+                        Some(sk) if StorageKey::is_encrypted_at_rest(frame) => {
+                            sk.decrypt_at_rest(&delta_aad, frame)?
+                        }
+                        Some(_) => {
+                            saw_legacy_frame = true;
+                            frame.to_vec()
+                        }
+                        None => frame.to_vec(),
+                    };
+                    base.import_delta(&plain_delta)?;
+                    if let Some(ref sk) = self.storage_key {
+                        let buf = rewritten_frames.get_or_insert_with(Vec::new);
+                        let enc_frame = if StorageKey::is_encrypted_at_rest(frame) {
+                            frame.to_vec()
+                        } else {
+                            sk.encrypt_at_rest(&delta_aad, &plain_delta)?
+                        };
+                        buf.extend_from_slice(&(enc_frame.len() as u32).to_le_bytes());
+                        buf.extend_from_slice(&enc_frame);
+                        stats.bytes += 4 + enc_frame.len();
+                    } else {
+                        stats.bytes += 4 + len;
+                    }
                     stats.count += 1;
-                    stats.bytes += 4 + len;
+                }
+                if saw_legacy_frame && let Some(buf) = rewritten_frames {
+                    atomic_write_private(&delta_path, &buf)?;
                 }
             }
             base
@@ -1065,16 +1213,27 @@ impl StateStore {
             return Ok(());
         }
         let key = shard.shard().storage_key();
-        let frame_len = 4usize.saturating_add(delta.len());
+        let disk_payload = if self.shards_dir.is_some()
+            && let Some(ref sk) = self.storage_key
+        {
+            sk.encrypt_at_rest(&aad_shard_delta(&key), delta)?
+        } else {
+            delta.to_vec()
+        };
+        let frame_len = 4usize.saturating_add(disk_payload.len());
 
         if let Some(dir) = &self.shards_dir {
             let delta_path = dir.join(format!("{key}{DELTA_LOG_EXT}"));
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&delta_path)?;
-            file.write_all(&(delta.len() as u32).to_le_bytes())?;
-            file.write_all(delta)?;
+            let mut opts = OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&delta_path)?;
+            file.write_all(&(disk_payload.len() as u32).to_le_bytes())?;
+            file.write_all(&disk_payload)?;
         } else {
             self.db.append_crdt_delta(&key, delta)?;
         }
@@ -1104,16 +1263,22 @@ impl StateStore {
         let raw_snap = shard.export_snapshot()?;
         let snap = encode_snapshot_bytes(&raw_snap)?;
 
-        if let Some(dir) = &self.shards_dir {
+        let bytes_written = if let Some(dir) = &self.shards_dir {
             let snap_path = dir.join(format!("{key}{SNAP_EXT}"));
             let delta_path = dir.join(format!("{key}{DELTA_LOG_EXT}"));
-            atomic_write(&snap_path, &snap)?;
+            let disk_snap = match &self.storage_key {
+                Some(sk) => sk.encrypt_at_rest(&aad_shard_snap(&key), &snap)?,
+                None => snap,
+            };
+            atomic_write_private(&snap_path, &disk_snap)?;
             let _ = fs::remove_file(&delta_path);
+            disk_snap.len() as u64
         } else {
             self.db
                 .save_crdt_snapshot(&key, SNAPSHOT_KIND_SHARD, &snap, now_ms())?;
             self.db.delete_crdt_deltas(&key)?;
-        }
+            snap.len() as u64
+        };
 
         self.journal_stats.lock().remove(&key);
         self.counters
@@ -1121,7 +1286,7 @@ impl StateStore {
             .fetch_add(1, Ordering::Relaxed);
         self.counters
             .snapshot_bytes_written
-            .fetch_add(snap.len() as u64, Ordering::Relaxed);
+            .fetch_add(bytes_written, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1133,7 +1298,11 @@ impl StateStore {
             let archive_path = dir.join(format!("{key}{ARCHIVE_EXT}"));
             let snap_path = dir.join(format!("{key}{SNAP_EXT}"));
             let delta_path = dir.join(format!("{key}{DELTA_LOG_EXT}"));
-            atomic_write(&archive_path, &archive)?;
+            let disk_archive = match &self.storage_key {
+                Some(sk) => sk.encrypt_at_rest(&aad_shard_archive(&key), &archive)?,
+                None => archive.clone(),
+            };
+            atomic_write_private(&archive_path, &disk_archive)?;
             let _ = fs::remove_file(&snap_path);
             let _ = fs::remove_file(&delta_path);
         }
@@ -1252,19 +1421,98 @@ fn decode_snapshot_bytes(bytes: &[u8]) -> Result<Vec<u8>, StateCrdtError> {
     Ok(out)
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StateCrdtError> {
-    let tmp_name = format!(
-        "{}.tmp.{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("shard"),
-        std::process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    {
-        let mut f = fs::File::create(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.flush()?;
+fn aad_shard_snap(shard_key: &str) -> Vec<u8> {
+    format!("shard.snap:{shard_key}").into_bytes()
+}
+
+fn aad_shard_delta(shard_key: &str) -> Vec<u8> {
+    format!("shard.delta:{shard_key}").into_bytes()
+}
+
+fn aad_shard_archive(shard_key: &str) -> Vec<u8> {
+    format!("shard.archive:{shard_key}").into_bytes()
+}
+
+fn decode_shard_file_bytes(
+    path: &Path,
+    aad: &[u8],
+    raw: &[u8],
+    storage_key: Option<&StorageKey>,
+) -> Result<Vec<u8>, StateCrdtError> {
+    let Some(sk) = storage_key else {
+        return Ok(raw.to_vec());
+    };
+    if StorageKey::is_encrypted_at_rest(raw) {
+        sk.decrypt_at_rest(aad, raw)
+    } else {
+        let encrypted = sk.encrypt_at_rest(aad, raw)?;
+        atomic_write_private(path, &encrypted)?;
+        Ok(raw.to_vec())
     }
-    fs::rename(&tmp_path, path)?;
+}
+
+/// Transparently encrypts any legacy unencrypted `.snap`, `.archive.gz`, or `.delta.log` files
+/// inside `shards_dir` immediately when opening a `StateStore` with a `StorageKey`.
+fn migrate_legacy_shard_files(
+    shards_dir: &Path,
+    storage_key: &StorageKey,
+) -> Result<(), StateCrdtError> {
+    let Ok(rd) = fs::read_dir(shards_dir) else {
+        return Ok(());
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        if let Some(stem) = name.strip_suffix(SNAP_EXT) {
+            let raw = fs::read(&path)?;
+            if !StorageKey::is_encrypted_at_rest(&raw) {
+                let enc = storage_key.encrypt_at_rest(&aad_shard_snap(stem), &raw)?;
+                atomic_write_private(&path, &enc)?;
+            }
+        } else if let Some(stem) = name.strip_suffix(ARCHIVE_EXT) {
+            let raw = fs::read(&path)?;
+            if !StorageKey::is_encrypted_at_rest(&raw) {
+                let enc = storage_key.encrypt_at_rest(&aad_shard_archive(stem), &raw)?;
+                atomic_write_private(&path, &enc)?;
+            }
+        } else if let Some(stem) = name.strip_suffix(DELTA_LOG_EXT) {
+            let raw_log = fs::read(&path)?;
+            let delta_aad = aad_shard_delta(stem);
+            let mut needs_rewrite = false;
+            let mut out = Vec::with_capacity(raw_log.len() + 64);
+            let mut offset = 0usize;
+            while offset + 4 <= raw_log.len() {
+                let len = u32::from_le_bytes([
+                    raw_log[offset],
+                    raw_log[offset + 1],
+                    raw_log[offset + 2],
+                    raw_log[offset + 3],
+                ]) as usize;
+                offset += 4;
+                if offset + len > raw_log.len() {
+                    break;
+                }
+                let frame = &raw_log[offset..offset + len];
+                offset += len;
+                let enc_frame = if StorageKey::is_encrypted_at_rest(frame) {
+                    frame.to_vec()
+                } else {
+                    needs_rewrite = true;
+                    storage_key.encrypt_at_rest(&delta_aad, frame)?
+                };
+                out.extend_from_slice(&(enc_frame.len() as u32).to_le_bytes());
+                out.extend_from_slice(&enc_frame);
+            }
+            if needs_rewrite {
+                atomic_write_private(&path, &out)?;
+            }
+        }
+    }
     Ok(())
 }
 

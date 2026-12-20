@@ -165,6 +165,10 @@ pub async fn run_daemon_with_backend(
         Arc::clone(&backend),
         shutdown_rx.clone(),
     ));
+    let auto_lock_task = tokio::spawn(supervise_auto_lock(
+        Arc::clone(&backend),
+        shutdown_rx.clone(),
+    ));
 
     let handler_backend = Arc::clone(&backend);
     let ipc_res = server
@@ -178,6 +182,7 @@ pub async fn run_daemon_with_backend(
         .await;
 
     backend.shutdown().await;
+    auto_lock_task.abort();
     wake_task.abort();
     let _ = ws_task.await;
     ipc_res.map_err(DaemonError::Ipc)
@@ -217,6 +222,23 @@ async fn supervise_wake_lock(backend: Arc<dyn DaemonBackend>, mut shutdown: watc
         }
     }
     drop(guard);
+}
+
+async fn supervise_auto_lock(backend: Arc<dyn DaemonBackend>, mut shutdown: watch::Receiver<bool>) {
+    let mut interval = tokio::time::interval(Duration::from_secs(10));
+    interval.tick().await; // skip immediate tick on startup
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            _ = interval.tick() => {
+                backend.check_auto_lock().await;
+            }
+        }
+    }
 }
 
 /// Returns a friendly default display name derived from the OS username (title-cased with

@@ -23,6 +23,7 @@ const EPOCH_WRAP_CONTEXT: &str = "truongchat-epoch-wrap-v1";
 const BLOB_KEY_CONTEXT: &str = "truongchat-blob-key-v1";
 const GOSSIP_KEY_CONTEXT: &str = "truongchat-gossip-key-v1";
 const INVITE_SECRET_CONTEXT: &str = "truongchat-invite-secret-v1";
+const SAFETY_NUMBER_CONTEXT: &str = "truongchat-safety-number-v1";
 const EPOCH_BUNDLE_SIGN_PREFIX: &[u8] = b"truongchat-epoch-bundle-v1\0";
 const CAPABILITY_SIGN_PREFIX: &[u8] = b"truongchat-capability-v1\0";
 const INVITE_SIGN_PREFIX: &[u8] = b"truongchat-invite-ticket-v1\0";
@@ -68,6 +69,54 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// never store raw redeemable secrets.
 pub fn invite_secret_digest(invite_secret: &[u8; 32]) -> [u8; 32] {
     blake3::derive_key(INVITE_SECRET_CONTEXT, invite_secret)
+}
+
+/// Computes a symmetric, Signal-style 60-digit MITM safety number for a pair of peers.
+///
+/// Inputs are canonically ordered (`min(a, b) || max(a, b)`) before feeding into a
+/// domain-separated BLAKE3 XOF (`"truongchat-safety-number-v1"`), so both peers always
+/// observe the exact same 12 groups of 5 decimal digits.
+///
+/// Returns `(fingerprint, formatted_groups)` where `fingerprint` is the space-joined string.
+pub fn compute_safety_number(local_peer: &PeerId, remote_peer: &PeerId) -> (String, Vec<String>) {
+    let (first, second): (Vec<u8>, Vec<u8>) = match (local_peer.to_bytes(), remote_peer.to_bytes())
+    {
+        (Ok(a), Ok(b)) => {
+            if a <= b {
+                (a.to_vec(), b.to_vec())
+            } else {
+                (b.to_vec(), a.to_vec())
+            }
+        }
+        _ => {
+            let a = local_peer.as_str().as_bytes();
+            let b = remote_peer.as_str().as_bytes();
+            if a <= b {
+                (a.to_vec(), b.to_vec())
+            } else {
+                (b.to_vec(), a.to_vec())
+            }
+        }
+    };
+
+    let mut hasher = blake3::Hasher::new_derive_key(SAFETY_NUMBER_CONTEXT);
+    hasher.update(&(first.len() as u32).to_le_bytes());
+    hasher.update(&first);
+    hasher.update(&(second.len() as u32).to_le_bytes());
+    hasher.update(&second);
+
+    let mut raw = [0u8; 96];
+    hasher.finalize_xof().fill(&mut raw);
+    let groups: Vec<String> = (0..12)
+        .map(|i| {
+            let mut chunk = [0u8; 8];
+            chunk.copy_from_slice(&raw[i * 8..(i + 1) * 8]);
+            let value = u64::from_be_bytes(chunk) % 100_000;
+            format!("{value:05}")
+        })
+        .collect();
+    let fingerprint = groups.join(" ");
+    (fingerprint, groups)
 }
 
 /// 256-bit symmetric group epoch key used to encrypt CRDT deltas, gossip envelopes, and blobs.

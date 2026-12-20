@@ -109,6 +109,11 @@ impl VideoSessionManager {
         self.media_transport.lock().clone()
     }
 
+    /// Detaches and returns the attached [`IrohMediaTransport`], if any.
+    pub fn detach_media_transport(&self) -> Option<Arc<IrohMediaTransport>> {
+        self.media_transport.lock().take()
+    }
+
     /// Atomically syncs the media allowlist and epoch AEAD cipher with `group_id`'s active
     /// non-revoked members and current epoch key.
     pub fn sync_group_media_security<I>(

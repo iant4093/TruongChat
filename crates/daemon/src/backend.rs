@@ -37,6 +37,11 @@ pub trait DaemonBackend: Send + Sync {
         self.set_loopback_ws(handle.url().to_string(), handle.token().to_string());
     }
 
+    /// Checks idle auto-lock conditions and locks the backend when the configured timeout expires.
+    fn check_auto_lock(&self) -> BackendFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
     /// Performs graceful backend shutdown (flushing CRDT snapshots, leaving voice, etc.).
     fn shutdown(&self) -> BackendFuture<'_, ()> {
         Box::pin(async {})

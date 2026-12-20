@@ -14,7 +14,7 @@ use crate::media::{
     ViewerCodecCapabilities, VoiceConfig,
 };
 use crate::message::{AttachmentMeta, ChatMessage, CustomEmote, LinkPreview, ReactionUpdate};
-use crate::security::VoiceRosterEntry;
+use crate::security::{AppLockStatus, PeerSafetyNumber, VoiceRosterEntry};
 
 /// Aggregate P2P connectivity state of the background daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -303,6 +303,34 @@ pub enum DaemonRequest {
         code: String,
         device_name: String,
     },
+    // --- Encryption-at-rest, app passcode lock & MITM safety number verification ---
+    GetLockStatus,
+    EnablePasscode {
+        passcode: String,
+        auto_lock_minutes: u32,
+    },
+    ChangePasscode {
+        current_passcode: String,
+        new_passcode: String,
+    },
+    DisablePasscode {
+        current_passcode: String,
+    },
+    SetAutoLockMinutes {
+        minutes: u32,
+    },
+    LockApp,
+    UnlockApp {
+        passcode: String,
+    },
+    TouchActivity,
+    GetPeerSafetyNumber {
+        peer_id: PeerId,
+    },
+    SetPeerVerified {
+        peer_id: PeerId,
+        verified: bool,
+    },
 }
 
 /// Response returned from `truongchat-daemon` to the Tauri UI shell.
@@ -352,6 +380,9 @@ pub enum DaemonResponse {
     StorageQuota(StorageQuotaConfig),
     LinkPreview(Option<LinkPreview>),
     DevicePairing(DevicePairingChallenge),
+    // --- Encryption-at-rest, app passcode lock & MITM safety number verification ---
+    LockStatus(AppLockStatus),
+    PeerSafetyNumber(PeerSafetyNumber),
 }
 
 /// Asynchronous push event streamed from `truongchat-daemon` to connected UI clients.
@@ -410,6 +441,13 @@ pub enum DaemonEvent {
         group_id: GroupId,
         clip_id: String,
         played_by: PeerId,
+    },
+    // --- Encryption-at-rest, app passcode lock & MITM safety number verification ---
+    AppLocked,
+    AppUnlocked(AppLockStatus),
+    PeerVerificationChanged {
+        peer_id: PeerId,
+        verified: bool,
     },
 }
 

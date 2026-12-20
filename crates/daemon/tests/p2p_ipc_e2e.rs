@@ -403,7 +403,7 @@ async fn daemon_shared_media_endpoint_leave_group_zero_orphan_and_wal_truncate()
         .expect("VideoSessionManager must hold live shared IrohMediaTransport");
     assert_eq!(
         media_transport.endpoint().id(),
-        backend.service().node().endpoint().id(),
+        backend.service().expect("unlocked").node().endpoint().id(),
         "IrohMediaTransport must share the exact same iroh::Endpoint as TruongP2pService"
     );
 

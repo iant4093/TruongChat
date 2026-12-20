@@ -3743,3 +3743,217 @@
     width: 120px;
   }
 }
+
+/* --------------------------------------------------------------------------
+ * Minimalist Passcode Lock Screen, Privacy & Security, and Safety Numbers
+ * -------------------------------------------------------------------------- */
+
+.chat-titlebar-locked {
+  background: var(--chat-surface-timeline);
+  border-bottom-color: transparent;
+}
+
+.chat-lock-screen {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--chat-surface-timeline);
+}
+
+.chat-lock-card {
+  width: 100%;
+  max-width: 360px;
+  padding: 32px 28px 28px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+  border-radius: 14px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-panel, var(--chat-surface-channels));
+}
+
+.chat-lock-emblem {
+  position: relative;
+  width: 56px;
+  height: 56px;
+  border-radius: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--n-22, #222);
+  border: 1px solid var(--border-subtle);
+  color: var(--ok, #3ba55d);
+  margin-bottom: 4px;
+}
+
+.chat-lock-emblem-badge {
+  position: absolute;
+  right: -4px;
+  bottom: -4px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent, var(--text-primary));
+  color: var(--accent-text, var(--chat-surface-timeline));
+  border: 2px solid var(--surface-panel, var(--chat-surface-channels));
+}
+
+.chat-lock-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+
+.chat-lock-subtitle {
+  margin: 0 0 8px;
+  font-size: 13px;
+  line-height: 1.45;
+  max-width: 270px;
+}
+
+.chat-lock-form {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.chat-lock-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.chat-lock-input {
+  width: 100%;
+  padding-right: 38px;
+}
+
+.chat-lock-eye-btn {
+  position: absolute;
+  right: 4px;
+  width: 28px;
+  height: 28px;
+  color: var(--text-muted);
+}
+
+.chat-lock-error {
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  font-size: 12px;
+  line-height: 1.35;
+  text-align: left;
+}
+
+.chat-lock-submit {
+  width: 100%;
+  justify-content: center;
+  margin-top: 2px;
+}
+
+.chat-security-summary {
+  border-color: color-mix(in srgb, var(--ok, #3ba55d) 35%, var(--border-subtle));
+  background: color-mix(in srgb, var(--ok, #3ba55d) 7%, var(--surface-panel, transparent));
+}
+
+.chat-security-summary-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--ok, #3ba55d) 16%, transparent);
+  color: var(--ok, #3ba55d);
+}
+
+.chat-security-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.chat-passcode-form {
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+  gap: 10px;
+}
+
+.chat-verified-icon {
+  color: var(--ok, #3ba55d);
+  flex-shrink: 0;
+}
+
+.chat-verify-btn {
+  margin-top: 6px;
+  width: 100%;
+  justify-content: center;
+}
+
+.chat-safety-modal {
+  max-width: 420px;
+}
+
+.chat-safety-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.chat-safety-copy {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.chat-safety-loading {
+  padding: 24px 0;
+  text-align: center;
+  font-size: 13px;
+}
+
+.chat-safety-status {
+  display: flex;
+  align-items: center;
+}
+
+.chat-safety-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding: 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--n-14, #141414);
+}
+
+.chat-safety-cell {
+  text-align: center;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--text-primary);
+  padding: 4px 2px;
+  border-radius: 6px;
+  background: var(--n-1e, #1e1e1e);
+}
+
+.chat-safety-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}

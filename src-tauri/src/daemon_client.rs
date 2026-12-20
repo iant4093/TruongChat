@@ -173,36 +173,42 @@ impl DaemonBridge {
         app: &AppHandle,
         action: &str,
     ) -> Result<DaemonStatus, String> {
-        match action {
+        let req_res = match action {
             "toggle_mute" => {
                 let (in_voice, muted, deafened) = self.activity.lock().local_voice_flags();
                 if in_voice {
                     let next_muted = !muted;
                     let next_deafened = if next_muted { deafened } else { false };
-                    let _ = self
-                        .request(
+                    Some(
+                        self.request(
                             app,
                             DaemonRequest::SetVoiceState {
                                 muted: next_muted,
                                 deafened: next_deafened,
                             },
                         )
-                        .await?;
+                        .await?,
+                    )
+                } else {
+                    None
                 }
             }
             "toggle_deafen" => {
                 let (in_voice, _muted, deafened) = self.activity.lock().local_voice_flags();
                 if in_voice {
                     let next_deafened = !deafened;
-                    let _ = self
-                        .request(
+                    Some(
+                        self.request(
                             app,
                             DaemonRequest::SetVoiceState {
                                 muted: next_deafened,
                                 deafened: next_deafened,
                             },
                         )
-                        .await?;
+                        .await?,
+                    )
+                } else {
+                    None
                 }
             }
             "toggle_screen_share" => {
@@ -221,15 +227,21 @@ impl DaemonBridge {
                             capture_audio: true,
                         }
                     };
-                    let _ = self.request(app, req).await?;
+                    Some(self.request(app, req).await?)
+                } else {
+                    None
                 }
             }
-            "disconnect_voice" => {
-                let _ = self.request(app, DaemonRequest::LeaveVoiceChannel).await?;
-            }
+            "disconnect_voice" => Some(self.request(app, DaemonRequest::LeaveVoiceChannel).await?),
             other => {
                 tracing::warn!(action = %other, "unknown tray quick action requested");
                 return Err("That quick action isn't available right now.".into());
+            }
+        };
+        if let Some(DaemonResponse::Error { code, .. }) = req_res {
+            if code == "app_locked" {
+                tracing::debug!(action = %action, "ignoring tray quick action while app is locked");
+                return self.get_status(app).await;
             }
         }
         self.get_status(app).await
@@ -375,7 +387,9 @@ impl DaemonBridge {
         let mut activity = self.activity.lock();
         match response {
             DaemonResponse::Status(status) => {
-                activity.local_peer_id = Some(status.peer_id.clone());
+                if !status.peer_id.as_str().is_empty() {
+                    activity.local_peer_id = Some(status.peer_id.clone());
+                }
             }
             DaemonResponse::Identity(id) => {
                 activity.local_peer_id = Some(id.peer_id.clone());
@@ -392,7 +406,15 @@ impl DaemonBridge {
         let mut activity = self.activity.lock();
         match event {
             DaemonEvent::StatusChanged(status) => {
-                activity.local_peer_id = Some(status.peer_id.clone());
+                if !status.peer_id.as_str().is_empty() {
+                    activity.local_peer_id = Some(status.peer_id.clone());
+                }
+            }
+            DaemonEvent::AppLocked => {
+                activity.voice = None;
+                activity.active_transfers.clear();
+                activity.local_peer_id = None;
+                activity.refresh_sleep_guard();
             }
             DaemonEvent::VoicePresenceChanged(snap) => {
                 let includes_local = match activity.local_peer_id.as_ref() {

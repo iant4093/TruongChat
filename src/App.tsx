@@ -8,6 +8,7 @@ import { ContextMenuHost } from './components/ContextMenu';
 import { UpdateNotice } from './components/UpdateNotice';
 import { WhatsNewNotice } from './components/WhatsNewNotice';
 import {
+  WindowsCaptionButtons,
   ensureWindowStateWatcher,
   isWindowsPlatform,
 } from './components/WindowControls';
@@ -25,6 +26,8 @@ import { QuickSwitcherModal } from './components/chat/QuickSwitcherModal';
 import { ScreenShareModal } from './components/chat/ScreenShareModal';
 import { SettingsModal } from './components/chat/SettingsModal';
 import { WelcomeView } from './components/chat/WelcomeView';
+import { LockScreen } from './components/chat/LockScreen';
+import { SafetyNumberModal } from './components/chat/SafetyNumberModal';
 
 const inTauri = () => '__TAURI_INTERNALS__' in window;
 const nativeMacTitlebar = typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
@@ -58,6 +61,12 @@ export const App: React.FC = () => {
   const setPttActive = useChatStore((s) => s.setPttActive);
   const selectChannel = useChatStore((s) => s.selectChannel);
   const closeSearch = useChatStore((s) => s.closeSearch);
+  const lockStatus = useChatStore((s) => s.lockStatus);
+  const touchActivity = useChatStore((s) => s.touchActivity);
+  const safetyNumberPeerId = useChatStore((s) => s.safetyNumberPeerId);
+  const openSafetyNumber = useChatStore((s) => s.openSafetyNumber);
+  const activeGroupId = useChatStore((s) => s.activeGroupId);
+  const membersByGroup = useChatStore((s) => s.membersByGroup);
   const wasNarrowRef = useRef(
     typeof window !== 'undefined' ? window.innerWidth < 960 : false,
   );
@@ -128,6 +137,22 @@ export const App: React.FC = () => {
     };
   }, [daemonConnected, setDaemonConnected]);
 
+  // Idle activity heartbeat for auto-lock (throttled in store to at most once every 30s).
+  useEffect(() => {
+    if (!lockStatus.enabled || lockStatus.locked || lockStatus.auto_lock_minutes <= 0) {
+      return;
+    }
+    const onActivity = () => {
+      touchActivity();
+    };
+    window.addEventListener('pointerdown', onActivity, { passive: true });
+    window.addEventListener('keydown', onActivity, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', onActivity);
+      window.removeEventListener('keydown', onActivity);
+    };
+  }, [lockStatus.enabled, lockStatus.locked, lockStatus.auto_lock_minutes, touchActivity]);
+
   // Type-anywhere-to-chat: typing a printable key with no modal/input/control focused focuses the composer.
   useEffect(() => {
     const isInteractiveOrEditable = (el: EventTarget | null): boolean => {
@@ -156,13 +181,15 @@ export const App: React.FC = () => {
       if (useAppStore.getState().page === 'settings') return;
       const st = useChatStore.getState();
       if (
+        st.lockStatus.locked ||
         !st.ready ||
         st.groups.length === 0 ||
         !st.activeChannelId ||
         st.stageMode === 'voice' ||
         st.activeModal !== null ||
         st.quickSwitcherOpen ||
-        st.screenShareModalOpen
+        st.screenShareModalOpen ||
+        st.safetyNumberPeerId !== null
       ) {
         return;
       }
@@ -179,6 +206,7 @@ export const App: React.FC = () => {
   // Discord keyboard shortcuts:
   // - Cmd/Ctrl + , : Settings
   // - Cmd/Ctrl + K : Quick Switcher
+  // - Cmd/Ctrl + Shift + L : Lock App (when passcode lock is enabled)
   // - Cmd/Ctrl + Shift + M : Toggle Mute
   // - Cmd/Ctrl + Shift + D : Toggle Deafen
   // - Escape (when no modal/popover owns it): clear unread / NEW divider on active channel
@@ -187,6 +215,19 @@ export const App: React.FC = () => {
       if (e.repeat) return;
       const mod = e.metaKey || e.ctrlKey;
       const key = e.key.toLowerCase();
+      const st = useChatStore.getState();
+
+      if (st.lockStatus.locked) {
+        return;
+      }
+
+      if (mod && e.shiftKey && !e.altKey && key === 'l') {
+        if (st.lockStatus.enabled) {
+          e.preventDefault();
+          void st.lockApp();
+        }
+        return;
+      }
 
       if (mod && !e.altKey && !e.shiftKey && key === ',') {
         e.preventDefault();
@@ -196,25 +237,23 @@ export const App: React.FC = () => {
 
       if (mod && !e.altKey && !e.shiftKey && key === 'k') {
         e.preventDefault();
-        const st = useChatStore.getState();
         st.setQuickSwitcherOpen(!st.quickSwitcherOpen);
         return;
       }
 
       if (mod && e.shiftKey && !e.altKey && key === 'm') {
         e.preventDefault();
-        void useChatStore.getState().toggleMute();
+        void st.toggleMute();
         return;
       }
 
       if (mod && e.shiftKey && !e.altKey && key === 'd') {
         e.preventDefault();
-        void useChatStore.getState().toggleDeafen();
+        void st.toggleDeafen();
         return;
       }
 
       if (e.key === 'Escape' && !e.defaultPrevented) {
-        const st = useChatStore.getState();
         if (st.activeChannelId && !st.quickSwitcherOpen && useAppStore.getState().page !== 'settings') {
           st.markChannelRead(st.activeChannelId);
         }
@@ -295,6 +334,31 @@ export const App: React.FC = () => {
   } as React.CSSProperties;
 
   const showWelcome = ready && groups.length === 0;
+  const safetyNumberPeerName = safetyNumberPeerId
+    ? ((activeGroupId
+        ? (membersByGroup[activeGroupId] ?? []).find((m) => m.peer_id === safetyNumberPeerId)
+            ?.profile.display_name
+        : undefined) ?? safetyNumberPeerId.slice(0, 8))
+    : '';
+
+  if (lockStatus.locked) {
+    return (
+      <div className={frameClass}>
+        <header className="chat-titlebar chat-titlebar-locked" data-tauri-drag-region>
+          <div className="chat-titlebar-left" data-tauri-drag-region>
+            <div className="chat-breadcrumb" data-tauri-drag-region>
+              <span className="chat-breadcrumb-group">TruongChat</span>
+            </div>
+          </div>
+          <div className="chat-titlebar-right">
+            {inTauri() && windowsCaption && <WindowsCaptionButtons />}
+          </div>
+        </header>
+        <LockScreen />
+        <FeedbackHost floatingToasts={true} />
+      </div>
+    );
+  }
 
   return (
     <div className={frameClass}>
@@ -373,6 +437,11 @@ export const App: React.FC = () => {
         onClose={() => setScreenShareModalOpen(false)}
       />
       <SettingsModal open={page === 'settings'} onClose={() => setPage('home')} />
+      <SafetyNumberModal
+        peerId={safetyNumberPeerId}
+        peerName={safetyNumberPeerName}
+        onClose={() => openSafetyNumber(null)}
+      />
 
       <FeedbackHost floatingToasts={true} />
       <ContextMenuHost onError={(err, title) => toast.error(err, title)} />

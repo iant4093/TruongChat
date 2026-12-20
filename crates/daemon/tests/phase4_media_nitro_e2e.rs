@@ -694,17 +694,17 @@ async fn phase4_voice_soundboard_screenshare_tcv1_quota_pairing_and_ssrf_e2e() {
     // 5. Phase 4 SSRF-Safe Sender-Side Link Preview Blocking + OG Parsing
     // -----------------------------------------------------------------------
     for blocked in [
-        "http://127.0.0.1/admin",
-        "http://10.0.0.1/internal",
-        "http://172.16.0.1/internal",
-        "http://192.168.1.1/router",
-        "http://169.254.169.254/latest/meta-data/",
-        "http://0.0.0.0/",
-        "http://[::1]/",
-        "http://[fc00::1]/",
-        "http://[fe80::1]/",
-        "http://localhost:8080/",
-        "http://nas.local/",
+        "https://127.0.0.1/admin",
+        "https://10.0.0.1/internal",
+        "https://172.16.0.1/internal",
+        "https://192.168.1.1/router",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://0.0.0.0/",
+        "https://[::1]/",
+        "https://[fc00::1]/",
+        "https://[fe80::1]/",
+        "https://localhost:8080/",
+        "https://nas.local/",
     ] {
         let res = client
             .request(DaemonRequest::GenerateLinkPreview {
@@ -719,6 +719,7 @@ async fn phase4_voice_soundboard_screenshare_tcv1_quota_pairing_and_ssrf_e2e() {
     }
 
     for invalid in [
+        "http://example.com/",
         "file:///etc/passwd",
         "javascript:alert(1)",
         "ftp://example.com/",

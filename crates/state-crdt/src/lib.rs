@@ -5,6 +5,7 @@
 //! with two-tier persistence: fast active Loro snapshots and gzip-compressed monthly
 //! `ShallowSnapshot` archives suitable for `iroh-blobs`.
 
+pub mod app_lock;
 pub mod crdt;
 pub mod crypto;
 pub mod db;
@@ -12,15 +13,20 @@ pub mod identity;
 pub mod media_guard;
 pub mod store;
 
+pub use app_lock::{
+    AT_REST_HEADER_BYTES, AT_REST_MAGIC, AT_REST_TEXT_PREFIX, AppVault,
+    DEFAULT_STORAGE_KEY_ACCOUNT, MAX_AUTO_LOCK_MINUTES, MIN_PASSCODE_LEN, STORAGE_KEY_SERVICE,
+    StorageKey, VAULT_FILENAME, VaultKdfParams, brute_force_cooldown_ms,
+};
 pub use crdt::{ChannelShardDoc, GroupCrdtDoc, year_month_from_timestamp_ms};
 pub use crypto::{
     BLOB_ENCRYPTED_HEADER_BYTES, BLOB_ENCRYPTED_MAGIC, EpochKey, GOSSIP_ENVELOPE_HEADER_BYTES,
-    GOSSIP_ENVELOPE_MAGIC, constant_time_eq, create_epoch_key_bundle, create_invite_ticket,
-    decode_and_verify_invite_ticket, decrypt_blob_bytes, decrypt_crdt_delta, decrypt_delta_frame,
-    decrypt_gossip_envelope, encrypt_blob_bytes, encrypt_crdt_delta, encrypt_delta_frame,
-    encrypt_gossip_envelope, invite_secret_digest, is_encrypted_blob, is_encrypted_gossip_envelope,
-    peek_blob_epoch, peek_gossip_envelope_epoch, sign_capability, unwrap_epoch_key,
-    verify_capability_signature, verify_epoch_key_bundle, verify_invite_ticket,
+    GOSSIP_ENVELOPE_MAGIC, compute_safety_number, constant_time_eq, create_epoch_key_bundle,
+    create_invite_ticket, decode_and_verify_invite_ticket, decrypt_blob_bytes, decrypt_crdt_delta,
+    decrypt_delta_frame, decrypt_gossip_envelope, encrypt_blob_bytes, encrypt_crdt_delta,
+    encrypt_delta_frame, encrypt_gossip_envelope, invite_secret_digest, is_encrypted_blob,
+    is_encrypted_gossip_envelope, peek_blob_epoch, peek_gossip_envelope_epoch, sign_capability,
+    unwrap_epoch_key, verify_capability_signature, verify_epoch_key_bundle, verify_invite_ticket,
     wrap_epoch_key_for_recipient, zeroize_bytes,
 };
 pub use db::{BlobCacheEntry, KnownPeerRecord, StateDb};

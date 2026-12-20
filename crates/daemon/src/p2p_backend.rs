@@ -3,26 +3,26 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{RwLock as AsyncRwLock, broadcast, watch};
 use tokio::task::JoinHandle;
 use truongchat_media_transport::IrohMediaConfig;
 use truongchat_net_p2p::{BlobStoreConfig, NetP2pError, P2pConfig, TruongP2pService};
 use truongchat_protocol::{
-    BlobHash, BlobTransferDirection, BlobTransferProgress, BlobTransferState, ChannelId,
-    ChannelKind, DaemonEvent, DaemonRequest, DaemonResponse, DaemonStatus, DeviceId,
-    DevicePairingChallenge, DeviceRecord, GroupId, LocalIdentitySummary,
+    AppLockStatus, BlobHash, BlobTransferDirection, BlobTransferProgress, BlobTransferState,
+    ChannelId, ChannelKind, ConnectionHealth, DaemonEvent, DaemonRequest, DaemonResponse,
+    DaemonStatus, DeviceId, DevicePairingChallenge, DeviceRecord, GroupId, LocalIdentitySummary,
     MAX_ATTACHMENTS_PER_MESSAGE, MAX_EMOTE_NAME_LEN, MAX_GROUP_MEMBERS,
     MAX_LINK_PREVIEW_THUMB_BYTES, MAX_MESSAGE_BYTES, PROTOCOL_VERSION, PeerId, ScreenShareConfig,
     SignatureHex, SoundboardClip, StorageQuotaConfig, UserProfile, UserStatus, VideoCodec,
     VoiceConfig, VoicePresenceSnapshot, VoiceRosterEntry,
 };
 use truongchat_state_crdt::{
-    KeyringSecretStore, LocalIdentity, MemorySecretStore, SecretStore, StateCrdtError, StateStore,
-    now_ms, verify_device_record, verify_peer_signature,
+    AppVault, KeyringSecretStore, LocalIdentity, MemorySecretStore, SecretStore, StateCrdtError,
+    StateStore, StorageKey, VaultKdfParams, now_ms, verify_device_record, verify_peer_signature,
 };
 
 use crate::DaemonError;
@@ -37,11 +37,18 @@ const VOICE_CONFIG_FILE: &str = "voice_config.json";
 const SOUNDBOARD_FILE: &str = "soundboard.json";
 const STORAGE_QUOTAS_FILE: &str = "storage_quotas.json";
 const DEVICES_FILE: &str = "devices.json";
+const PROFILE_AAD: &[u8] = b"truongchat-profile-v1\0";
+const VOICE_CONFIG_AAD: &[u8] = b"truongchat-voice-config-v1\0";
+const SOUNDBOARD_AAD: &[u8] = b"truongchat-soundboard-v1\0";
+const STORAGE_QUOTAS_AAD: &[u8] = b"truongchat-storage-quotas-v1\0";
+const DEVICES_AAD: &[u8] = b"truongchat-devices-v1\0";
 const FALLBACK_KEY_FILE: &str = "identity_seed.bin";
 const DEFAULT_SECRET_ACCOUNT: &str = "default";
 const MAX_MESSAGES_PAGE: u32 = 200;
 const PAIRING_TTL_MS: u64 = 5 * 60 * 1000;
 const PAIRING_CHALLENGE_PREFIX: &[u8] = b"truongchat-device-pairing-v1\0";
+const LOCKED_ERROR_CODE: &str = "app_locked";
+const LOCKED_ERROR_MESSAGE: &str = "TruongChat is locked. Enter your passcode to continue.";
 
 /// Options controlling storage, secret persistence, and networking for [`P2pDaemonBackend`].
 #[derive(Clone)]
@@ -56,6 +63,9 @@ pub struct P2pBackendOptions {
     pub secret_account: String,
     /// Whether to enable `iroh` n0 relays and DNS discovery (`false` for offline/loopback tests).
     pub use_relays: bool,
+    /// Optional Argon2id parameter override for [`AppVault`] (`None` uses full production defaults:
+    /// `m=65536 KiB, t=3, p=1`). Use [`VaultKdfParams::for_tests()`] strictly in tests.
+    pub vault_kdf: Option<VaultKdfParams>,
 }
 
 impl std::fmt::Debug for P2pBackendOptions {
@@ -64,6 +74,7 @@ impl std::fmt::Debug for P2pBackendOptions {
             .field("data_dir", &self.data_dir)
             .field("secret_account", &self.secret_account)
             .field("use_relays", &self.use_relays)
+            .field("has_custom_kdf", &self.vault_kdf.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -77,6 +88,7 @@ impl P2pBackendOptions {
             secret_store: Arc::new(KeyringSecretStore::new()),
             secret_account: DEFAULT_SECRET_ACCOUNT.to_owned(),
             use_relays: true,
+            vault_kdf: None,
         }
     }
 
@@ -90,6 +102,7 @@ impl P2pBackendOptions {
             secret_store: Arc::new(MemorySecretStore::new()),
             secret_account: "test-ephemeral".to_owned(),
             use_relays: false,
+            vault_kdf: Some(VaultKdfParams::for_tests()),
         }
     }
 
@@ -102,7 +115,20 @@ impl P2pBackendOptions {
             secret_store: Arc::new(MemorySecretStore::new()),
             secret_account: "test-disk".to_owned(),
             use_relays: false,
+            vault_kdf: Some(VaultKdfParams::for_tests()),
         }
+    }
+
+    /// Overrides the [`AppVault`] Argon2id KDF parameters (e.g. [`VaultKdfParams::for_tests()`]).
+    pub fn with_vault_kdf(mut self, kdf: VaultKdfParams) -> Self {
+        self.vault_kdf = Some(kdf);
+        self
+    }
+
+    /// Uses a caller-provided [`SecretStore`] (useful for restart tests without OS Keychain).
+    pub fn with_secret_store(mut self, secret_store: Arc<dyn SecretStore>) -> Self {
+        self.secret_store = secret_store;
+        self
     }
 }
 
@@ -137,14 +163,23 @@ struct RuntimeState {
     pending_pairings: BTreeMap<String, PendingPairingChallenge>,
 }
 
-/// Production [`DaemonBackend`] backed by [`TruongP2pService`] (`iroh` QUIC + `iroh-gossip` +
-/// `iroh-blobs`), [`StateStore`] (Loro CRDT shards + SQLite WAL/FTS5), real Phase 2
-/// [`VoiceController`] (`truongchat-audio-engine`), and Phase 3 [`VideoSessionManager`]
-/// (`truongchat-video-engine` + `truongchat-media-transport`).
-pub struct P2pDaemonBackend {
+struct UnlockedSession {
     service: Arc<TruongP2pService>,
     identity: LocalIdentity,
     voice: VoiceController,
+    storage_key: StorageKey,
+    event_forwarder: Option<JoinHandle<()>>,
+}
+
+/// Production [`DaemonBackend`] backed by [`TruongP2pService`] (`iroh` QUIC + `iroh-gossip` +
+/// `iroh-blobs`), encrypted-at-rest [`StateStore`] (Loro CRDT shards + SQLite + `:memory:` FTS5),
+/// Argon2id [`AppVault`] hard passcode lock, real Phase 2 [`VoiceController`], and Phase 3
+/// [`VideoSessionManager`].
+pub struct P2pDaemonBackend {
+    vault: Mutex<Option<AppVault>>,
+    session: AsyncRwLock<Option<UnlockedSession>>,
+    last_status: Mutex<DaemonStatus>,
+    started_at: Instant,
     video: Arc<VideoSessionManager>,
     data_dir: Option<PathBuf>,
     use_relays: bool,
@@ -152,9 +187,9 @@ pub struct P2pDaemonBackend {
     secret_account: String,
     runtime: Mutex<RuntimeState>,
     active_transfers: AtomicUsize,
+    last_activity_ms: AtomicU64,
     events: broadcast::Sender<DaemonEvent>,
     shutdown_tx: watch::Sender<bool>,
-    event_forwarder: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl P2pDaemonBackend {
@@ -176,6 +211,12 @@ impl P2pDaemonBackend {
     }
 
     /// Starts a [`P2pDaemonBackend`] with explicit [`P2pBackendOptions`].
+    ///
+    /// - When passcode lock is OFF (default), transparently loads/creates the at-rest
+    ///   [`StorageKey`], opens encrypted [`StateStore`], and boots [`TruongP2pService`].
+    /// - When passcode lock is ON, starts **fail-closed locked**: neither [`StateStore`],
+    ///   [`TruongP2pService`], nor encrypted profile/soundboard files are touched until
+    ///   [`DaemonRequest::UnlockApp`] succeeds.
     pub async fn start(
         options: P2pBackendOptions,
         events: broadcast::Sender<DaemonEvent>,
@@ -185,19 +226,67 @@ impl P2pDaemonBackend {
             std::fs::create_dir_all(dir)?;
         }
 
-        let identity = match LocalIdentity::load_or_create(
-            options.secret_store.as_ref(),
-            &options.secret_account,
-        ) {
-            Ok(id) => id,
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "secret store unavailable; falling back to local identity file"
-                );
-                load_or_create_fallback_identity(options.data_dir.as_deref())?
-            }
+        let kdf_params = options.vault_kdf.unwrap_or_default();
+        let mut vault = match options.data_dir.as_deref() {
+            Some(dir) => Some(AppVault::open_with_kdf(
+                dir,
+                options.secret_account.clone(),
+                kdf_params,
+            )?),
+            None => None,
         };
+
+        let start_locked = vault.as_ref().is_some_and(AppVault::is_passcode_enabled);
+        let started_at = Instant::now();
+        let video = Arc::new(VideoSessionManager::new());
+
+        let backend = Self {
+            vault: Mutex::new(vault.take()),
+            session: AsyncRwLock::new(None),
+            last_status: Mutex::new(sanitized_locked_status(started_at)),
+            started_at,
+            video,
+            data_dir: options.data_dir,
+            use_relays: options.use_relays,
+            secret_store: options.secret_store,
+            secret_account: options.secret_account,
+            runtime: Mutex::new(RuntimeState::default()),
+            active_transfers: AtomicUsize::new(0),
+            last_activity_ms: AtomicU64::new(now_ms()),
+            events,
+            shutdown_tx,
+        };
+
+        if !start_locked {
+            let storage_key = match backend.vault.lock().as_mut() {
+                Some(v) => v.load_or_init_transparent(backend.secret_store.as_ref())?,
+                None => StorageKey::generate(),
+            };
+            let unlocked = backend.open_unlocked_session(storage_key).await?;
+            *backend.last_status.lock() = unlocked.service.status();
+            *backend.session.write().await = Some(unlocked);
+        } else {
+            tracing::info!("passcode lock enabled; starting TruongChat daemon locked");
+        }
+
+        Ok(backend)
+    }
+
+    async fn open_unlocked_session(
+        &self,
+        storage_key: StorageKey,
+    ) -> Result<UnlockedSession, DaemonError> {
+        let identity =
+            match LocalIdentity::load_or_create(self.secret_store.as_ref(), &self.secret_account) {
+                Ok(id) => id,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "secret store unavailable; falling back to local identity file"
+                    );
+                    load_or_create_fallback_identity(self.data_dir.as_deref())?
+                }
+            };
 
         let ts = now_ms();
         let local_device = identity
@@ -213,49 +302,64 @@ impl P2pDaemonBackend {
             )
             .ok();
 
-        let mut devices = load_json::<Vec<DeviceRecord>>(options.data_dir.as_deref(), DEVICES_FILE)
-            .unwrap_or_default();
+        let mut devices = load_encrypted_json::<Vec<DeviceRecord>>(
+            self.data_dir.as_deref(),
+            DEVICES_FILE,
+            DEVICES_AAD,
+            &storage_key,
+        )
+        .unwrap_or_default();
         if let Some(local_dev) = local_device
             && !devices.iter().any(|d| d.device_id == local_dev.device_id)
         {
             devices.insert(0, local_dev);
         }
 
-        let profile = load_profile(options.data_dir.as_deref()).unwrap_or_else(default_profile);
-        let initial_voice_cfg =
-            load_json::<VoiceConfig>(options.data_dir.as_deref(), VOICE_CONFIG_FILE)
-                .unwrap_or_default();
-        let soundboard_clips = load_json::<BTreeMap<GroupId, Vec<SoundboardClip>>>(
-            options.data_dir.as_deref(),
-            SOUNDBOARD_FILE,
+        let profile = load_profile_encrypted(self.data_dir.as_deref(), &storage_key)
+            .unwrap_or_else(default_profile);
+        let initial_voice_cfg = load_encrypted_json::<VoiceConfig>(
+            self.data_dir.as_deref(),
+            VOICE_CONFIG_FILE,
+            VOICE_CONFIG_AAD,
+            &storage_key,
         )
         .unwrap_or_default();
-        let storage_quotas = load_json::<BTreeMap<GroupId, StorageQuotaConfig>>(
-            options.data_dir.as_deref(),
-            STORAGE_QUOTAS_FILE,
-        )
-        .unwrap_or_default();
-
         let local_ssrc = derive_local_ssrc(&identity.peer_id());
         let voice = VoiceController::spawn(initial_voice_cfg, local_ssrc, 1);
-        let video = Arc::new(VideoSessionManager::new());
+        let soundboard_clips = load_encrypted_json::<BTreeMap<GroupId, Vec<SoundboardClip>>>(
+            self.data_dir.as_deref(),
+            SOUNDBOARD_FILE,
+            SOUNDBOARD_AAD,
+            &storage_key,
+        )
+        .unwrap_or_default();
+        let storage_quotas = load_encrypted_json::<BTreeMap<GroupId, StorageQuotaConfig>>(
+            self.data_dir.as_deref(),
+            STORAGE_QUOTAS_FILE,
+            STORAGE_QUOTAS_AAD,
+            &storage_key,
+        )
+        .unwrap_or_default();
 
         let service = {
             let mut attempt = 0u32;
             loop {
-                let (state_store, blob_store) = match &options.data_dir {
+                let (state_store, blob_store) = match &self.data_dir {
                     Some(dir) => (
-                        StateStore::open(dir, identity.peer_id())?,
+                        StateStore::open_encrypted(dir, identity.peer_id(), storage_key.clone())?,
                         BlobStoreConfig::Disk(dir.join("blobs")),
                     ),
                     None => (
-                        StateStore::open_in_memory(identity.peer_id())?,
+                        StateStore::open_in_memory_encrypted(
+                            identity.peer_id(),
+                            storage_key.clone(),
+                        )?,
                         BlobStoreConfig::Memory,
                     ),
                 };
 
                 let p2p_config = P2pConfig {
-                    use_relays: options.use_relays,
+                    use_relays: self.use_relays,
                     blob_store,
                     app_version: env!("CARGO_PKG_VERSION").to_owned(),
                 };
@@ -266,13 +370,13 @@ impl P2pDaemonBackend {
                     Arc::new(state_store),
                     p2p_config,
                     IrohMediaConfig::default(),
-                    video.access_control(),
-                    video.media_cipher(),
+                    self.video.access_control(),
+                    self.video.media_cipher(),
                 )
                 .await
                 {
                     Ok((svc, media_transport)) => {
-                        video.attach_media_transport(Arc::new(media_transport));
+                        self.video.attach_media_transport(Arc::new(media_transport));
                         break Arc::new(svc);
                     }
                     Err(err) if attempt < 15 && is_transient_store_lock_error(&err) => {
@@ -289,10 +393,21 @@ impl P2pDaemonBackend {
             }
         };
 
+        {
+            let mut rt = self.runtime.lock();
+            rt.voice = None;
+            rt.soundboard_clips = soundboard_clips;
+            rt.soundboard_paths.clear();
+            rt.storage_quotas = storage_quotas;
+            rt.group_blob_hashes.clear();
+            rt.devices = devices;
+            rt.pending_pairings.clear();
+        }
+
         let mut svc_rx = service.subscribe_events();
-        let ipc_tx = events.clone();
+        let ipc_tx = self.events.clone();
         let fwd_service = Arc::clone(&service);
-        let fwd_video = Arc::clone(&video);
+        let fwd_video = Arc::clone(&self.video);
         let forwarder = tokio::spawn(async move {
             loop {
                 match svc_rx.recv().await {
@@ -328,42 +443,133 @@ impl P2pDaemonBackend {
             }
         });
 
-        Ok(Self {
+        self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+        Ok(UnlockedSession {
             service,
             identity,
             voice,
-            video,
-            data_dir: options.data_dir,
-            use_relays: options.use_relays,
-            secret_store: options.secret_store,
-            secret_account: options.secret_account,
-            runtime: Mutex::new(RuntimeState {
-                voice: None,
-                soundboard_clips,
-                soundboard_paths: BTreeMap::new(),
-                storage_quotas,
-                group_blob_hashes: BTreeMap::new(),
-                loopback_ws_url: None,
-                loopback_ws_token: None,
-                loopback_ws_handle: None,
-                devices,
-                pending_pairings: BTreeMap::new(),
-            }),
-            active_transfers: AtomicUsize::new(0),
-            events,
-            shutdown_tx,
-            event_forwarder: Mutex::new(Some(forwarder)),
+            storage_key,
+            event_forwarder: Some(forwarder),
         })
     }
 
-    /// Exposes the underlying [`TruongP2pService`] for diagnostics and multi-node tests.
-    pub fn service(&self) -> &TruongP2pService {
-        &self.service
+    async fn lock_internal(&self) -> bool {
+        let taken = self.session.write().await.take();
+        let Some(mut unlocked) = taken else {
+            return false;
+        };
+
+        // Immediately tear down voice, screen share, and media allowlist/cipher.
+        self.video.stop_share();
+        self.video.clear_media_security();
+        if let Some(transport) = self.video.detach_media_transport() {
+            let _ = transport.shutdown().await;
+        }
+        unlocked.voice.stop_voice_session();
+        unlocked.voice.shutdown();
+
+        // Scrub sensitive in-memory runtime caches while preserving loopback WS handle.
+        {
+            let mut rt = self.runtime.lock();
+            rt.voice = None;
+            rt.soundboard_clips.clear();
+            rt.soundboard_paths.clear();
+            rt.storage_quotas.clear();
+            rt.group_blob_hashes.clear();
+            rt.devices.clear();
+            rt.pending_pairings.clear();
+        }
+        self.active_transfers.store(0, Ordering::SeqCst);
+
+        if let Some(handle) = unlocked.event_forwarder.take() {
+            handle.abort();
+        }
+        let _ = unlocked.service.shutdown().await;
+        if let Err(err) = unlocked
+            .service
+            .state()
+            .maintenance_checkpoint_with_truncate(true)
+        {
+            tracing::warn!(error = %err, "lock-time WAL truncate checkpoint failed");
+        }
+        // Dropping `unlocked` drops `StateStore` (`:memory:` FTS5 + Loro shards) and zeroizes `StorageKey`.
+        drop(unlocked);
+
+        *self.last_status.lock() = sanitized_locked_status(self.started_at);
+        self.emit(DaemonEvent::AppLocked);
+        true
+    }
+
+    async fn is_locked(&self) -> bool {
+        self.session.read().await.is_none()
+    }
+
+    fn current_lock_status(&self, locked: bool) -> AppLockStatus {
+        match self.vault.lock().as_ref() {
+            Some(v) => v.status(locked),
+            None => AppLockStatus {
+                enabled: false,
+                locked: false,
+                auto_lock_minutes: 0,
+                failed_attempts: 0,
+                retry_after_ms: 0,
+                storage_encrypted_at_rest: true,
+            },
+        }
+    }
+
+    /// Evaluates idle auto-lock immediately (also invoked every 10s by `supervise_auto_lock`).
+    pub async fn check_idle_lock(&self) -> bool {
+        let (enabled, auto_lock_minutes) = match self.vault.lock().as_ref() {
+            Some(v) => (v.is_passcode_enabled(), v.auto_lock_minutes()),
+            None => return false,
+        };
+        if !enabled || auto_lock_minutes == 0 {
+            return false;
+        }
+        if self.is_locked().await {
+            return false;
+        }
+        let last = self.last_activity_ms.load(Ordering::Relaxed);
+        let timeout_ms = u64::from(auto_lock_minutes).saturating_mul(60_000);
+        if now_ms().saturating_sub(last) >= timeout_ms {
+            return self.lock_internal().await;
+        }
+        false
+    }
+
+    /// Exposes the underlying [`TruongP2pService`] while unlocked (`None` when locked).
+    pub fn service(&self) -> Option<Arc<TruongP2pService>> {
+        self.session
+            .try_read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| Arc::clone(&s.service)))
     }
 
     /// Exposes the [`VideoSessionManager`] (including media allowlist and epoch AEAD cipher).
     pub fn video_session(&self) -> &Arc<VideoSessionManager> {
         &self.video
+    }
+
+    fn map_vault_err(err: StateCrdtError) -> DaemonResponse {
+        let msg = err.to_string();
+        let lower = msg.to_ascii_lowercase();
+        let (code, user_msg) = if lower.contains("too many failed attempts") {
+            ("passcode_rate_limited", msg)
+        } else {
+            match err {
+                StateCrdtError::Unauthorized(detail) => ("invalid_passcode", detail),
+                StateCrdtError::InvalidArgument(detail) => ("invalid_passcode_input", detail),
+                other => {
+                    tracing::warn!(error = %other, "app vault operation failed");
+                    (
+                        "vault_error",
+                        "Couldn't update your passcode right now. Please try again.".to_owned(),
+                    )
+                }
+            }
+        };
+        Self::err(code, user_msg)
     }
 
     fn emit(&self, event: DaemonEvent) {
@@ -511,8 +717,8 @@ impl P2pDaemonBackend {
         Self::err(code, user_message)
     }
 
-    fn identity_summary(&self) -> LocalIdentitySummary {
-        let mut summary = self.service.identity_summary();
+    fn identity_summary(&self, service: &TruongP2pService) -> LocalIdentitySummary {
+        let mut summary = service.identity_summary();
         let devices = self.runtime.lock().devices.clone();
         if !devices.is_empty() {
             summary.devices = devices;
@@ -520,7 +726,11 @@ impl P2pDaemonBackend {
         summary
     }
 
-    fn find_group_for_blob(&self, blob_hash: &BlobHash) -> Option<GroupId> {
+    fn find_group_for_blob(
+        &self,
+        service: &TruongP2pService,
+        blob_hash: &BlobHash,
+    ) -> Option<GroupId> {
         {
             let rt = self.runtime.lock();
             if let Some((gid, _)) = rt
@@ -531,9 +741,12 @@ impl P2pDaemonBackend {
                 return Some(gid.clone());
             }
         }
-        if let Ok(groups) = self.service.list_groups() {
+        if let Ok(groups) = service.list_groups() {
             for g in groups {
-                if self.collect_group_blob_hashes(&g.id).contains(blob_hash) {
+                if self
+                    .collect_group_blob_hashes(service, &g.id)
+                    .contains(blob_hash)
+                {
                     return Some(g.id);
                 }
             }
@@ -562,11 +775,15 @@ impl P2pDaemonBackend {
         Self::map_p2p_err(err)
     }
 
-    fn collect_group_blob_hashes(&self, group_id: &GroupId) -> BTreeSet<BlobHash> {
+    fn collect_group_blob_hashes(
+        &self,
+        service: &TruongP2pService,
+        group_id: &GroupId,
+    ) -> BTreeSet<BlobHash> {
         let mut hashes = BTreeSet::new();
-        if let Ok(channels) = self.service.list_channels(group_id) {
+        if let Ok(channels) = service.list_channels(group_id) {
             for ch in channels {
-                if let Ok((msgs, _)) = self.service.get_messages(group_id, &ch.id, None, 200) {
+                if let Ok((msgs, _)) = service.get_messages(group_id, &ch.id, None, 200) {
                     for msg in msgs {
                         for att in msg.attachments {
                             hashes.insert(att.blob_hash);
@@ -578,7 +795,7 @@ impl P2pDaemonBackend {
                 }
             }
         }
-        if let Ok(emotes) = self.service.list_custom_emotes(group_id) {
+        if let Ok(emotes) = service.list_custom_emotes(group_id) {
             for emote in emotes {
                 hashes.insert(emote.blob_hash);
             }
@@ -597,7 +814,11 @@ impl P2pDaemonBackend {
         hashes
     }
 
-    fn compute_storage_quota(&self, group_id: &GroupId) -> StorageQuotaConfig {
+    fn compute_storage_quota(
+        &self,
+        service: &TruongP2pService,
+        group_id: &GroupId,
+    ) -> StorageQuotaConfig {
         let mut quota = self
             .runtime
             .lock()
@@ -606,8 +827,8 @@ impl P2pDaemonBackend {
             .cloned()
             .unwrap_or_default();
 
-        let hashes = self.collect_group_blob_hashes(group_id);
-        let db = self.service.state().db();
+        let hashes = self.collect_group_blob_hashes(service, group_id);
+        let db = service.state().db();
         let mut used = 0u64;
         let mut pinned = 0u64;
         for hash in hashes {
@@ -623,12 +844,18 @@ impl P2pDaemonBackend {
         quota
     }
 
-    fn trigger_soundboard_clip(&self, group_id: &GroupId, clip: &SoundboardClip) {
+    fn trigger_soundboard_clip(
+        &self,
+        service: &TruongP2pService,
+        voice: &VoiceController,
+        group_id: &GroupId,
+        clip: &SoundboardClip,
+    ) {
         let file_path = self.runtime.lock().soundboard_paths.get(&clip.id).cloned();
         let decoded =
             load_or_synthesize_soundboard_clip(&clip.id, file_path.as_deref(), clip.volume);
-        self.voice.play_soundboard_clip(decoded);
-        let played_by = self.service.identity_summary().peer_id;
+        voice.play_soundboard_clip(decoded);
+        let played_by = service.identity_summary().peer_id;
         self.emit(DaemonEvent::SoundboardPlayed {
             group_id: group_id.clone(),
             clip_id: clip.id.clone(),
@@ -636,13 +863,17 @@ impl P2pDaemonBackend {
         });
     }
 
-    fn build_local_voice_snapshot(&self, group_id: &GroupId) -> Option<VoicePresenceSnapshot> {
+    fn build_local_voice_snapshot(
+        &self,
+        service: &TruongP2pService,
+        group_id: &GroupId,
+    ) -> Option<VoicePresenceSnapshot> {
         let rt = self.runtime.lock();
         let v = rt.voice.as_ref()?;
         if &v.group_id != group_id {
             return None;
         }
-        let my_peer = self.service.identity_summary().peer_id;
+        let my_peer = service.identity_summary().peer_id;
         let local_entry = VoiceRosterEntry {
             peer_id: my_peer.clone(),
             channel_id: v.channel_id.clone(),
@@ -655,7 +886,7 @@ impl P2pDaemonBackend {
             joined_at_ms: v.joined_at_ms,
         };
         let mut participants = vec![local_entry];
-        for remote in self.service.ephemeral().active_voice_roster(group_id) {
+        for remote in service.ephemeral().active_voice_roster(group_id) {
             if remote.channel_id == v.channel_id && remote.peer_id != my_peer {
                 participants.push(remote);
             }
@@ -675,28 +906,183 @@ impl P2pDaemonBackend {
     }
 
     async fn dispatch(&self, request: DaemonRequest) -> DaemonResponse {
+        // Commands allowed even while locked (or requiring exclusive session lock).
         match request {
             DaemonRequest::Ping => DaemonResponse::Pong {
                 protocol_version: PROTOCOL_VERSION,
                 timestamp_ms: now_ms(),
             },
+            DaemonRequest::Shutdown => {
+                let _ = self.shutdown_tx.send(true);
+                DaemonResponse::Ack
+            }
+            DaemonRequest::GetLockStatus => {
+                let locked = self.is_locked().await;
+                DaemonResponse::LockStatus(self.current_lock_status(locked))
+            }
             DaemonRequest::GetStatus => DaemonResponse::Status(self.status()),
-            DaemonRequest::GetIdentity => DaemonResponse::Identity(self.identity_summary()),
+            DaemonRequest::TouchActivity => {
+                if !self.is_locked().await {
+                    self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+                }
+                DaemonResponse::Ack
+            }
+            DaemonRequest::UnlockApp { passcode } => {
+                if !self.is_locked().await {
+                    return DaemonResponse::LockStatus(self.current_lock_status(false));
+                }
+                let storage_key = {
+                    let mut guard = self.vault.lock();
+                    let Some(vault) = guard.as_mut() else {
+                        return Self::err("passcode_not_enabled", "Passcode lock is not enabled.");
+                    };
+                    match vault.unlock(&passcode) {
+                        Ok(key) => key,
+                        Err(err) => return Self::map_vault_err(err),
+                    }
+                };
+                let unlocked = match self.open_unlocked_session(storage_key).await {
+                    Ok(s) => s,
+                    Err(err) => {
+                        tracing::error!(error = %err, "failed to open encrypted session after unlock");
+                        return Self::err(
+                            "unlock_failed",
+                            "Couldn't unlock your messages right now. Please try again.",
+                        );
+                    }
+                };
+                *self.last_status.lock() = unlocked.service.status();
+                *self.session.write().await = Some(unlocked);
+                self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+                let status = self.current_lock_status(false);
+                self.emit(DaemonEvent::AppUnlocked(status.clone()));
+                DaemonResponse::LockStatus(status)
+            }
+            DaemonRequest::LockApp => {
+                let enabled = self
+                    .vault
+                    .lock()
+                    .as_ref()
+                    .is_some_and(AppVault::is_passcode_enabled);
+                if !enabled {
+                    return Self::err(
+                        "passcode_not_enabled",
+                        "Enable a passcode in Privacy & Security settings first.",
+                    );
+                }
+                self.lock_internal().await;
+                DaemonResponse::LockStatus(self.current_lock_status(true))
+            }
+            DaemonRequest::EnablePasscode {
+                passcode,
+                auto_lock_minutes,
+            } => {
+                let storage_key = {
+                    let guard = self.session.read().await;
+                    let Some(session) = guard.as_ref() else {
+                        return Self::err(LOCKED_ERROR_CODE, LOCKED_ERROR_MESSAGE);
+                    };
+                    session.storage_key.clone()
+                };
+                let mut guard = self.vault.lock();
+                let Some(vault) = guard.as_mut() else {
+                    return Self::err("unsupported", "Passcode lock requires persistent storage.");
+                };
+                if let Err(err) = vault.enable_passcode_with_key(
+                    &storage_key,
+                    &passcode,
+                    auto_lock_minutes,
+                    self.secret_store.as_ref(),
+                ) {
+                    return Self::map_vault_err(err);
+                }
+                self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+                DaemonResponse::LockStatus(vault.status(false))
+            }
+            DaemonRequest::ChangePasscode {
+                current_passcode,
+                new_passcode,
+            } => {
+                if self.is_locked().await {
+                    return Self::err(LOCKED_ERROR_CODE, LOCKED_ERROR_MESSAGE);
+                }
+                let mut guard = self.vault.lock();
+                let Some(vault) = guard.as_mut() else {
+                    return Self::err("passcode_not_enabled", "Passcode lock is not enabled.");
+                };
+                if let Err(err) = vault.change_passcode(&current_passcode, &new_passcode) {
+                    return Self::map_vault_err(err);
+                }
+                self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+                DaemonResponse::LockStatus(vault.status(false))
+            }
+            DaemonRequest::DisablePasscode { current_passcode } => {
+                if self.is_locked().await {
+                    return Self::err(LOCKED_ERROR_CODE, LOCKED_ERROR_MESSAGE);
+                }
+                let mut guard = self.vault.lock();
+                let Some(vault) = guard.as_mut() else {
+                    return Self::err("passcode_not_enabled", "Passcode lock is not enabled.");
+                };
+                if let Err(err) =
+                    vault.disable_passcode(&current_passcode, self.secret_store.as_ref())
+                {
+                    return Self::map_vault_err(err);
+                }
+                self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+                DaemonResponse::LockStatus(vault.status(false))
+            }
+            DaemonRequest::SetAutoLockMinutes { minutes } => {
+                if self.is_locked().await {
+                    return Self::err(LOCKED_ERROR_CODE, LOCKED_ERROR_MESSAGE);
+                }
+                let mut guard = self.vault.lock();
+                let Some(vault) = guard.as_mut() else {
+                    return Self::err("unsupported", "Passcode lock requires persistent storage.");
+                };
+                if let Err(err) = vault.set_auto_lock_minutes(minutes) {
+                    return Self::map_vault_err(err);
+                }
+                self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+                DaemonResponse::LockStatus(vault.status(false))
+            }
+            other => {
+                let guard = self.session.read().await;
+                let Some(session) = guard.as_ref() else {
+                    return Self::err(LOCKED_ERROR_CODE, LOCKED_ERROR_MESSAGE);
+                };
+                let resp = self.dispatch_unlocked(session, other).await;
+                *self.last_status.lock() = session.service.status();
+                resp
+            }
+        }
+    }
+
+    async fn dispatch_unlocked(
+        &self,
+        session: &UnlockedSession,
+        request: DaemonRequest,
+    ) -> DaemonResponse {
+        let service = &session.service;
+        let identity = &session.identity;
+        let voice = &session.voice;
+        let storage_key = &session.storage_key;
+        match request {
+            DaemonRequest::GetIdentity => DaemonResponse::Identity(self.identity_summary(service)),
             DaemonRequest::UpdateProfile { mut profile } => {
                 let trimmed = profile.display_name.trim().to_owned();
                 if trimmed.is_empty() {
                     return Self::err("invalid_name", "Please enter a display name.");
                 }
                 profile.display_name = trimmed;
-                self.service.update_profile(profile.clone());
+                service.update_profile(profile.clone());
                 if let Some(ref dir) = self.data_dir {
-                    save_profile(dir, &profile);
+                    save_profile_encrypted(dir, storage_key, &profile);
                 }
-                let peer_id = self.service.identity_summary().peer_id;
-                if let Ok(groups) = self.service.list_groups() {
+                let peer_id = service.identity_summary().peer_id;
+                if let Ok(groups) = service.list_groups() {
                     for g in groups {
-                        let _ = self
-                            .service
+                        let _ = service
                             .send_presence(&g.id, profile.status, profile.status_text.clone())
                             .await;
                         self.emit(DaemonEvent::PresenceChanged {
@@ -707,13 +1093,13 @@ impl P2pDaemonBackend {
                         });
                     }
                 }
-                DaemonResponse::Identity(self.identity_summary())
+                DaemonResponse::Identity(self.identity_summary(service))
             }
             DaemonRequest::ExportRecoveryBundle { passphrase } => {
                 if passphrase.trim().is_empty() {
                     return Self::err("invalid_passphrase", "Recovery passphrase cannot be empty");
                 }
-                match self.service.export_recovery_bundle(&passphrase) {
+                match service.export_recovery_bundle(&passphrase) {
                     Ok(bundle) => DaemonResponse::RecoveryBundle(bundle),
                     Err(err) => Self::map_p2p_err(err),
                 }
@@ -722,7 +1108,7 @@ impl P2pDaemonBackend {
                 if passphrase.trim().is_empty() {
                     return Self::err("invalid_passphrase", "Recovery passphrase cannot be empty");
                 }
-                let current_device_id = self.service.identity_summary().device_id;
+                let current_device_id = service.identity_summary().device_id;
                 let recovered = match LocalIdentity::import_recovery_bundle(
                     &bundle,
                     &passphrase,
@@ -742,12 +1128,12 @@ impl P2pDaemonBackend {
                 {
                     tracing::warn!(error = %err, "failed to persist recovered identity to secret store");
                 }
-                let mut summary = self.identity_summary();
+                let mut summary = self.identity_summary(service);
                 summary.peer_id = recovered.peer_id();
                 summary.x25519_pubkey = recovered.x25519_pubkey();
                 DaemonResponse::Identity(summary)
             }
-            DaemonRequest::ListGroups => match self.service.list_groups() {
+            DaemonRequest::ListGroups => match service.list_groups() {
                 Ok(groups) => DaemonResponse::Groups(groups),
                 Err(err) => Self::map_p2p_err(err),
             },
@@ -756,17 +1142,12 @@ impl P2pDaemonBackend {
                 if trimmed.is_empty() {
                     return Self::err("invalid_name", "Please enter a group name.");
                 }
-                let summary = match self
-                    .service
-                    .create_group(trimmed.to_owned(), description)
-                    .await
-                {
+                let summary = match service.create_group(trimmed.to_owned(), description).await {
                     Ok(s) => s,
                     Err(err) => return Self::map_p2p_err(err),
                 };
                 // Provision a default voice channel alongside #general so voice/screen share works out of the box.
-                if let Err(err) = self
-                    .service
+                if let Err(err) = service
                     .create_channel(
                         &summary.id,
                         "Lounge".to_owned(),
@@ -778,7 +1159,7 @@ impl P2pDaemonBackend {
                     tracing::warn!(group = %summary.id, error = %err, "failed to create default voice channel");
                 }
                 tokio::task::yield_now().await;
-                self.emit(DaemonEvent::StatusChanged(self.status()));
+                self.emit(DaemonEvent::StatusChanged(service.status()));
                 DaemonResponse::GroupCreated(summary)
             }
             DaemonRequest::JoinGroupByTicket { ticket } => {
@@ -789,16 +1170,16 @@ impl P2pDaemonBackend {
                         "Please paste an invite code to join a group.",
                     );
                 }
-                match self.service.join_group_by_ticket(trimmed).await {
+                match service.join_group_by_ticket(trimmed).await {
                     Ok(summary) => {
-                        self.emit(DaemonEvent::StatusChanged(self.status()));
+                        self.emit(DaemonEvent::StatusChanged(service.status()));
                         DaemonResponse::GroupCreated(summary)
                     }
                     Err(err) => Self::map_join_ticket_err(err),
                 }
             }
             DaemonRequest::CreateInviteTicket { group_id, ttl_secs } => {
-                if let Ok(members) = self.service.list_members(&group_id) {
+                if let Ok(members) = service.list_members(&group_id) {
                     let active = members.iter().filter(|m| !m.revoked).count();
                     if active >= MAX_GROUP_MEMBERS {
                         return Self::err(
@@ -810,22 +1191,15 @@ impl P2pDaemonBackend {
                     }
                 }
                 // Wait briefly on fresh launches so relay hints are embedded in open-internet invites.
-                if self.use_relays
-                    && self
-                        .service
-                        .node()
-                        .local_bootstrap_peer()
-                        .relay_url
-                        .is_none()
-                {
+                if self.use_relays && service.node().local_bootstrap_peer().relay_url.is_none() {
                     let _ = tokio::time::timeout(
                         Duration::from_millis(2500),
-                        self.service.node().endpoint().online(),
+                        service.node().endpoint().online(),
                     )
                     .await;
                 }
                 let ttl = ttl_secs.clamp(60, 7 * 24 * 3600);
-                match self.service.create_invite_ticket(&group_id, ttl) {
+                match service.create_invite_ticket(&group_id, ttl) {
                     Ok((ticket, expires_at_ms)) => DaemonResponse::InviteTicket {
                         ticket,
                         expires_at_ms,
@@ -857,16 +1231,28 @@ impl P2pDaemonBackend {
                 };
                 if let Some(ref dir) = self.data_dir {
                     if let Some(ref clips) = soundboard_snapshot {
-                        save_json(dir, SOUNDBOARD_FILE, clips);
+                        save_encrypted_json(
+                            dir,
+                            SOUNDBOARD_FILE,
+                            SOUNDBOARD_AAD,
+                            storage_key,
+                            clips,
+                        );
                     }
                     if let Some(ref quotas) = quotas_snapshot {
-                        save_json(dir, STORAGE_QUOTAS_FILE, quotas);
+                        save_encrypted_json(
+                            dir,
+                            STORAGE_QUOTAS_FILE,
+                            STORAGE_QUOTAS_AAD,
+                            storage_key,
+                            quotas,
+                        );
                     }
                 }
                 if left_voice.is_some() {
                     self.video.stop_share();
                     self.video.clear_media_security();
-                    self.voice.stop_voice_session();
+                    voice.stop_voice_session();
                 } else if self.video.security_group().as_ref() == Some(&group_id) {
                     self.video.clear_media_security();
                 }
@@ -880,16 +1266,15 @@ impl P2pDaemonBackend {
                         loopback_ws_token: None,
                     }));
                 }
-                match self.service.leave_group(&group_id).await {
+                match service.leave_group(&group_id).await {
                     Ok(()) => {
-                        self.emit(DaemonEvent::StatusChanged(self.status()));
+                        self.emit(DaemonEvent::StatusChanged(service.status()));
                         DaemonResponse::Ack
                     }
                     Err(err) => Self::map_p2p_err(err),
                 }
             }
-            DaemonRequest::ListChannels { group_id } => match self.service.list_channels(&group_id)
-            {
+            DaemonRequest::ListChannels { group_id } => match service.list_channels(&group_id) {
                 Ok(channels) => DaemonResponse::Channels(channels),
                 Err(err) => Self::map_p2p_err(err),
             },
@@ -903,8 +1288,7 @@ impl P2pDaemonBackend {
                 if trimmed.is_empty() {
                     return Self::err("invalid_name", "Channel name cannot be empty");
                 }
-                match self
-                    .service
+                match service
                     .create_channel(&group_id, trimmed.to_owned(), kind, topic)
                     .await
                 {
@@ -915,7 +1299,7 @@ impl P2pDaemonBackend {
             DaemonRequest::DeleteChannel {
                 group_id,
                 channel_id,
-            } => match self.service.delete_channel(&group_id, &channel_id).await {
+            } => match service.delete_channel(&group_id, &channel_id).await {
                 Ok(()) => {
                     let left_voice =
                         {
@@ -931,7 +1315,7 @@ impl P2pDaemonBackend {
                     if let Some(v) = left_voice {
                         self.video.stop_share();
                         self.video.clear_media_security();
-                        self.voice.stop_voice_session();
+                        voice.stop_voice_session();
                         self.emit(DaemonEvent::VoicePresenceChanged(VoicePresenceSnapshot {
                             group_id: v.group_id,
                             channel_id: v.channel_id,
@@ -945,7 +1329,7 @@ impl P2pDaemonBackend {
                 }
                 Err(err) => Self::map_p2p_err(err),
             },
-            DaemonRequest::ListMembers { group_id } => match self.service.list_members(&group_id) {
+            DaemonRequest::ListMembers { group_id } => match service.list_members(&group_id) {
                 Ok(members) => DaemonResponse::Members(members),
                 Err(err) => Self::map_p2p_err(err),
             },
@@ -953,11 +1337,7 @@ impl P2pDaemonBackend {
                 group_id,
                 target_peer,
                 role,
-            } => match self
-                .service
-                .set_member_role(&group_id, target_peer, role)
-                .await
-            {
+            } => match service.set_member_role(&group_id, target_peer, role).await {
                 Ok(()) => DaemonResponse::Ack,
                 Err(err) => Self::map_p2p_err(err),
             },
@@ -965,8 +1345,7 @@ impl P2pDaemonBackend {
                 group_id,
                 target_peer,
                 reason,
-            } => match self
-                .service
+            } => match service
                 .kick_member(&group_id, target_peer.clone(), reason)
                 .await
             {
@@ -976,9 +1355,9 @@ impl P2pDaemonBackend {
                     // active call in Group B where the peer remains an active member.
                     if self.video.security_group().as_ref() == Some(&group_id) {
                         self.video.revoke_media_peer(&target_peer).await;
-                        sync_media_security_for_group(&self.service, &self.video, &group_id);
+                        sync_media_security_for_group(service, &self.video, &group_id);
                     }
-                    if let Ok(members) = self.service.list_members(&group_id)
+                    if let Ok(members) = service.list_members(&group_id)
                         && let Some(member) = members.into_iter().find(|m| m.peer_id == target_peer)
                     {
                         self.emit(DaemonEvent::MemberUpdated {
@@ -986,7 +1365,7 @@ impl P2pDaemonBackend {
                             member,
                         });
                     }
-                    if let Ok(Some(group)) = self.service.state().db().get_group(&group_id) {
+                    if let Ok(Some(group)) = service.state().db().get_group(&group_id) {
                         self.emit(DaemonEvent::GroupUpdated(group));
                     }
                     DaemonResponse::Ack
@@ -1000,10 +1379,7 @@ impl P2pDaemonBackend {
                 limit,
             } => {
                 let capped = limit.clamp(1, MAX_MESSAGES_PAGE);
-                match self
-                    .service
-                    .get_messages(&group_id, &channel_id, before_timestamp_ms, capped)
-                {
+                match service.get_messages(&group_id, &channel_id, before_timestamp_ms, capped) {
                     Ok((messages, has_more)) => DaemonResponse::Messages { messages, has_more },
                     Err(err) => Self::map_p2p_err(err),
                 }
@@ -1041,8 +1417,7 @@ impl P2pDaemonBackend {
                         ),
                     );
                 }
-                match self
-                    .service
+                match service
                     .send_message(
                         group_id.clone(),
                         channel_id,
@@ -1059,8 +1434,7 @@ impl P2pDaemonBackend {
                             let tracked = rt.group_blob_hashes.entry(group_id.clone()).or_default();
                             for att in &attachments {
                                 tracked.insert(att.blob_hash.clone());
-                                if self
-                                    .service
+                                if service
                                     .state()
                                     .db()
                                     .get_blob_cache_entry(&att.blob_hash)
@@ -1068,7 +1442,7 @@ impl P2pDaemonBackend {
                                     .flatten()
                                     .is_none()
                                 {
-                                    let _ = self.service.state().db().record_blob_access(
+                                    let _ = service.state().db().record_blob_access(
                                         &att.blob_hash,
                                         &group_id,
                                         att.size_bytes,
@@ -1095,8 +1469,7 @@ impl P2pDaemonBackend {
                         format!("Message exceeds {MAX_MESSAGE_BYTES} bytes"),
                     );
                 }
-                match self
-                    .service
+                match service
                     .edit_message(&group_id, &channel_id, &message_id, &new_content)
                     .await
                 {
@@ -1108,8 +1481,7 @@ impl P2pDaemonBackend {
                 group_id,
                 channel_id,
                 message_id,
-            } => match self
-                .service
+            } => match service
                 .delete_message(&group_id, &channel_id, &message_id)
                 .await
             {
@@ -1122,8 +1494,7 @@ impl P2pDaemonBackend {
                 message_id,
                 emoji,
                 emote_id,
-            } => match self
-                .service
+            } => match service
                 .toggle_reaction(group_id, channel_id, message_id, emoji, emote_id)
                 .await
             {
@@ -1135,21 +1506,16 @@ impl P2pDaemonBackend {
                 channel_id,
                 message_id,
                 pinned,
-            } => match self
-                .service
+            } => match service
                 .set_pinned_message(&group_id, &channel_id, &message_id, pinned)
                 .await
             {
                 Ok(()) => {
-                    if let Ok(Some(msg)) = self.service.state().db().get_message(&message_id) {
+                    if let Ok(Some(msg)) = service.state().db().get_message(&message_id) {
                         for att in &msg.attachments {
-                            let _ = self
-                                .service
-                                .state()
-                                .db()
-                                .set_blob_pinned(&att.blob_hash, pinned);
+                            let _ = service.state().db().set_blob_pinned(&att.blob_hash, pinned);
                             if let Some(ref thumb) = att.thumb_blob_hash {
-                                let _ = self.service.state().db().set_blob_pinned(thumb, pinned);
+                                let _ = service.state().db().set_blob_pinned(thumb, pinned);
                             }
                         }
                         self.emit(DaemonEvent::MessageEdited(msg));
@@ -1163,11 +1529,8 @@ impl P2pDaemonBackend {
                 channel_id,
                 is_typing,
             } => {
-                let peer_id = self.service.identity_summary().peer_id;
-                let _ = self
-                    .service
-                    .send_typing(&group_id, &channel_id, is_typing)
-                    .await;
+                let peer_id = service.identity_summary().peer_id;
+                let _ = service.send_typing(&group_id, &channel_id, is_typing).await;
                 self.emit(DaemonEvent::TypingChanged {
                     group_id,
                     channel_id,
@@ -1185,7 +1548,7 @@ impl P2pDaemonBackend {
                 if query.trim().is_empty() {
                     return DaemonResponse::SearchResults(Vec::new());
                 }
-                match self.service.search_messages(
+                match service.search_messages(
                     &group_id,
                     channel_id.as_ref(),
                     &query,
@@ -1222,10 +1585,7 @@ impl P2pDaemonBackend {
                     None => GroupId::new("local"),
                 };
                 self.active_transfers.fetch_add(1, Ordering::SeqCst);
-                let res = self
-                    .service
-                    .upload_blob(&target_group, path, &mime_type)
-                    .await;
+                let res = service.upload_blob(&target_group, path, &mime_type).await;
                 self.active_transfers.fetch_sub(1, Ordering::SeqCst);
                 match res {
                     Ok(meta) => {
@@ -1262,8 +1622,7 @@ impl P2pDaemonBackend {
                     .and_then(|n| n.to_str())
                     .unwrap_or("download.bin")
                     .to_owned();
-                let cache_entry = self
-                    .service
+                let cache_entry = service
                     .state()
                     .db()
                     .get_blob_cache_entry(&blob_hash)
@@ -1272,13 +1631,12 @@ impl P2pDaemonBackend {
                 let group_id = cache_entry
                     .as_ref()
                     .map(|e| e.group_id.clone())
-                    .or_else(|| self.find_group_for_blob(&blob_hash))
+                    .or_else(|| self.find_group_for_blob(service, &blob_hash))
                     .unwrap_or_else(|| GroupId::new("local"));
                 let size_hint = cache_entry.map(|e| e.size_bytes).unwrap_or(0);
-                let seeders = self.service.node().blobs().seeders_for(&blob_hash);
+                let seeders = service.node().blobs().seeders_for(&blob_hash);
                 self.active_transfers.fetch_add(1, Ordering::SeqCst);
-                let res = self
-                    .service
+                let res = service
                     .download_blob(
                         &group_id,
                         &blob_hash,
@@ -1296,7 +1654,7 @@ impl P2pDaemonBackend {
                 }
             }
             DaemonRequest::ListCustomEmotes { group_id } => {
-                match self.service.list_custom_emotes(&group_id) {
+                match service.list_custom_emotes(&group_id) {
                     Ok(emotes) => DaemonResponse::CustomEmotes(emotes),
                     Err(err) => Self::map_p2p_err(err),
                 }
@@ -1315,7 +1673,7 @@ impl P2pDaemonBackend {
                         format!("Emote name must be 1..={MAX_EMOTE_NAME_LEN} characters"),
                     );
                 }
-                if let Err(err) = self.service.add_custom_emote(
+                if let Err(err) = service.add_custom_emote(
                     group_id.clone(),
                     trimmed.to_owned(),
                     blob_hash,
@@ -1324,7 +1682,7 @@ impl P2pDaemonBackend {
                 ) {
                     return Self::map_p2p_err(err);
                 }
-                match self.service.list_custom_emotes(&group_id) {
+                match service.list_custom_emotes(&group_id) {
                     Ok(emotes) => DaemonResponse::CustomEmotes(emotes),
                     Err(err) => Self::map_p2p_err(err),
                 }
@@ -1333,7 +1691,7 @@ impl P2pDaemonBackend {
                 group_id,
                 channel_id,
             } => {
-                let channels = match self.service.list_channels(&group_id) {
+                let channels = match service.list_channels(&group_id) {
                     Ok(c) => c,
                     Err(err) => return Self::map_p2p_err(err),
                 };
@@ -1343,8 +1701,7 @@ impl P2pDaemonBackend {
                 {
                     return Self::err("channel_not_found", "That voice channel couldn't be found.");
                 }
-                let epoch_id = self
-                    .service
+                let epoch_id = service
                     .state()
                     .db()
                     .get_group(&group_id)
@@ -1352,8 +1709,8 @@ impl P2pDaemonBackend {
                     .flatten()
                     .map(|g| g.current_epoch.value() as u32)
                     .unwrap_or(1);
-                self.voice.start_voice_session(epoch_id);
-                sync_media_security_for_group(&self.service, &self.video, &group_id);
+                voice.start_voice_session(epoch_id);
+                sync_media_security_for_group(service, &self.video, &group_id);
                 let join_clips: Vec<SoundboardClip> = {
                     let mut rt = self.runtime.lock();
                     rt.voice = Some(ActiveVoiceState {
@@ -1371,19 +1728,19 @@ impl P2pDaemonBackend {
                         .map(|clips| clips.iter().filter(|c| c.is_join_sound).cloned().collect())
                         .unwrap_or_default()
                 };
-                let Some(snap) = self.build_local_voice_snapshot(&group_id) else {
+                let Some(snap) = self.build_local_voice_snapshot(service, &group_id) else {
                     return Self::err("internal_error", "Failed to build voice snapshot");
                 };
                 self.emit(DaemonEvent::VoicePresenceChanged(snap.clone()));
                 for clip in &join_clips {
-                    self.trigger_soundboard_clip(&group_id, clip);
+                    self.trigger_soundboard_clip(service, voice, &group_id, clip);
                 }
                 DaemonResponse::VoiceJoined(snap)
             }
             DaemonRequest::LeaveVoiceChannel => {
                 self.video.stop_share();
                 self.video.clear_media_security();
-                self.voice.stop_voice_session();
+                voice.stop_voice_session();
                 let prev = self.runtime.lock().voice.take();
                 if let Some(v) = prev {
                     self.emit(DaemonEvent::VoicePresenceChanged(VoicePresenceSnapshot {
@@ -1410,18 +1767,18 @@ impl P2pDaemonBackend {
                     v.deafened = deafened;
                     v.group_id.clone()
                 };
-                self.voice.set_voice_state(muted, deafened);
-                if let Some(snap) = self.build_local_voice_snapshot(&group_id) {
+                voice.set_voice_state(muted, deafened);
+                if let Some(snap) = self.build_local_voice_snapshot(service, &group_id) {
                     self.emit(DaemonEvent::VoicePresenceChanged(snap));
                 }
                 DaemonResponse::Ack
             }
             DaemonRequest::GetVoicePresence { group_id } => {
                 let mut by_channel: BTreeMap<ChannelId, VoicePresenceSnapshot> = BTreeMap::new();
-                if let Some(local) = self.build_local_voice_snapshot(&group_id) {
+                if let Some(local) = self.build_local_voice_snapshot(service, &group_id) {
                     by_channel.insert(local.channel_id.clone(), local);
                 }
-                for entry in self.service.ephemeral().active_voice_roster(&group_id) {
+                for entry in service.ephemeral().active_voice_roster(&group_id) {
                     let snap = by_channel
                         .entry(entry.channel_id.clone())
                         .or_insert_with(|| VoicePresenceSnapshot {
@@ -1472,8 +1829,8 @@ impl P2pDaemonBackend {
                     preferred_codec: VideoCodec::Hevc,
                     hdr_to_sdr: false,
                 };
-                sync_media_security_for_group(&self.service, &self.video, &group_id);
-                let streamer = self.identity.peer_id();
+                sync_media_security_for_group(service, &self.video, &group_id);
+                let streamer = identity.peer_id();
                 let _ = self.video.start_share(
                     streamer,
                     group_id.clone(),
@@ -1482,7 +1839,7 @@ impl P2pDaemonBackend {
                     ws_handle,
                     self.events.clone(),
                 );
-                if let Some(snap) = self.build_local_voice_snapshot(&group_id) {
+                if let Some(snap) = self.build_local_voice_snapshot(service, &group_id) {
                     self.emit(DaemonEvent::VoicePresenceChanged(snap));
                 }
                 DaemonResponse::Ack
@@ -1499,34 +1856,34 @@ impl P2pDaemonBackend {
                     v.screen_resolution = None;
                     v.group_id.clone()
                 };
-                if let Some(snap) = self.build_local_voice_snapshot(&group_id) {
+                if let Some(snap) = self.build_local_voice_snapshot(service, &group_id) {
                     self.emit(DaemonEvent::VoicePresenceChanged(snap));
                 }
                 DaemonResponse::Ack
             }
-            DaemonRequest::Shutdown => {
-                let _ = self.shutdown_tx.send(true);
-                DaemonResponse::Ack
-            }
-            DaemonRequest::ListAudioDevices => {
-                DaemonResponse::AudioDevices(self.voice.list_devices())
-            }
-            DaemonRequest::GetVoiceConfig => DaemonResponse::VoiceConfig(self.voice.config()),
-            DaemonRequest::UpdateVoiceConfig(config) => match self.voice.update_config(config) {
+            DaemonRequest::ListAudioDevices => DaemonResponse::AudioDevices(voice.list_devices()),
+            DaemonRequest::GetVoiceConfig => DaemonResponse::VoiceConfig(voice.config()),
+            DaemonRequest::UpdateVoiceConfig(config) => match voice.update_config(config) {
                 Ok(updated) => {
                     if let Some(ref dir) = self.data_dir {
-                        save_json(dir, VOICE_CONFIG_FILE, &updated);
+                        save_encrypted_json(
+                            dir,
+                            VOICE_CONFIG_FILE,
+                            VOICE_CONFIG_AAD,
+                            storage_key,
+                            &updated,
+                        );
                     }
                     DaemonResponse::VoiceConfig(updated)
                 }
                 Err(msg) => Self::err("voice_config_error", msg),
             },
             DaemonRequest::SetPeerVolume { peer_id, volume } => {
-                let _ = self.voice.set_peer_volume(peer_id, volume);
+                let _ = voice.set_peer_volume(peer_id, volume);
                 DaemonResponse::Ack
             }
             DaemonRequest::SetPttActive(active) => {
-                self.voice.set_ptt_active(active);
+                voice.set_ptt_active(active);
                 DaemonResponse::Ack
             }
             DaemonRequest::ListCaptureSources => {
@@ -1560,8 +1917,8 @@ impl P2pDaemonBackend {
                     v.screen_resolution = Some("3840x2160".to_owned());
                     rt.loopback_ws_handle.clone()
                 };
-                sync_media_security_for_group(&self.service, &self.video, &group_id);
-                let streamer = self.identity.peer_id();
+                sync_media_security_for_group(service, &self.video, &group_id);
+                let streamer = identity.peer_id();
                 let _ = self.video.start_share(
                     streamer,
                     group_id.clone(),
@@ -1570,7 +1927,7 @@ impl P2pDaemonBackend {
                     ws_handle,
                     self.events.clone(),
                 );
-                if let Some(snap) = self.build_local_voice_snapshot(&group_id) {
+                if let Some(snap) = self.build_local_voice_snapshot(service, &group_id) {
                     self.emit(DaemonEvent::VoicePresenceChanged(snap));
                 }
                 DaemonResponse::Ack
@@ -1581,7 +1938,7 @@ impl P2pDaemonBackend {
                 streamer_peer_id,
                 capabilities,
             } => {
-                let local_peer = self.identity.peer_id();
+                let local_peer = identity.peer_id();
                 let _ = self.video.watch_stream(
                     local_peer,
                     group_id,
@@ -1593,7 +1950,7 @@ impl P2pDaemonBackend {
                 DaemonResponse::Ack
             }
             DaemonRequest::StopWatchingStream => {
-                let local_peer = self.identity.peer_id();
+                let local_peer = identity.peer_id();
                 self.video.stop_watching(&local_peer, &self.events);
                 DaemonResponse::Ack
             }
@@ -1618,11 +1975,11 @@ impl P2pDaemonBackend {
                     .get(&group_id)
                     .and_then(|list| list.iter().find(|c| c.id == clip_id).cloned());
                 if let Some(clip) = existing {
-                    self.trigger_soundboard_clip(&group_id, &clip);
+                    self.trigger_soundboard_clip(service, voice, &group_id, &clip);
                 } else {
                     let decoded = load_or_synthesize_soundboard_clip(&clip_id, None, 1.0);
-                    self.voice.play_soundboard_clip(decoded);
-                    let played_by = self.identity.peer_id();
+                    voice.play_soundboard_clip(decoded);
+                    let played_by = identity.peer_id();
                     self.emit(DaemonEvent::SoundboardPlayed {
                         group_id,
                         clip_id,
@@ -1689,12 +2046,18 @@ impl P2pDaemonBackend {
                     (clips.clone(), rt.soundboard_clips.clone())
                 };
                 if let Some(ref dir) = self.data_dir {
-                    save_json(dir, SOUNDBOARD_FILE, &all_clips);
+                    save_encrypted_json(
+                        dir,
+                        SOUNDBOARD_FILE,
+                        SOUNDBOARD_AAD,
+                        storage_key,
+                        &all_clips,
+                    );
                 }
                 DaemonResponse::SoundboardClips(clips_snapshot)
             }
             DaemonRequest::GetStorageQuota { group_id } => {
-                DaemonResponse::StorageQuota(self.compute_storage_quota(&group_id))
+                DaemonResponse::StorageQuota(self.compute_storage_quota(service, &group_id))
             }
             DaemonRequest::UpdateStorageQuota {
                 group_id,
@@ -1709,25 +2072,30 @@ impl P2pDaemonBackend {
                     rt.storage_quotas.clone()
                 };
                 if let Some(ref dir) = self.data_dir {
-                    save_json(dir, STORAGE_QUOTAS_FILE, &all_quotas);
+                    save_encrypted_json(
+                        dir,
+                        STORAGE_QUOTAS_FILE,
+                        STORAGE_QUOTAS_AAD,
+                        storage_key,
+                        &all_quotas,
+                    );
                 }
                 let max_age_ms = (max_blob_age_days > 0)
                     .then(|| u64::from(max_blob_age_days).saturating_mul(86_400_000));
-                if let Err(err) = self
-                    .service
+                if let Err(err) = service
                     .node()
                     .blobs()
                     .evict_lru_blobs(
                         Some(&group_id),
                         max_cache_bytes,
                         max_age_ms,
-                        self.service.state().db(),
+                        service.state().db(),
                     )
                     .await
                 {
                     tracing::warn!(group = %group_id, error = %err, "LRU blob eviction failed");
                 }
-                let updated = self.compute_storage_quota(&group_id);
+                let updated = self.compute_storage_quota(service, &group_id);
                 if let Some(entry) = self.runtime.lock().storage_quotas.get_mut(&group_id) {
                     entry.used_cache_bytes = updated.used_cache_bytes;
                     entry.pinned_bytes = updated.pinned_bytes;
@@ -1735,11 +2103,10 @@ impl P2pDaemonBackend {
                 DaemonResponse::StorageQuota(updated)
             }
             DaemonRequest::ClearGroupBlobCache { group_id } => {
-                if let Err(err) = self
-                    .service
+                if let Err(err) = service
                     .node()
                     .blobs()
-                    .evict_lru_blobs(Some(&group_id), 0, None, self.service.state().db())
+                    .evict_lru_blobs(Some(&group_id), 0, None, service.state().db())
                     .await
                 {
                     return Self::map_p2p_err(err);
@@ -1748,9 +2115,9 @@ impl P2pDaemonBackend {
                 // recorded under the `"local"` bucket in `blob_cache`. Evict unpinned `"local"`
                 // entries belonging to this group unless another group still references them.
                 let local_bucket = GroupId::new("local");
-                let group_hashes = self.collect_group_blob_hashes(&group_id);
+                let group_hashes = self.collect_group_blob_hashes(service, &group_id);
                 let has_unpinned_local = group_hashes.iter().any(|h| {
-                    self.service
+                    service
                         .state()
                         .db()
                         .get_blob_cache_entry(h)
@@ -1759,38 +2126,33 @@ impl P2pDaemonBackend {
                         .is_some_and(|e| e.group_id == local_bucket && !e.pinned)
                 });
                 if has_unpinned_local {
-                    let other_groups_use_local = self
-                        .service
+                    let other_groups_use_local = service
                         .list_groups()
                         .unwrap_or_default()
                         .into_iter()
                         .filter(|g| g.id != group_id)
                         .any(|g| {
-                            self.collect_group_blob_hashes(&g.id).iter().any(|h| {
-                                self.service
-                                    .state()
-                                    .db()
-                                    .get_blob_cache_entry(h)
-                                    .ok()
-                                    .flatten()
-                                    .is_some_and(|e| e.group_id == local_bucket && !e.pinned)
-                            })
+                            self.collect_group_blob_hashes(service, &g.id)
+                                .iter()
+                                .any(|h| {
+                                    service
+                                        .state()
+                                        .db()
+                                        .get_blob_cache_entry(h)
+                                        .ok()
+                                        .flatten()
+                                        .is_some_and(|e| e.group_id == local_bucket && !e.pinned)
+                                })
                         });
                     if !other_groups_use_local {
-                        let _ = self
-                            .service
+                        let _ = service
                             .node()
                             .blobs()
-                            .evict_lru_blobs(
-                                Some(&local_bucket),
-                                0,
-                                None,
-                                self.service.state().db(),
-                            )
+                            .evict_lru_blobs(Some(&local_bucket), 0, None, service.state().db())
                             .await;
                     }
                 }
-                let updated = self.compute_storage_quota(&group_id);
+                let updated = self.compute_storage_quota(service, &group_id);
                 let mut rt = self.runtime.lock();
                 let entry = rt.storage_quotas.entry(group_id).or_default();
                 entry.used_cache_bytes = updated.used_cache_bytes;
@@ -1815,7 +2177,7 @@ impl P2pDaemonBackend {
                 let now = now_ms();
                 let expires_at_ms = now.saturating_add(PAIRING_TTL_MS);
                 let payload = pairing_challenge_bytes(&code, expires_at_ms);
-                let signature = self.identity.sign(&payload);
+                let signature = identity.sign(&payload);
 
                 {
                     let mut rt = self.runtime.lock();
@@ -1861,7 +2223,7 @@ impl P2pDaemonBackend {
                 }
                 let payload = pairing_challenge_bytes(&challenge.code, challenge.expires_at_ms);
                 if let Err(err) =
-                    verify_peer_signature(&self.identity.peer_id(), &payload, &challenge.signature)
+                    verify_peer_signature(&identity.peer_id(), &payload, &challenge.signature)
                 {
                     tracing::warn!(error = %err, "pairing signature verification failed");
                     return Self::err(
@@ -1872,7 +2234,7 @@ impl P2pDaemonBackend {
 
                 let secondary_device_id = DeviceId::generate();
                 let secondary_keys = LocalIdentity::generate(secondary_device_id.clone());
-                let record = match self.identity.sign_device_record(
+                let record = match identity.sign_device_record(
                     secondary_device_id,
                     trimmed_name.to_owned(),
                     std::env::consts::OS.to_owned(),
@@ -1891,7 +2253,7 @@ impl P2pDaemonBackend {
                         );
                     }
                 };
-                if let Err(err) = verify_device_record(&self.identity.peer_id(), &record) {
+                if let Err(err) = verify_device_record(&identity.peer_id(), &record) {
                     tracing::warn!(error = %err, "pairing device record verification failed");
                     return Self::err(
                         "pairing_verify_failed",
@@ -1905,10 +2267,54 @@ impl P2pDaemonBackend {
                     rt.devices.clone()
                 };
                 if let Some(ref dir) = self.data_dir {
-                    save_json(dir, DEVICES_FILE, &devices_snapshot);
+                    save_encrypted_json(
+                        dir,
+                        DEVICES_FILE,
+                        DEVICES_AAD,
+                        storage_key,
+                        &devices_snapshot,
+                    );
                 }
                 DaemonResponse::Ack
             }
+            DaemonRequest::GetPeerSafetyNumber { peer_id } => {
+                match service.state().get_peer_safety_number(&peer_id) {
+                    Ok(sn) => DaemonResponse::PeerSafetyNumber(sn),
+                    Err(err) => {
+                        tracing::warn!(error = %err, peer = %peer_id, "failed to compute safety number");
+                        Self::err(
+                            "safety_number_error",
+                            "Couldn't compute the safety number right now. Please try again.",
+                        )
+                    }
+                }
+            }
+            DaemonRequest::SetPeerVerified { peer_id, verified } => {
+                match service.state().set_peer_verified(&peer_id, verified) {
+                    Ok(sn) => {
+                        self.emit(DaemonEvent::PeerVerificationChanged { peer_id, verified });
+                        DaemonResponse::PeerSafetyNumber(sn)
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, peer = %peer_id, "failed to update peer verification");
+                        Self::err(
+                            "verification_error",
+                            "Couldn't update verification status right now. Please try again.",
+                        )
+                    }
+                }
+            }
+            DaemonRequest::Ping
+            | DaemonRequest::GetStatus
+            | DaemonRequest::Shutdown
+            | DaemonRequest::GetLockStatus
+            | DaemonRequest::EnablePasscode { .. }
+            | DaemonRequest::ChangePasscode { .. }
+            | DaemonRequest::DisablePasscode { .. }
+            | DaemonRequest::SetAutoLockMinutes { .. }
+            | DaemonRequest::LockApp
+            | DaemonRequest::UnlockApp { .. }
+            | DaemonRequest::TouchActivity => unreachable!("handled in dispatch()"),
         }
     }
 }
@@ -1919,7 +2325,7 @@ impl DaemonBackend for P2pDaemonBackend {
     }
 
     fn status(&self) -> DaemonStatus {
-        self.service.status()
+        self.last_status.lock().clone()
     }
 
     fn busy_reason(&self) -> Option<String> {
@@ -1951,25 +2357,35 @@ impl DaemonBackend for P2pDaemonBackend {
         rt.loopback_ws_handle = Some(handle);
     }
 
+    fn check_auto_lock(&self) -> BackendFuture<'_, ()> {
+        Box::pin(async move {
+            let _ = self.check_idle_lock().await;
+        })
+    }
+
     fn shutdown(&self) -> BackendFuture<'_, ()> {
         Box::pin(async move {
-            let media = self.video.media_transport();
+            let taken = self.session.write().await.take();
+            let media = self.video.detach_media_transport();
             self.video.shutdown();
             if let Some(transport) = media {
                 let _ = transport.shutdown().await;
             }
-            self.voice.shutdown();
-            let _ = self.service.shutdown().await;
-            if let Some(handle) = self.event_forwarder.lock().take() {
-                handle.abort();
+            if let Some(mut unlocked) = taken {
+                unlocked.voice.shutdown();
+                if let Some(handle) = unlocked.event_forwarder.take() {
+                    handle.abort();
+                }
+                let _ = unlocked.service.shutdown().await;
+                if let Err(err) = unlocked
+                    .service
+                    .state()
+                    .maintenance_checkpoint_with_truncate(true)
+                {
+                    tracing::warn!(error = %err, "clean shutdown WAL truncate checkpoint failed");
+                }
             }
-            if let Err(err) = self
-                .service
-                .state()
-                .maintenance_checkpoint_with_truncate(true)
-            {
-                tracing::warn!(error = %err, "clean shutdown WAL truncate checkpoint failed");
-            }
+            *self.last_status.lock() = sanitized_locked_status(self.started_at);
         })
     }
 }
@@ -2025,16 +2441,98 @@ fn is_transient_store_lock_error(err: &NetP2pError) -> bool {
     lower.contains("database already open") || lower.contains("cannot acquire lock")
 }
 
-fn load_json<T: serde::de::DeserializeOwned>(data_dir: Option<&Path>, filename: &str) -> Option<T> {
-    let path = data_dir?.join(filename);
-    let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+fn sanitized_locked_status(started_at: Instant) -> DaemonStatus {
+    DaemonStatus {
+        running: true,
+        protocol_version: PROTOCOL_VERSION,
+        peer_id: PeerId(String::new()),
+        device_id: DeviceId::from(""),
+        health: ConnectionHealth::Offline,
+        connected_peers: 0,
+        active_groups: 0,
+        uptime_secs: started_at.elapsed().as_secs(),
+        relay_url: None,
+    }
 }
 
-fn save_json<T: serde::Serialize>(data_dir: &Path, filename: &str, value: &T) {
+fn atomic_write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        "{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("file")
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn load_encrypted_json<T: serde::de::DeserializeOwned + serde::Serialize>(
+    data_dir: Option<&Path>,
+    filename: &str,
+    aad: &[u8],
+    storage_key: &StorageKey,
+) -> Option<T> {
+    let dir = data_dir?;
+    let path = dir.join(filename);
+    let raw = std::fs::read(&path).ok()?;
+    if StorageKey::is_encrypted_at_rest(&raw) {
+        let plain = storage_key.decrypt_at_rest(aad, &raw).ok()?;
+        serde_json::from_slice(&plain).ok()
+    } else {
+        // Auto-upgrade legacy plaintext JSON file in place on first encrypted load.
+        let parsed: T = serde_json::from_slice(&raw).ok()?;
+        save_encrypted_json(dir, filename, aad, storage_key, &parsed);
+        Some(parsed)
+    }
+}
+
+fn save_encrypted_json<T: serde::Serialize>(
+    data_dir: &Path,
+    filename: &str,
+    aad: &[u8],
+    storage_key: &StorageKey,
+    value: &T,
+) {
     let path = data_dir.join(filename);
-    if let Ok(json) = serde_json::to_string_pretty(value) {
-        let _ = std::fs::write(path, json);
+    let json = match serde_json::to_vec_pretty(value) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::warn!(error = %err, file = filename, "failed to serialize encrypted daemon file");
+            return;
+        }
+    };
+    let ciphertext = match storage_key.encrypt_at_rest(aad, &json) {
+        Ok(ct) => ct,
+        Err(err) => {
+            tracing::warn!(error = %err, file = filename, "failed to encrypt daemon file");
+            return;
+        }
+    };
+    if let Err(err) = atomic_write_private(&path, &ciphertext) {
+        tracing::warn!(error = %err, path = %path.display(), "failed to write encrypted daemon file");
     }
 }
 
@@ -2049,34 +2547,20 @@ fn default_profile() -> UserProfile {
     }
 }
 
-fn load_profile(data_dir: Option<&Path>) -> Option<UserProfile> {
-    let path = data_dir?.join(PROFILE_FILE);
-    let raw = std::fs::read_to_string(path).ok()?;
-    let mut profile: UserProfile = serde_json::from_str(&raw).ok()?;
+fn load_profile_encrypted(
+    data_dir: Option<&Path>,
+    storage_key: &StorageKey,
+) -> Option<UserProfile> {
+    let mut profile: UserProfile =
+        load_encrypted_json(data_dir, PROFILE_FILE, PROFILE_AAD, storage_key)?;
     if profile.display_name.trim().is_empty() {
         profile.display_name = crate::friendly_default_display_name();
     }
     Some(profile)
 }
 
-fn save_profile(data_dir: &Path, profile: &UserProfile) {
-    let path = data_dir.join(PROFILE_FILE);
-    let tmp_path = data_dir.join(format!("{PROFILE_FILE}.tmp"));
-    let json = match serde_json::to_string_pretty(profile) {
-        Ok(json) => json,
-        Err(err) => {
-            tracing::warn!(error = %err, "failed to serialize profile.json");
-            return;
-        }
-    };
-    if let Err(err) = std::fs::write(&tmp_path, json) {
-        tracing::warn!(error = %err, path = %tmp_path.display(), "failed to write temp profile.json");
-        return;
-    }
-    if let Err(err) = std::fs::rename(&tmp_path, &path) {
-        tracing::warn!(error = %err, path = %path.display(), "failed to replace profile.json");
-        let _ = std::fs::remove_file(&tmp_path);
-    }
+fn save_profile_encrypted(data_dir: &Path, storage_key: &StorageKey, profile: &UserProfile) {
+    save_encrypted_json(data_dir, PROFILE_FILE, PROFILE_AAD, storage_key, profile);
 }
 
 fn load_or_create_fallback_identity(data_dir: Option<&Path>) -> Result<LocalIdentity, DaemonError> {

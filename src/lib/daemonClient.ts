@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
   INVITE_TICKET_PREFIX,
   MAX_GROUP_MEMBERS,
+  type AppLockStatus,
   type AttachmentMeta,
   type ChannelMeta,
   type ChatMessage,
@@ -15,6 +16,7 @@ import {
   type GroupSummary,
   type IdentityRecoveryBundle,
   type MemberRecord,
+  type PeerSafetyNumber,
   type SearchResult,
   type SoundboardClip,
   type StorageQuotaConfig,
@@ -73,6 +75,16 @@ class MockDaemon {
   };
   soundboardClips: Record<string, SoundboardClip[]> = {};
   storageQuotas: Record<string, StorageQuotaConfig> = {};
+  lockStatus: AppLockStatus = {
+    enabled: false,
+    locked: false,
+    auto_lock_minutes: 15,
+    failed_attempts: 0,
+    retry_after_ms: 0,
+    storage_encrypted_at_rest: false,
+  };
+  passcode: string | null = null;
+  verifiedPeers: Record<string, number> = {};
   joinedVoice: { groupId: string; channelId: string; muted: boolean; deafened: boolean; sharing: boolean } | null =
     null;
   listeners = new Set<EventListener>();
@@ -139,6 +151,25 @@ class MockDaemon {
           expires_at_ms: Date.now() + 5 * 60 * 1000,
         },
       };
+    }
+    if (request === 'GetLockStatus') {
+      return { LockStatus: clone(this.lockStatus) };
+    }
+    if (request === 'LockApp') {
+      if (!this.lockStatus.enabled) {
+        return {
+          Error: {
+            code: 'PASSCODE_NOT_ENABLED',
+            message: 'Enable a passcode before locking the app.',
+          },
+        };
+      }
+      this.lockStatus.locked = true;
+      this.emit('AppLocked');
+      return { LockStatus: clone(this.lockStatus) };
+    }
+    if (request === 'TouchActivity') {
+      return 'Ack';
     }
 
     if ('UpdateProfile' in request) {
@@ -699,6 +730,110 @@ class MockDaemon {
     }
 
     if ('CompleteDevicePairing' in request) {
+      return 'Ack';
+    }
+
+    if ('EnablePasscode' in request) {
+      const { passcode, auto_lock_minutes } = request.EnablePasscode;
+      if (!passcode) {
+        return { Error: { code: 'INVALID_PASSCODE', message: 'Passcode cannot be empty.' } };
+      }
+      this.passcode = passcode;
+      this.lockStatus = {
+        ...this.lockStatus,
+        enabled: true,
+        locked: false,
+        auto_lock_minutes,
+        failed_attempts: 0,
+        retry_after_ms: 0,
+      };
+      return { LockStatus: clone(this.lockStatus) };
+    }
+
+    if ('ChangePasscode' in request) {
+      const { current_passcode, new_passcode } = request.ChangePasscode;
+      if (!this.lockStatus.enabled || current_passcode !== this.passcode) {
+        return { Error: { code: 'INVALID_PASSCODE', message: 'Current passcode is incorrect.' } };
+      }
+      if (!new_passcode) {
+        return { Error: { code: 'INVALID_PASSCODE', message: 'New passcode cannot be empty.' } };
+      }
+      this.passcode = new_passcode;
+      this.lockStatus.failed_attempts = 0;
+      this.lockStatus.retry_after_ms = 0;
+      return { LockStatus: clone(this.lockStatus) };
+    }
+
+    if ('DisablePasscode' in request) {
+      const { current_passcode } = request.DisablePasscode;
+      if (!this.lockStatus.enabled || current_passcode !== this.passcode) {
+        return { Error: { code: 'INVALID_PASSCODE', message: 'Current passcode is incorrect.' } };
+      }
+      this.passcode = null;
+      this.lockStatus = {
+        ...this.lockStatus,
+        enabled: false,
+        locked: false,
+        failed_attempts: 0,
+        retry_after_ms: 0,
+      };
+      return { LockStatus: clone(this.lockStatus) };
+    }
+
+    if ('SetAutoLockMinutes' in request) {
+      this.lockStatus.auto_lock_minutes = request.SetAutoLockMinutes.minutes;
+      return { LockStatus: clone(this.lockStatus) };
+    }
+
+    if ('UnlockApp' in request) {
+      const { passcode } = request.UnlockApp;
+      if (!this.lockStatus.enabled || !this.lockStatus.locked) {
+        return { LockStatus: clone(this.lockStatus) };
+      }
+      if (passcode === this.passcode) {
+        this.lockStatus.locked = false;
+        this.lockStatus.failed_attempts = 0;
+        this.lockStatus.retry_after_ms = 0;
+        this.emit({ AppUnlocked: clone(this.lockStatus) });
+        return { LockStatus: clone(this.lockStatus) };
+      }
+      this.lockStatus.failed_attempts += 1;
+      return { Error: { code: 'INVALID_PASSCODE', message: 'Incorrect passcode.' } };
+    }
+
+    if ('GetPeerSafetyNumber' in request) {
+      const { peer_id } = request.GetPeerSafetyNumber;
+      const pair = [this.identity.peer_id, peer_id].sort().join(':');
+      let h = 2166136261;
+      let fingerprint = '';
+      for (let i = 0; i < 64; i += 1) {
+        h ^= pair.charCodeAt(i % pair.length) + i;
+        h = Math.imul(h, 16777619) >>> 0;
+        fingerprint += (h % 16).toString(16);
+      }
+      const formatted_groups = Array.from({ length: 12 }, (_, idx) => {
+        const chunk = fingerprint.slice(idx * 5, idx * 5 + 5).padEnd(5, '0');
+        return String(parseInt(chunk, 16) % 100000).padStart(5, '0');
+      });
+      const verifiedAt = this.verifiedPeers[peer_id] ?? null;
+      const safety: PeerSafetyNumber = {
+        peer_id,
+        fingerprint,
+        formatted_groups,
+        verified: verifiedAt !== null,
+        verified_at_ms: verifiedAt,
+      };
+      return { PeerSafetyNumber: safety };
+    }
+
+    if ('SetPeerVerified' in request) {
+      const { peer_id, verified } = request.SetPeerVerified;
+      if (verified) {
+        this.verifiedPeers[peer_id] = Date.now();
+      } else {
+        delete this.verifiedPeers[peer_id];
+      }
+      this.emit({ PeerVerificationChanged: { peer_id, verified } });
       return 'Ack';
     }
 

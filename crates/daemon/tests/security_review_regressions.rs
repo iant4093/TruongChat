@@ -77,9 +77,9 @@ async fn group_scoped_upload_blob_encrypts_with_real_epoch_key_as_tceb() {
         panic!("expected BlobUploaded");
     };
 
+    let host_service = backend.service().expect("unlocked");
     // Stored raw blob bytes in iroh-blobs MUST be TCEB ciphertext, never plaintext.
-    let raw_stored = backend
-        .service()
+    let raw_stored = host_service
         .node()
         .blobs()
         .read_blob_bytes(&meta.blob_hash)
@@ -92,18 +92,16 @@ async fn group_scoped_upload_blob_encrypts_with_real_epoch_key_as_tceb() {
     assert_ne!(raw_stored, plaintext);
 
     // Decrypting with the group's real epoch key recovers the exact plaintext.
-    let decrypted = backend
-        .service()
+    let decrypted = host_service
         .node()
         .blobs()
-        .read_decrypted_blob_bytes(&meta.blob_hash, &group.id, backend.service().state())
+        .read_decrypted_blob_bytes(&meta.blob_hash, &group.id, host_service.state())
         .await
         .expect("decrypt stored TCEB blob");
     assert_eq!(decrypted, plaintext);
 
     // Cache entry must be recorded under the real group_id (not "local").
-    let entry = backend
-        .service()
+    let entry = host_service
         .state()
         .db()
         .get_blob_cache_entry(&meta.blob_hash)
@@ -165,14 +163,19 @@ async fn media_security_syncs_on_voice_join_and_revokes_and_rotates_on_kick() {
     let bob_backend = P2pDaemonBackend::start_ephemeral(bob_events, bob_shutdown_tx)
         .await
         .expect("start bob backend");
-    let bob_secret = bob_backend.service().node().endpoint().secret_key().clone();
+    let bob_service = bob_backend.service().expect("bob unlocked");
+    let bob_secret = bob_service.node().endpoint().secret_key().clone();
     let bob_media = IrohMediaTransport::start(bob_secret, media_cfg)
         .await
         .expect("start bob media transport");
     let bob_peer: PeerId = bob_media.peer_id();
-    assert_eq!(bob_peer, bob_backend.service().identity_summary().peer_id);
+    assert_eq!(bob_peer, bob_service.identity_summary().peer_id);
 
-    let host_service_id = backend.service().identity_summary().peer_id;
+    let host_service_id = backend
+        .service()
+        .expect("host unlocked")
+        .identity_summary()
+        .peer_id;
     let DaemonResponse::InviteTicket { ticket, .. } = backend
         .handle_request(DaemonRequest::CreateInviteTicket {
             group_id: group.id.clone(),

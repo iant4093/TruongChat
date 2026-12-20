@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type {
+  AppLockStatus,
   AttachmentMeta,
   AudioDeviceInfo,
   BlobTransferProgress,
@@ -39,6 +40,7 @@ import {
 import { DEMO_BLOB_TRANSFERS, DEMO_PEER_METRICS } from '../lib/demoData';
 import { probeViewerCodecCapabilities } from '../lib/videoStageClient';
 import { playVoiceSound } from '../lib/voiceSounds';
+import { useAppStore } from './useAppStore';
 import { toast } from './feedback';
 import { isSafeRasterMediaUrl } from '../components/chat/Avatar';
 
@@ -49,10 +51,24 @@ export type VideoCodecPref = 'av1' | 'hevc' | 'h264';
 export type MessageDisplayMode = 'cozy' | 'compact';
 export type SettingsTab =
   | 'account'
+  | 'security'
   | 'voice'
   | 'appearance'
   | 'storage'
   | 'updates';
+
+export const DEFAULT_LOCK_STATUS: AppLockStatus = {
+  enabled: false,
+  locked: false,
+  auto_lock_minutes: 15,
+  failed_attempts: 0,
+  retry_after_ms: 0,
+  storage_encrypted_at_rest: false,
+};
+
+const ACTIVITY_PING_THROTTLE_MS = 30_000;
+let lastActivityPingMs = 0;
+let unlockReloadPromise: Promise<void> | null = null;
 
 export type ActiveModal =
   | null
@@ -119,6 +135,20 @@ function boundDraftsMap(drafts: Record<string, string>): Record<string, string> 
   return out;
 }
 
+function clearPersistedDrafts(): void {
+  if (draftPersistTimerId !== null) {
+    clearTimeout(draftPersistTimerId);
+    draftPersistTimerId = null;
+  }
+  pendingDraftsSnapshot = null;
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.removeItem(DRAFTS_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
 function flushPendingDrafts(): void {
   if (draftPersistTimerId !== null) {
     clearTimeout(draftPersistTimerId);
@@ -158,6 +188,11 @@ function persistDraftsImmediately(drafts: Record<string, string>): void {
     draftPersistTimerId = null;
   }
   pendingDraftsSnapshot = null;
+  const { enabled, locked } = useChatStore.getState().lockStatus;
+  if (enabled || locked) {
+    clearPersistedDrafts();
+    return;
+  }
   saveJsonToStorage(DRAFTS_STORAGE_KEY, boundDraftsMap(drafts));
 }
 
@@ -429,6 +464,10 @@ interface ChatStore {
   videoPrefs: VideoPrefs;
   storagePrefs: StoragePrefs;
 
+  lockStatus: AppLockStatus;
+  verifiedPeers: Record<PeerId, boolean>;
+  safetyNumberPeerId: PeerId | null;
+
   unlistenEvents: (() => void) | null;
 
   bootstrap: () => Promise<void>;
@@ -537,6 +576,24 @@ interface ChatStore {
   updateVideoPrefs: (patch: Partial<VideoPrefs>) => void;
   setGroupQuotaMb: (groupId: GroupId, mb: number) => void;
   clearGroupCache: (groupId: GroupId) => void;
+
+  refreshLockStatus: () => Promise<AppLockStatus>;
+  enablePasscode: (
+    passcode: string,
+    autoLockMinutes: number,
+  ) => Promise<{ ok: boolean; error?: string }>;
+  changePasscode: (
+    currentPasscode: string,
+    newPasscode: string,
+  ) => Promise<{ ok: boolean; error?: string }>;
+  disablePasscode: (currentPasscode: string) => Promise<{ ok: boolean; error?: string }>;
+  setAutoLockMinutes: (minutes: number) => Promise<{ ok: boolean; error?: string }>;
+  lockApp: () => Promise<{ ok: boolean; error?: string }>;
+  unlockApp: (passcode: string) => Promise<{ ok: boolean; error?: string }>;
+  touchActivity: () => void;
+  openSafetyNumber: (peerId: PeerId | null) => void;
+  setPeerVerified: (peerId: PeerId, verified: boolean) => Promise<{ ok: boolean; error?: string }>;
+  setPeerVerifiedCached: (peerId: PeerId, verified: boolean) => void;
 }
 
 function guessMime(path: string): string {
@@ -688,6 +745,9 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   },
 
   unlistenEvents: null,
+  lockStatus: DEFAULT_LOCK_STATUS,
+  verifiedPeers: {},
+  safetyNumberPeerId: null,
 
   bootstrap: async () => {
     if (get().initialized) return;
@@ -698,17 +758,41 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     });
     set({ unlistenEvents: unlisten });
 
+    const lockRes = await daemonRequest('GetLockStatus').catch(() => null);
+    const lockStatus: AppLockStatus = hasVariant(lockRes, 'LockStatus')
+      ? lockRes.LockStatus
+      : DEFAULT_LOCK_STATUS;
+
+    if (lockStatus.locked) {
+      if (draftPersistTimerId !== null) {
+        clearTimeout(draftPersistTimerId);
+        draftPersistTimerId = null;
+      }
+      pendingDraftsSnapshot = null;
+      resetCoalesceBuffers();
+      useAppStore.getState().setPage('home');
+      set({
+        lockStatus,
+        ready: true,
+        daemonConnected: true,
+        ...buildClearedSensitiveState(get().attachmentPreviewUrls),
+      });
+      return;
+    }
+
     const [status, identityRes, groupsRes] = await Promise.all([
       getDaemonStatus().catch(() => null),
       daemonRequest('GetIdentity').catch(() => null),
       daemonRequest('ListGroups').catch(() => null),
     ]);
 
+    if (get().lockStatus.locked) return;
+
     const identity = hasVariant(identityRes, 'Identity') ? identityRes.Identity : null;
     const groups = hasVariant(groupsRes, 'Groups') ? groupsRes.Groups : [];
     const daemonConnected = status ? status.running !== false : identityRes !== null || groupsRes !== null;
 
-    set({ status, identity, groups, ready: true, daemonConnected });
+    set({ status, identity, groups, lockStatus, ready: true, daemonConnected });
 
     const firstGroup = groups[0];
     if (firstGroup) {
@@ -719,6 +803,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   dispose: () => {
     flushPendingDrafts();
     resetCoalesceBuffers();
+    lastActivityPingMs = 0;
+    unlockReloadPromise = null;
     const fn = get().unlistenEvents;
     if (fn) fn();
     set({ unlistenEvents: null, initialized: false, ready: false, loadingOlderByChannel: {} });
@@ -912,8 +998,48 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         coalesceTimerId = setTimeout(runFlush, EVENT_COALESCE_INTERVAL_MS);
       }
     };
+    if (typeof event === 'string') {
+      if (event === 'AppLocked') {
+        if (draftPersistTimerId !== null) {
+          clearTimeout(draftPersistTimerId);
+          draftPersistTimerId = null;
+        }
+        pendingDraftsSnapshot = null;
+        resetCoalesceBuffers();
+        lastActivityPingMs = 0;
+        useAppStore.getState().setPage('home');
+        set((s) => ({
+          ...buildClearedSensitiveState(s.attachmentPreviewUrls),
+          lockStatus: {
+            ...s.lockStatus,
+            enabled: true,
+            locked: true,
+          },
+        }));
+      }
+      return;
+    }
+    if ('AppUnlocked' in event) {
+      const nextLock = event.AppUnlocked;
+      set({ lockStatus: nextLock });
+      void reloadUnlockedWorkspace(set, get);
+      return;
+    }
+    if ('PeerVerificationChanged' in event) {
+      const { peer_id, verified } = event.PeerVerificationChanged;
+      set((s) => ({
+        verifiedPeers: {
+          ...s.verifiedPeers,
+          [peer_id]: verified,
+        },
+      }));
+      return;
+    }
     if ('StatusChanged' in event) {
       set({ status: event.StatusChanged, daemonConnected: event.StatusChanged.running !== false });
+      return;
+    }
+    if (get().lockStatus.locked) {
       return;
     }
     if ('GroupUpdated' in event) {
@@ -1205,6 +1331,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     const emotes = hasVariant(emotesRes, 'CustomEmotes') ? emotesRes.CustomEmotes : [];
     const voice = hasVariant(voiceRes, 'VoicePresence') ? voiceRes.VoicePresence : [];
 
+    if (get().lockStatus.locked) return;
+
     set((s) => ({
       channelsByGroup: { ...s.channelsByGroup, [groupId]: channels },
       membersByGroup: { ...s.membersByGroup, [groupId]: members },
@@ -1269,6 +1397,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     }).catch(() => null);
 
     if (hasVariant(res, 'Messages')) {
+      if (get().lockStatus.locked) return;
       set((s) => {
         const nextOrder = touchChannelAccessOrder(s.channelAccessOrder, channelId);
         const existing = s.messagesByChannel[channelId] ?? [];
@@ -1338,7 +1467,11 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         delete next[channelId];
         next[channelId] = bounded;
       }
-      scheduleDraftPersist(next);
+      if (s.lockStatus.enabled || s.lockStatus.locked) {
+        clearPersistedDrafts();
+      } else {
+        scheduleDraftPersist(next);
+      }
       return { draftByChannel: next };
     }),
 
@@ -2105,6 +2238,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         limit: 40,
       },
     }).catch(() => null);
+    if (get().lockStatus.locked) return;
     set({
       searchLoading: false,
       searchResults: hasVariant(res, 'SearchResults') ? res.SearchResults : [],
@@ -2242,7 +2376,271 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       };
     });
   },
+
+  refreshLockStatus: async () => {
+    const res = await daemonRequest('GetLockStatus').catch(() => null);
+    if (hasVariant(res, 'LockStatus')) {
+      set({ lockStatus: res.LockStatus });
+      return res.LockStatus;
+    }
+    return get().lockStatus;
+  },
+
+  enablePasscode: async (passcode, autoLockMinutes) => {
+    const res = await daemonRequest({
+      EnablePasscode: { passcode, auto_lock_minutes: autoLockMinutes },
+    }).catch((err) => ({
+      Error: { code: 'LOCK_ERROR', message: err instanceof Error ? err.message : String(err) },
+    }));
+    if (hasVariant(res, 'Error')) {
+      return { ok: false, error: res.Error.message };
+    }
+    if (hasVariant(res, 'LockStatus')) {
+      lastActivityPingMs = Date.now();
+      clearPersistedDrafts();
+      set({ lockStatus: res.LockStatus });
+      return { ok: true };
+    }
+    return { ok: false, error: 'Could not enable passcode lock.' };
+  },
+
+  changePasscode: async (currentPasscode, newPasscode) => {
+    const res = await daemonRequest({
+      ChangePasscode: { current_passcode: currentPasscode, new_passcode: newPasscode },
+    }).catch((err) => ({
+      Error: { code: 'LOCK_ERROR', message: err instanceof Error ? err.message : String(err) },
+    }));
+    if (hasVariant(res, 'Error')) {
+      return { ok: false, error: res.Error.message };
+    }
+    if (hasVariant(res, 'LockStatus')) {
+      set({ lockStatus: res.LockStatus });
+      return { ok: true };
+    }
+    return { ok: false, error: 'Could not change passcode.' };
+  },
+
+  disablePasscode: async (currentPasscode) => {
+    const res = await daemonRequest({
+      DisablePasscode: { current_passcode: currentPasscode },
+    }).catch((err) => ({
+      Error: { code: 'LOCK_ERROR', message: err instanceof Error ? err.message : String(err) },
+    }));
+    if (hasVariant(res, 'Error')) {
+      return { ok: false, error: res.Error.message };
+    }
+    if (hasVariant(res, 'LockStatus')) {
+      set({ lockStatus: res.LockStatus });
+      return { ok: true };
+    }
+    return { ok: false, error: 'Could not disable passcode.' };
+  },
+
+  setAutoLockMinutes: async (minutes) => {
+    const res = await daemonRequest({
+      SetAutoLockMinutes: { minutes },
+    }).catch((err) => ({
+      Error: { code: 'LOCK_ERROR', message: err instanceof Error ? err.message : String(err) },
+    }));
+    if (hasVariant(res, 'Error')) {
+      return { ok: false, error: res.Error.message };
+    }
+    if (hasVariant(res, 'LockStatus')) {
+      set({ lockStatus: res.LockStatus });
+      return { ok: true };
+    }
+    return { ok: false, error: 'Could not update auto-lock timer.' };
+  },
+
+  lockApp: async () => {
+    if (!get().lockStatus.enabled) {
+      return { ok: false, error: 'Enable a passcode before locking the app.' };
+    }
+    const res = await daemonRequest('LockApp').catch((err) => ({
+      Error: { code: 'LOCK_ERROR', message: err instanceof Error ? err.message : String(err) },
+    }));
+    if (hasVariant(res, 'Error')) {
+      return { ok: false, error: res.Error.message };
+    }
+    if (draftPersistTimerId !== null) {
+      clearTimeout(draftPersistTimerId);
+      draftPersistTimerId = null;
+    }
+    pendingDraftsSnapshot = null;
+    resetCoalesceBuffers();
+    lastActivityPingMs = 0;
+    useAppStore.getState().setPage('home');
+    set((s) => ({
+      ...buildClearedSensitiveState(s.attachmentPreviewUrls),
+      lockStatus: hasVariant(res, 'LockStatus')
+        ? res.LockStatus
+        : { ...s.lockStatus, enabled: true, locked: true },
+    }));
+    return { ok: true };
+  },
+
+  unlockApp: async (passcode) => {
+    const res = await daemonRequest({
+      UnlockApp: { passcode },
+    }).catch((err) => ({
+      Error: { code: 'LOCK_ERROR', message: err instanceof Error ? err.message : String(err) },
+    }));
+    if (hasVariant(res, 'Error')) {
+      const statusRes = await daemonRequest('GetLockStatus').catch(() => null);
+      if (hasVariant(statusRes, 'LockStatus')) {
+        set({ lockStatus: statusRes.LockStatus });
+      }
+      return { ok: false, error: res.Error.message };
+    }
+    if (hasVariant(res, 'LockStatus')) {
+      lastActivityPingMs = Date.now();
+      set({ lockStatus: res.LockStatus });
+      if (!res.LockStatus.locked) {
+        await reloadUnlockedWorkspace(set, get);
+      }
+      return { ok: true };
+    }
+    return { ok: false, error: 'Could not unlock TruongChat.' };
+  },
+
+  touchActivity: () => {
+    const { lockStatus } = get();
+    if (!lockStatus.enabled || lockStatus.locked || lockStatus.auto_lock_minutes <= 0) {
+      return;
+    }
+    const now = Date.now();
+    if (now - lastActivityPingMs < ACTIVITY_PING_THROTTLE_MS) {
+      return;
+    }
+    lastActivityPingMs = now;
+    void daemonRequest('TouchActivity').catch(() => null);
+  },
+
+  openSafetyNumber: (peerId) => set({ safetyNumberPeerId: peerId }),
+
+  setPeerVerified: async (peerId, verified) => {
+    const res = await daemonRequest({
+      SetPeerVerified: { peer_id: peerId, verified },
+    }).catch((err) => ({
+      Error: { code: 'VERIFY_ERROR', message: err instanceof Error ? err.message : String(err) },
+    }));
+    if (hasVariant(res, 'Error')) {
+      return { ok: false, error: res.Error.message };
+    }
+    set((s) => ({
+      verifiedPeers: {
+        ...s.verifiedPeers,
+        [peerId]: verified,
+      },
+    }));
+    return { ok: true };
+  },
+
+  setPeerVerifiedCached: (peerId, verified) =>
+    set((s) => (s.verifiedPeers[peerId] === verified ? s : {
+      verifiedPeers: {
+        ...s.verifiedPeers,
+        [peerId]: verified,
+      },
+    })),
 }));
+
+function buildClearedSensitiveState(prevPreviews: Record<string, string>): Partial<ChatStore> {
+  clearPersistedDrafts();
+  if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    for (const url of Object.values(prevPreviews)) {
+      if (url.startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // Ignore revoke errors.
+        }
+      }
+    }
+  }
+  return {
+    identity: null,
+    groups: [],
+    channelsByGroup: {},
+    membersByGroup: {},
+    emotesByGroup: {},
+    messagesByChannel: {},
+    hasMoreByChannel: {},
+    loadingOlderByChannel: {},
+    channelAccessOrder: [],
+    unreadByChannel: {},
+    lastReadMessageIdByChannel: {},
+    draftByChannel: {},
+    sendErrorByChannel: {},
+    attachmentPreviewUrls: {},
+    localAvatarUrl: null,
+    localBannerUrl: null,
+    voiceByGroup: {},
+    metricsByGroup: {},
+    blobTransfers: {},
+    typingByChannel: {},
+    audioLevelsByPeer: {},
+    relayTree: null,
+    streamStats: null,
+    soundboardClipsByGroup: {},
+    lastSoundboardEvent: null,
+    storageQuotasByGroup: {},
+    verifiedPeers: {},
+    activeGroupId: null,
+    activeChannelId: null,
+    stageMode: 'text',
+    activeModal: null,
+    quickSwitcherOpen: false,
+    screenShareModalOpen: false,
+    safetyNumberPeerId: null,
+    watchingStreamPeerId: null,
+    streamPopout: false,
+    replyToMessage: null,
+    editingMessageId: null,
+    pendingAttachments: [],
+    searchQuery: '',
+    searchOpen: false,
+    searchLoading: false,
+    searchResults: [],
+  };
+}
+
+function reloadUnlockedWorkspace(
+  set: (partial: Partial<ChatStore> | ((s: ChatStore) => Partial<ChatStore>)) => void,
+  get: () => ChatStore,
+): Promise<void> {
+  if (unlockReloadPromise) return unlockReloadPromise;
+  unlockReloadPromise = (async () => {
+    try {
+      const [status, identityRes, groupsRes] = await Promise.all([
+        getDaemonStatus().catch(() => null),
+        daemonRequest('GetIdentity').catch(() => null),
+        daemonRequest('ListGroups').catch(() => null),
+      ]);
+      if (get().lockStatus.locked) return;
+      const identity = hasVariant(identityRes, 'Identity') ? identityRes.Identity : null;
+      const groups = hasVariant(groupsRes, 'Groups') ? groupsRes.Groups : [];
+      const daemonConnected = status
+        ? status.running !== false
+        : identityRes !== null || groupsRes !== null;
+      set({
+        status,
+        identity,
+        groups,
+        draftByChannel: get().lockStatus.enabled ? {} : loadStringMapFromStorage(DRAFTS_STORAGE_KEY),
+        ready: true,
+        daemonConnected,
+      });
+      const firstGroup = groups[0];
+      if (firstGroup) {
+        await get().selectGroup(firstGroup.id);
+      }
+    } finally {
+      unlockReloadPromise = null;
+    }
+  })();
+  return unlockReloadPromise;
+}
 
 export function getGroupQuotaMb(store: StoragePrefs, groupId: GroupId): number {
   return store.groupQuotaMb[groupId] ?? DEFAULT_QUOTA_MB;

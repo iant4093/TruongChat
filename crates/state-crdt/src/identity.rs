@@ -441,7 +441,7 @@ pub fn verify_device_record(
     verify_peer_signature(owner_peer_id, &payload, &record.owner_signature)
 }
 
-fn derive_recovery_key(
+pub(crate) fn derive_recovery_key(
     passphrase: &str,
     salt: &[u8],
     m_cost_kib: u32,

@@ -34,6 +34,7 @@ async fn spawn_disk_daemon(
         secret_store,
         secret_account: "onboarding-test".to_owned(),
         use_relays: false,
+        vault_kdf: Some(truongchat_state_crdt::VaultKdfParams::for_tests()),
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (ready_tx, ready_rx) = oneshot::channel();

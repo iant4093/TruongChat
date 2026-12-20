@@ -40,8 +40,9 @@ pub use message::{
     AttachmentMeta, ChatMessage, CustomEmote, LinkPreview, ReactionSummary, ReactionUpdate,
 };
 pub use security::{
-    BootstrapPeer, CapabilityMutation, EpochKeyBundle, GossipFrame, INVITE_TICKET_PREFIX,
-    InviteTicket, SignedCapability, VoiceRosterEntry, WrappedEpochKey,
+    AppLockStatus, BootstrapPeer, CapabilityMutation, EpochKeyBundle, GossipFrame,
+    INVITE_TICKET_PREFIX, InviteTicket, PeerSafetyNumber, SignedCapability, VoiceRosterEntry,
+    WrappedEpochKey,
 };
 
 use thiserror::Error;
@@ -613,6 +614,91 @@ mod tests {
 
         for wire in &wire_messages {
             assert_round_trip(wire);
+        }
+    }
+
+    #[test]
+    fn security_lock_and_safety_number_ipc_contracts_round_trip() {
+        let peer = sample_peer(0x42);
+        let lock_status = AppLockStatus {
+            enabled: true,
+            locked: false,
+            auto_lock_minutes: 15,
+            failed_attempts: 1,
+            retry_after_ms: 5_000,
+            storage_encrypted_at_rest: true,
+        };
+        let safety_number = PeerSafetyNumber {
+            peer_id: peer.clone(),
+            fingerprint: "a1b2c3d4e5f6".into(),
+            formatted_groups: vec![
+                "12345".into(),
+                "67890".into(),
+                "24680".into(),
+                "13579".into(),
+            ],
+            verified: true,
+            verified_at_ms: Some(1_766_219_121_000),
+        };
+
+        assert_round_trip(&lock_status);
+        assert_round_trip(&safety_number);
+
+        let requests = vec![
+            DaemonRequest::GetLockStatus,
+            DaemonRequest::EnablePasscode {
+                passcode: "correct horse battery staple".into(),
+                auto_lock_minutes: 15,
+            },
+            DaemonRequest::ChangePasscode {
+                current_passcode: "old-passcode".into(),
+                new_passcode: "new-passcode".into(),
+            },
+            DaemonRequest::DisablePasscode {
+                current_passcode: "new-passcode".into(),
+            },
+            DaemonRequest::SetAutoLockMinutes { minutes: 30 },
+            DaemonRequest::LockApp,
+            DaemonRequest::UnlockApp {
+                passcode: "new-passcode".into(),
+            },
+            DaemonRequest::TouchActivity,
+            DaemonRequest::GetPeerSafetyNumber {
+                peer_id: peer.clone(),
+            },
+            DaemonRequest::SetPeerVerified {
+                peer_id: peer.clone(),
+                verified: true,
+            },
+        ];
+        for (i, request) in requests.into_iter().enumerate() {
+            assert_round_trip(&IpcWireMessage::Request(IpcRequestFrame {
+                request_id: 100 + i as u64,
+                request,
+            }));
+        }
+
+        let responses = vec![
+            DaemonResponse::LockStatus(lock_status.clone()),
+            DaemonResponse::PeerSafetyNumber(safety_number),
+        ];
+        for (i, response) in responses.into_iter().enumerate() {
+            assert_round_trip(&IpcWireMessage::Response(IpcResponseFrame {
+                request_id: 200 + i as u64,
+                response,
+            }));
+        }
+
+        let events = vec![
+            DaemonEvent::AppLocked,
+            DaemonEvent::AppUnlocked(lock_status),
+            DaemonEvent::PeerVerificationChanged {
+                peer_id: peer,
+                verified: true,
+            },
+        ];
+        for event in events {
+            assert_round_trip(&IpcWireMessage::Event(event));
         }
     }
 }

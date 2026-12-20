@@ -10,8 +10,10 @@ import {
   ImagePlus,
   Info,
   Link2,
+  Lock,
   Mic,
   Palette,
+  ShieldCheck,
   Trash2,
   User,
   X,
@@ -47,6 +49,7 @@ const TABS: ReadonlyArray<{
   icon: React.ComponentType<{ size?: number }>;
 }> = [
   { id: 'account', label: 'My Account', icon: User },
+  { id: 'security', label: 'Privacy & Security', icon: ShieldCheck },
   { id: 'voice', label: 'Voice & Video', icon: Mic },
   { id: 'appearance', label: 'Appearance', icon: Palette },
   { id: 'storage', label: 'Storage', icon: HardDrive },
@@ -90,6 +93,14 @@ const NOISE_OPTIONS: ReadonlyArray<readonly [ProtocolNoiseMode, string]> = [
   ['RnNoise', 'Standard'],
   ['Studio', 'Strong'],
   ['Off', 'Off'],
+];
+
+const AUTO_LOCK_OPTIONS: ReadonlyArray<readonly [string, string]> = [
+  ['0', 'Never'],
+  ['5', '5 min'],
+  ['15', '15 min'],
+  ['30', '30 min'],
+  ['60', '1 hour'],
 ];
 
 function statusLabel(status: UserStatus | undefined): string {
@@ -150,6 +161,14 @@ export const SettingsModal: React.FC<{
   const [backupOpen, setBackupOpen] = useState(false);
   const [advancedAudioOpen, setAdvancedAudioOpen] = useState(false);
   const [advancedStorageOpen, setAdvancedStorageOpen] = useState(false);
+  const [advancedSecurityOpen, setAdvancedSecurityOpen] = useState(false);
+  const [passcodeFlow, setPasscodeFlow] = useState<'none' | 'enable' | 'change' | 'disable'>('none');
+  const [currentPasscodeInput, setCurrentPasscodeInput] = useState('');
+  const [newPasscodeInput, setNewPasscodeInput] = useState('');
+  const [confirmPasscodeInput, setConfirmPasscodeInput] = useState('');
+  const [setupAutoLockMinutes, setSetupAutoLockMinutes] = useState('15');
+  const [passcodeError, setPasscodeError] = useState<string | null>(null);
+  const [passcodeBusy, setPasscodeBusy] = useState(false);
   const avatarInputRef = useRef<HTMLInputElement>(null);
   const bannerInputRef = useRef<HTMLInputElement>(null);
 
@@ -218,6 +237,13 @@ export const SettingsModal: React.FC<{
   const loadStorageQuota = useChatStore((s) => s.loadStorageQuota);
   const updateStorageQuota = useChatStore((s) => s.updateStorageQuota);
   const clearGroupCache = useChatStore((s) => s.clearGroupCache);
+  const lockStatus = useChatStore((s) => s.lockStatus);
+  const refreshLockStatus = useChatStore((s) => s.refreshLockStatus);
+  const enablePasscode = useChatStore((s) => s.enablePasscode);
+  const changePasscode = useChatStore((s) => s.changePasscode);
+  const disablePasscode = useChatStore((s) => s.disablePasscode);
+  const setAutoLockMinutes = useChatStore((s) => s.setAutoLockMinutes);
+  const lockApp = useChatStore((s) => s.lockApp);
 
   const effectiveConfig: VoiceConfig = voiceConfig ?? {
     ...DEFAULT_VOICE_CONFIG,
@@ -282,6 +308,22 @@ export const SettingsModal: React.FC<{
       void loadStorageQuota(grp.id);
     }
   }, [open, settingsTab, groups, loadStorageQuota]);
+
+  useEffect(() => {
+    if (!open || settingsTab !== 'security') return;
+    void refreshLockStatus();
+  }, [open, settingsTab, refreshLockStatus]);
+
+  useEffect(() => {
+    if (!open) {
+      setPasscodeFlow('none');
+      setCurrentPasscodeInput('');
+      setNewPasscodeInput('');
+      setConfirmPasscodeInput('');
+      setPasscodeError(null);
+      setPasscodeBusy(false);
+    }
+  }, [open]);
 
   // Immediately stop mic test stream whenever modal closes, user leaves Voice tab, or component unmounts.
   useEffect(() => {
@@ -507,6 +549,84 @@ export const SettingsModal: React.FC<{
   };
 
   const onError = (err: unknown, title: string) => toast.error(err, title);
+
+  const resetPasscodeFlow = () => {
+    setPasscodeFlow('none');
+    setCurrentPasscodeInput('');
+    setNewPasscodeInput('');
+    setConfirmPasscodeInput('');
+    setPasscodeError(null);
+    setPasscodeBusy(false);
+  };
+
+  const handleEnablePasscode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (passcodeBusy) return;
+    if (newPasscodeInput.length < 4) {
+      setPasscodeError('Use at least 4 characters for your passcode.');
+      return;
+    }
+    if (newPasscodeInput !== confirmPasscodeInput) {
+      setPasscodeError('Passcodes do not match.');
+      return;
+    }
+    setPasscodeBusy(true);
+    setPasscodeError(null);
+    const res = await enablePasscode(newPasscodeInput, Number(setupAutoLockMinutes));
+    setPasscodeBusy(false);
+    if (!res.ok) {
+      setPasscodeError(res.error ?? 'Could not enable passcode lock.');
+      return;
+    }
+    resetPasscodeFlow();
+    toast.success('Passcode lock enabled');
+  };
+
+  const handleChangePasscode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (passcodeBusy) return;
+    if (!currentPasscodeInput) {
+      setPasscodeError('Enter your current passcode.');
+      return;
+    }
+    if (newPasscodeInput.length < 4) {
+      setPasscodeError('Use at least 4 characters for your new passcode.');
+      return;
+    }
+    if (newPasscodeInput !== confirmPasscodeInput) {
+      setPasscodeError('New passcodes do not match.');
+      return;
+    }
+    setPasscodeBusy(true);
+    setPasscodeError(null);
+    const res = await changePasscode(currentPasscodeInput, newPasscodeInput);
+    setPasscodeBusy(false);
+    if (!res.ok) {
+      setPasscodeError(res.error ?? 'Could not change passcode.');
+      return;
+    }
+    resetPasscodeFlow();
+    toast.success('Passcode updated');
+  };
+
+  const handleDisablePasscode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (passcodeBusy) return;
+    if (!currentPasscodeInput) {
+      setPasscodeError('Enter your current passcode.');
+      return;
+    }
+    setPasscodeBusy(true);
+    setPasscodeError(null);
+    const res = await disablePasscode(currentPasscodeInput);
+    setPasscodeBusy(false);
+    if (!res.ok) {
+      setPasscodeError(res.error ?? 'Could not disable passcode.');
+      return;
+    }
+    resetPasscodeFlow();
+    toast.success('Passcode lock turned off');
+  };
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -845,6 +965,336 @@ export const SettingsModal: React.FC<{
                           </span>
                         </div>
                       ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {settingsTab === 'security' && (
+              <div className="stack-md">
+                <div className="card chat-security-summary">
+                  <div className="card-body row" style={{ gap: 12, alignItems: 'flex-start' }}>
+                    <div className="chat-security-summary-icon" aria-hidden="true">
+                      <ShieldCheck size={20} />
+                    </div>
+                    <div className="stack" style={{ gap: 3 }}>
+                      <strong>End-to-end encrypted</strong>
+                      <span className="muted" style={{ fontSize: 13, lineHeight: 1.45 }}>
+                        Your chats, files, voice, and screen shares are encrypted between you and
+                        your friends, and encrypted locally on this device.
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <SectionTitle>App Passcode Lock</SectionTitle>
+                <div className="card">
+                  <div className="card-body stack-md">
+                    {!lockStatus.enabled ? (
+                      <>
+                        <div className="row-between" style={{ gap: 12 }}>
+                          <div className="stack" style={{ gap: 2 }}>
+                            <strong>Passcode Lock is Off</strong>
+                            <span className="muted" style={{ fontSize: 12 }}>
+                              Require a passcode to unlock your chats on this device.
+                            </span>
+                          </div>
+                          {passcodeFlow !== 'enable' && (
+                            <button
+                              type="button"
+                              className="button button-primary"
+                              onClick={() => {
+                                setPasscodeError(null);
+                                setSetupAutoLockMinutes(String(lockStatus.auto_lock_minutes ?? 15));
+                                setPasscodeFlow('enable');
+                              }}
+                            >
+                              <Lock size={14} />
+                              <span>Enable Passcode Lock</span>
+                            </button>
+                          )}
+                        </div>
+
+                        {passcodeFlow === 'enable' && (
+                          <form
+                            className="chat-passcode-form stack"
+                            onSubmit={(e) => void handleEnablePasscode(e)}
+                          >
+                            <label className="settings-field">
+                              <span>New Passcode</span>
+                              <input
+                                type="password"
+                                className="text-input"
+                                aria-label="New passcode"
+                                placeholder="At least 4 characters"
+                                autoComplete="new-password"
+                                value={newPasscodeInput}
+                                onChange={(e) => {
+                                  setNewPasscodeInput(e.target.value);
+                                  if (passcodeError) setPasscodeError(null);
+                                }}
+                              />
+                            </label>
+                            <label className="settings-field">
+                              <span>Confirm Passcode</span>
+                              <input
+                                type="password"
+                                className="text-input"
+                                aria-label="Confirm passcode"
+                                placeholder="Re-enter passcode"
+                                autoComplete="new-password"
+                                value={confirmPasscodeInput}
+                                onChange={(e) => {
+                                  setConfirmPasscodeInput(e.target.value);
+                                  if (passcodeError) setPasscodeError(null);
+                                }}
+                              />
+                            </label>
+                            <label className="settings-field">
+                              <span>Auto-Lock After</span>
+                              <Dropdown
+                                label="Auto-lock timer"
+                                value={setupAutoLockMinutes}
+                                options={AUTO_LOCK_OPTIONS}
+                                onChange={setSetupAutoLockMinutes}
+                              />
+                            </label>
+                            {passcodeError && (
+                              <div className="chat-lock-error" role="alert">
+                                {passcodeError}
+                              </div>
+                            )}
+                            <div className="row" style={{ gap: 8 }}>
+                              <button
+                                type="submit"
+                                className="button button-primary"
+                                disabled={passcodeBusy}
+                              >
+                                {passcodeBusy ? 'Enabling…' : 'Enable'}
+                              </button>
+                              <button
+                                type="button"
+                                className="button button-quiet"
+                                onClick={resetPasscodeFlow}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </form>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <div className="row-between" style={{ gap: 12 }}>
+                          <span className="badge badge-ok chat-security-badge">
+                            <ShieldCheck size={12} /> Passcode Lock is On
+                          </span>
+                          <button
+                            type="button"
+                            className="button button-primary"
+                            onClick={() => void lockApp()}
+                          >
+                            <Lock size={14} />
+                            <span>Lock Now</span>
+                          </button>
+                        </div>
+
+                        <label className="settings-field">
+                          <span>Auto-Lock After</span>
+                          <Dropdown
+                            label="Auto-lock timer"
+                            value={String(lockStatus.auto_lock_minutes)}
+                            options={AUTO_LOCK_OPTIONS}
+                            onChange={(next) => {
+                              void setAutoLockMinutes(Number(next)).then((res) => {
+                                if (!res.ok) {
+                                  toast.error(res.error ?? 'Could not update auto-lock timer.');
+                                } else {
+                                  toast.success('Auto-lock timer updated');
+                                }
+                              });
+                            }}
+                          />
+                        </label>
+
+                        <div className="row" style={{ gap: 8 }}>
+                          <button
+                            type="button"
+                            className="button"
+                            onClick={() => {
+                              setPasscodeError(null);
+                              setCurrentPasscodeInput('');
+                              setNewPasscodeInput('');
+                              setConfirmPasscodeInput('');
+                              setPasscodeFlow((prev) => (prev === 'change' ? 'none' : 'change'));
+                            }}
+                          >
+                            Change Passcode
+                          </button>
+                          <button
+                            type="button"
+                            className="button button-danger-quiet"
+                            onClick={() => {
+                              setPasscodeError(null);
+                              setCurrentPasscodeInput('');
+                              setNewPasscodeInput('');
+                              setConfirmPasscodeInput('');
+                              setPasscodeFlow((prev) => (prev === 'disable' ? 'none' : 'disable'));
+                            }}
+                          >
+                            Disable Passcode
+                          </button>
+                        </div>
+
+                        {passcodeFlow === 'change' && (
+                          <form
+                            className="chat-passcode-form stack"
+                            onSubmit={(e) => void handleChangePasscode(e)}
+                          >
+                            <label className="settings-field">
+                              <span>Current Passcode</span>
+                              <input
+                                type="password"
+                                className="text-input"
+                                aria-label="Current passcode"
+                                autoComplete="current-password"
+                                value={currentPasscodeInput}
+                                onChange={(e) => {
+                                  setCurrentPasscodeInput(e.target.value);
+                                  if (passcodeError) setPasscodeError(null);
+                                }}
+                              />
+                            </label>
+                            <label className="settings-field">
+                              <span>New Passcode</span>
+                              <input
+                                type="password"
+                                className="text-input"
+                                aria-label="New passcode"
+                                autoComplete="new-password"
+                                value={newPasscodeInput}
+                                onChange={(e) => {
+                                  setNewPasscodeInput(e.target.value);
+                                  if (passcodeError) setPasscodeError(null);
+                                }}
+                              />
+                            </label>
+                            <label className="settings-field">
+                              <span>Confirm New Passcode</span>
+                              <input
+                                type="password"
+                                className="text-input"
+                                aria-label="Confirm new passcode"
+                                autoComplete="new-password"
+                                value={confirmPasscodeInput}
+                                onChange={(e) => {
+                                  setConfirmPasscodeInput(e.target.value);
+                                  if (passcodeError) setPasscodeError(null);
+                                }}
+                              />
+                            </label>
+                            {passcodeError && (
+                              <div className="chat-lock-error" role="alert">
+                                {passcodeError}
+                              </div>
+                            )}
+                            <div className="row" style={{ gap: 8 }}>
+                              <button
+                                type="submit"
+                                className="button button-primary"
+                                disabled={passcodeBusy}
+                              >
+                                {passcodeBusy ? 'Saving…' : 'Save Passcode'}
+                              </button>
+                              <button
+                                type="button"
+                                className="button button-quiet"
+                                onClick={resetPasscodeFlow}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </form>
+                        )}
+
+                        {passcodeFlow === 'disable' && (
+                          <form
+                            className="chat-passcode-form stack"
+                            onSubmit={(e) => void handleDisablePasscode(e)}
+                          >
+                            <label className="settings-field">
+                              <span>Current Passcode</span>
+                              <input
+                                type="password"
+                                className="text-input"
+                                aria-label="Current passcode to disable"
+                                autoComplete="current-password"
+                                value={currentPasscodeInput}
+                                onChange={(e) => {
+                                  setCurrentPasscodeInput(e.target.value);
+                                  if (passcodeError) setPasscodeError(null);
+                                }}
+                              />
+                            </label>
+                            {passcodeError && (
+                              <div className="chat-lock-error" role="alert">
+                                {passcodeError}
+                              </div>
+                            )}
+                            <div className="row" style={{ gap: 8 }}>
+                              <button
+                                type="submit"
+                                className="button button-danger"
+                                disabled={passcodeBusy}
+                              >
+                                {passcodeBusy ? 'Turning off…' : 'Confirm Disable'}
+                              </button>
+                              <button
+                                type="button"
+                                className="button button-quiet"
+                                onClick={resetPasscodeFlow}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </form>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  className="chat-disclosure-btn"
+                  aria-expanded={advancedSecurityOpen}
+                  onClick={() => setAdvancedSecurityOpen((v) => !v)}
+                >
+                  {advancedSecurityOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                  <span>Advanced</span>
+                </button>
+
+                {advancedSecurityOpen && (
+                  <div className="card" data-testid="security-advanced-section">
+                    <div className="card-body stack" style={{ gap: 10 }}>
+                      <div className="row-between">
+                        <span className="muted">Local storage encryption</span>
+                        <span
+                          className={`badge ${lockStatus.storage_encrypted_at_rest ? 'badge-ok' : ''}`}
+                        >
+                          {lockStatus.storage_encrypted_at_rest ? 'Active' : 'Standard'}
+                        </span>
+                      </div>
+                      <div className="row-between">
+                        <span className="muted">Failed unlock attempts</span>
+                        <span className="tabular">{lockStatus.failed_attempts}</span>
+                      </div>
+                      <div className="muted" style={{ fontSize: 12, lineHeight: 1.45 }}>
+                        Encrypted recovery backups and linked devices are available under{' '}
+                        <strong>My Account → Advanced</strong>. You can verify any friend&apos;s
+                        safety number from their card in the Members list.
+                      </div>
                     </div>
                   </div>
                 )}

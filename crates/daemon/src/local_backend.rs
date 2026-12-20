@@ -3,23 +3,26 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 use truongchat_protocol::{
-    AttachmentMeta, BlobHash, BlobTransferDirection, BlobTransferProgress, BlobTransferState,
-    BootstrapPeer, ChannelId, ChannelKind, ChannelMeta, ChatMessage, ConnectionHealth, CustomEmote,
-    DaemonEvent, DaemonRequest, DaemonResponse, DaemonStatus, DeviceId, DevicePairingChallenge,
-    DeviceRecord, EpochId, GroupId, GroupSummary, IdentityRecoveryBundle, InviteTicket,
-    LocalIdentitySummary, MAX_ATTACHMENTS_PER_MESSAGE, MAX_EMOTE_NAME_LEN, MAX_GROUP_MEMBERS,
-    MAX_LINK_PREVIEW_THUMB_BYTES, MAX_MESSAGE_BYTES, MemberRecord, MemberRole, MessageId,
-    PROTOCOL_VERSION, PeerId, ReactionSummary, ReactionUpdate, ScreenShareConfig, SearchResult,
-    SignatureHex, SoundboardClip, StorageQuotaConfig, UserProfile, UserStatus, VideoCodec,
-    VoiceConfig, VoicePresenceSnapshot, VoiceRosterEntry, X25519PublicKey,
+    AppLockStatus, AttachmentMeta, BlobHash, BlobTransferDirection, BlobTransferProgress,
+    BlobTransferState, BootstrapPeer, ChannelId, ChannelKind, ChannelMeta, ChatMessage,
+    ConnectionHealth, CustomEmote, DaemonEvent, DaemonRequest, DaemonResponse, DaemonStatus,
+    DeviceId, DevicePairingChallenge, DeviceRecord, EpochId, GroupId, GroupSummary,
+    IdentityRecoveryBundle, InviteTicket, LocalIdentitySummary, MAX_ATTACHMENTS_PER_MESSAGE,
+    MAX_EMOTE_NAME_LEN, MAX_GROUP_MEMBERS, MAX_LINK_PREVIEW_THUMB_BYTES, MAX_MESSAGE_BYTES,
+    MemberRecord, MemberRole, MessageId, PROTOCOL_VERSION, PeerId, PeerSafetyNumber,
+    ReactionSummary, ReactionUpdate, ScreenShareConfig, SearchResult, SignatureHex, SoundboardClip,
+    StorageQuotaConfig, UserProfile, UserStatus, VideoCodec, VoiceConfig, VoicePresenceSnapshot,
+    VoiceRosterEntry, X25519PublicKey,
 };
+use truongchat_state_crdt::{AppVault, MemorySecretStore, StateCrdtError, compute_safety_number};
 
 use crate::backend::{BackendFuture, DaemonBackend};
 use crate::link_preview::{LinkPreviewError, generate_link_preview};
@@ -69,6 +72,7 @@ struct LocalState {
     storage_quotas: BTreeMap<GroupId, StorageQuotaConfig>,
     pending_pairings: BTreeMap<String, u64>,
     active_transfers: usize,
+    verified_peers: BTreeMap<PeerId, (String, u64)>,
     loopback_ws_url: Option<String>,
     loopback_ws_token: Option<String>,
     loopback_ws_handle: Option<LoopbackWsHandle>,
@@ -82,6 +86,10 @@ pub struct LocalDaemonBackend {
     data_dir: PathBuf,
     started_at: Instant,
     state: Arc<RwLock<LocalState>>,
+    vault: Mutex<AppVault>,
+    secret_store: MemorySecretStore,
+    locked: AtomicBool,
+    last_activity_ms: AtomicU64,
     video: VideoSessionManager,
     events: broadcast::Sender<DaemonEvent>,
     shutdown_tx: watch::Sender<bool>,
@@ -95,6 +103,13 @@ impl LocalDaemonBackend {
         shutdown_tx: watch::Sender<bool>,
     ) -> Self {
         let _ = std::fs::create_dir_all(data_dir.join("blobs"));
+        let secret_store = MemorySecretStore::new();
+        let mut vault =
+            AppVault::open(&data_dir, "local-backend").expect("open local backend vault");
+        let start_locked = vault.is_passcode_enabled();
+        if !start_locked {
+            let _ = vault.load_or_init_transparent(&secret_store);
+        }
         let persisted = load_or_create_identity(&data_dir);
         let now_ms = unix_now_ms();
         let profile = load_local_profile(&data_dir).unwrap_or_else(|| UserProfile {
@@ -138,10 +153,15 @@ impl LocalDaemonBackend {
                 storage_quotas: BTreeMap::new(),
                 pending_pairings: BTreeMap::new(),
                 active_transfers: 0,
+                verified_peers: BTreeMap::new(),
                 loopback_ws_url: None,
                 loopback_ws_token: None,
                 loopback_ws_handle: None,
             })),
+            vault: Mutex::new(vault),
+            secret_store,
+            locked: AtomicBool::new(start_locked),
+            last_activity_ms: AtomicU64::new(now_ms),
             video: VideoSessionManager::new(),
             events,
             shutdown_tx,
@@ -202,7 +222,43 @@ impl LocalDaemonBackend {
         })
     }
 
+    fn map_vault_err(err: StateCrdtError) -> DaemonResponse {
+        let msg = err.to_string();
+        let code = if msg
+            .to_ascii_lowercase()
+            .contains("too many failed attempts")
+        {
+            "passcode_rate_limited"
+        } else if matches!(err, StateCrdtError::Unauthorized(_)) {
+            "invalid_passcode"
+        } else {
+            "invalid_passcode_input"
+        };
+        Self::err(code, msg)
+    }
+
+    fn current_lock_status(&self) -> AppLockStatus {
+        self.vault
+            .lock()
+            .status(self.locked.load(Ordering::Relaxed))
+    }
+
     fn handle_sync(&self, request: DaemonRequest) -> DaemonResponse {
+        match &request {
+            DaemonRequest::Ping
+            | DaemonRequest::GetStatus
+            | DaemonRequest::Shutdown
+            | DaemonRequest::GetLockStatus
+            | DaemonRequest::TouchActivity
+            | DaemonRequest::UnlockApp { .. } => {}
+            _ if self.locked.load(Ordering::Relaxed) => {
+                return Self::err(
+                    "app_locked",
+                    "TruongChat is locked. Enter your passcode to continue.",
+                );
+            }
+            _ => {}
+        }
         match request {
             DaemonRequest::Ping => DaemonResponse::Pong {
                 protocol_version: PROTOCOL_VERSION,
@@ -1479,6 +1535,126 @@ impl LocalDaemonBackend {
                 });
                 DaemonResponse::Ack
             }
+            DaemonRequest::GetLockStatus => DaemonResponse::LockStatus(self.current_lock_status()),
+            DaemonRequest::TouchActivity => {
+                if !self.locked.load(Ordering::Relaxed) {
+                    self.last_activity_ms
+                        .store(unix_now_ms(), Ordering::Relaxed);
+                }
+                DaemonResponse::Ack
+            }
+            DaemonRequest::EnablePasscode {
+                passcode,
+                auto_lock_minutes,
+            } => {
+                let mut vault = self.vault.lock();
+                if let Err(err) =
+                    vault.enable_passcode(&passcode, auto_lock_minutes, &self.secret_store)
+                {
+                    return Self::map_vault_err(err);
+                }
+                self.last_activity_ms
+                    .store(unix_now_ms(), Ordering::Relaxed);
+                DaemonResponse::LockStatus(vault.status(false))
+            }
+            DaemonRequest::ChangePasscode {
+                current_passcode,
+                new_passcode,
+            } => {
+                let mut vault = self.vault.lock();
+                if let Err(err) = vault.change_passcode(&current_passcode, &new_passcode) {
+                    return Self::map_vault_err(err);
+                }
+                DaemonResponse::LockStatus(vault.status(false))
+            }
+            DaemonRequest::DisablePasscode { current_passcode } => {
+                let mut vault = self.vault.lock();
+                if let Err(err) = vault.disable_passcode(&current_passcode, &self.secret_store) {
+                    return Self::map_vault_err(err);
+                }
+                DaemonResponse::LockStatus(vault.status(false))
+            }
+            DaemonRequest::SetAutoLockMinutes { minutes } => {
+                let mut vault = self.vault.lock();
+                if let Err(err) = vault.set_auto_lock_minutes(minutes) {
+                    return Self::map_vault_err(err);
+                }
+                self.last_activity_ms
+                    .store(unix_now_ms(), Ordering::Relaxed);
+                DaemonResponse::LockStatus(vault.status(false))
+            }
+            DaemonRequest::LockApp => {
+                let enabled = self.vault.lock().is_passcode_enabled();
+                if !enabled {
+                    return Self::err(
+                        "passcode_not_enabled",
+                        "Enable a passcode in Privacy & Security settings first.",
+                    );
+                }
+                self.video.stop_share();
+                self.video.clear_media_security();
+                self.state.write().voice = None;
+                self.locked.store(true, Ordering::Relaxed);
+                let _ = self.events.send(DaemonEvent::AppLocked);
+                DaemonResponse::LockStatus(self.current_lock_status())
+            }
+            DaemonRequest::UnlockApp { passcode } => {
+                if !self.locked.load(Ordering::Relaxed) {
+                    return DaemonResponse::LockStatus(self.current_lock_status());
+                }
+                let mut vault = self.vault.lock();
+                if let Err(err) = vault.unlock(&passcode) {
+                    return Self::map_vault_err(err);
+                }
+                self.locked.store(false, Ordering::Relaxed);
+                self.last_activity_ms
+                    .store(unix_now_ms(), Ordering::Relaxed);
+                let status = vault.status(false);
+                let _ = self.events.send(DaemonEvent::AppUnlocked(status.clone()));
+                DaemonResponse::LockStatus(status)
+            }
+            DaemonRequest::GetPeerSafetyNumber { peer_id } => {
+                let state = self.state.read();
+                let (fingerprint, formatted_groups) =
+                    compute_safety_number(&state.identity.peer_id, &peer_id);
+                let (verified, verified_at_ms) = match state.verified_peers.get(&peer_id) {
+                    Some((fp, ts)) if fp == &fingerprint => (true, Some(*ts)),
+                    _ => (false, None),
+                };
+                DaemonResponse::PeerSafetyNumber(PeerSafetyNumber {
+                    peer_id,
+                    fingerprint,
+                    formatted_groups,
+                    verified,
+                    verified_at_ms,
+                })
+            }
+            DaemonRequest::SetPeerVerified { peer_id, verified } => {
+                let mut state = self.state.write();
+                let (fingerprint, formatted_groups) =
+                    compute_safety_number(&state.identity.peer_id, &peer_id);
+                let verified_at_ms = if verified {
+                    let ts = unix_now_ms();
+                    state
+                        .verified_peers
+                        .insert(peer_id.clone(), (fingerprint.clone(), ts));
+                    Some(ts)
+                } else {
+                    state.verified_peers.remove(&peer_id);
+                    None
+                };
+                let _ = self.events.send(DaemonEvent::PeerVerificationChanged {
+                    peer_id: peer_id.clone(),
+                    verified,
+                });
+                DaemonResponse::PeerSafetyNumber(PeerSafetyNumber {
+                    peer_id,
+                    fingerprint,
+                    formatted_groups,
+                    verified,
+                    verified_at_ms,
+                })
+            }
         }
     }
 
@@ -1569,6 +1745,14 @@ impl LocalDaemonBackend {
 impl DaemonBackend for LocalDaemonBackend {
     fn handle_request(&self, request: DaemonRequest) -> BackendFuture<'_, DaemonResponse> {
         if let DaemonRequest::GenerateLinkPreview { url } = request {
+            if self.locked.load(Ordering::Relaxed) {
+                return Box::pin(async move {
+                    Self::err(
+                        "app_locked",
+                        "TruongChat is locked. Enter your passcode to continue.",
+                    )
+                });
+            }
             return Box::pin(async move {
                 match generate_link_preview(&url).await {
                     Ok(preview) => DaemonResponse::LinkPreview(preview),
@@ -1583,8 +1767,40 @@ impl DaemonBackend for LocalDaemonBackend {
     }
 
     fn status(&self) -> DaemonStatus {
+        if self.locked.load(Ordering::Relaxed) {
+            return DaemonStatus {
+                running: true,
+                protocol_version: PROTOCOL_VERSION,
+                peer_id: PeerId(String::new()),
+                device_id: DeviceId::from(""),
+                health: ConnectionHealth::Offline,
+                connected_peers: 0,
+                active_groups: 0,
+                uptime_secs: self.started_at.elapsed().as_secs(),
+                relay_url: None,
+            };
+        }
         let state = self.state.read();
         Self::build_status(&state, self.started_at)
+    }
+
+    fn check_auto_lock(&self) -> BackendFuture<'_, ()> {
+        let (enabled, auto_lock_minutes) = {
+            let v = self.vault.lock();
+            (v.is_passcode_enabled(), v.auto_lock_minutes())
+        };
+        if enabled && auto_lock_minutes > 0 && !self.locked.load(Ordering::Relaxed) {
+            let last = self.last_activity_ms.load(Ordering::Relaxed);
+            let timeout_ms = u64::from(auto_lock_minutes).saturating_mul(60_000);
+            if unix_now_ms().saturating_sub(last) >= timeout_ms {
+                self.video.stop_share();
+                self.video.clear_media_security();
+                self.state.write().voice = None;
+                self.locked.store(true, Ordering::Relaxed);
+                let _ = self.events.send(DaemonEvent::AppLocked);
+            }
+        }
+        Box::pin(async {})
     }
 
     fn busy_reason(&self) -> Option<String> {
