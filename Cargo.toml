@@ -1,0 +1,87 @@
+[workspace]
+resolver = "3"
+members = [
+    "src-tauri",
+    "crates/protocol",
+    "crates/ipc",
+    "crates/net-p2p",
+    "crates/state-crdt",
+    "crates/daemon",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.94"
+authors = ["Ian Truong"]
+
+[workspace.dependencies]
+# Async runtime & core utilities
+tokio = { version = "1.54", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+postcard = { version = "1.2", features = ["alloc"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+thiserror = "2"
+parking_lot = "0.12"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+base64 = "0.22"
+rand = "0.10"
+flate2 = "1"
+
+# P2P networking, CRDT state, storage, and local IPC
+iroh = "1.7"
+iroh-gossip = "0.103"
+iroh-blobs = "0.105"
+loro = "1.21"
+rusqlite = { version = "0.44", features = ["bundled"] }
+interprocess = { version = "2.4", features = ["tokio"] }
+
+# Cryptography & OS secret storage
+keyring = "4.2"
+ed25519-dalek = "3.0"
+x25519-dalek = "3.0"
+chacha20poly1305 = "0.11"
+blake3 = "1.8"
+argon2 = "0.6"
+
+# Platform native bindings
+objc2 = "0.6.5"
+objc2-app-kit = "0.3.2"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Power", "Win32_System_Threading"] }
+
+# Tauri v2 (matching TruongTemplate)
+tauri = { version = "2.13.1", features = ["macos-private-api", "tray-icon", "image-png"] }
+tauri-build = "2.8.1"
+tauri-plugin-shell = "2.6.0"
+tauri-plugin-dialog = "2.8.4"
+tauri-plugin-autostart = "2.7.0"
+tauri-plugin-updater = "2.14.1"
+tauri-plugin-single-instance = "2.5.5"
+tauri-plugin-window-state = "2.5.0"
+
+# Internal workspace crates
+truongchat-protocol = { path = "crates/protocol" }
+truongchat-ipc = { path = "crates/ipc" }
+truongchat-net-p2p = { path = "crates/net-p2p" }
+truongchat-state-crdt = { path = "crates/state-crdt" }
+
+# The same Rust lints in every app; CI runs clippy with -D warnings on Mac and Windows.
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = 3
+panic = "abort"
+strip = true
+
+# Proc-macros are dlopen'ed at compile time; stripping them breaks loading on macOS.
+[profile.release.build-override]
+strip = false

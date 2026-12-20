@@ -1,0 +1,19 @@
+[package]
+name = "truongchat-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Cross-platform local socket / Windows named pipe IPC framing for TruongChat"
+
+[lints]
+workspace = true
+
+[dependencies]
+interprocess.workspace = true
+postcard.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+truongchat-protocol.workspace = true

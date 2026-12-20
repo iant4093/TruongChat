@@ -1,0 +1,40 @@
+version: 2
+multi-ecosystem-groups:
+  monthly:
+    schedule:
+      interval: monthly
+updates:
+  # GitHub Actions: one grouped pull request a week.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+  # App libraries: Rust and web updates arrive together in one pull request a month, so
+  # Tauri's Rust crates and npm packages stay on matching versions. Minor and patch only
+  # (major versions are updated by hand), plus grouped security fixes. CI merges either
+  # once every build and test passes.
+  - package-ecosystem: cargo
+    directory: /
+    multi-ecosystem-group: monthly
+    patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    groups:
+      security:
+        applies-to: security-updates
+        patterns: ["*"]
+  - package-ecosystem: npm
+    directory: /
+    multi-ecosystem-group: monthly
+    patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    groups:
+      security:
+        applies-to: security-updates
+        patterns: ["*"]

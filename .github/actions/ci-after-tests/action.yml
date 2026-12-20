@@ -1,0 +1,14 @@
+name: CI checks after Rust tests
+description: Runs ESLint, TypeScript typecheck, and TruongTemplate sync check.
+runs:
+  using: composite
+  steps:
+    - name: Lint frontend
+      shell: bash
+      run: npm run lint
+    - name: Typecheck frontend
+      shell: bash
+      run: npm run typecheck
+    - name: Check TruongTemplate sync
+      shell: bash
+      run: node scripts/template-sync.mjs check --ci

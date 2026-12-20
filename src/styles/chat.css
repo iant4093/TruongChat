@@ -1,0 +1,116 @@
+/* TruongChat workspace extensions layered on top of Codex Neutral Dark (`theme.css`).
+ *
+ * Keeps `src/styles/theme.css` byte-identical to TruongTemplate while defining the
+ * slim full-width top drag titlebar (so macOS traffic lights at x=20..88 never collide
+ * with the 64px far-left group rail) and the 4-pane Discord-inspired chat shell.
+ */
+
+:root {
+  --chat-titlebar-height: 40px;
+  --chat-group-rail-width: 64px;
+  --chat-channel-sidebar-width: 240px;
+  --chat-member-rail-width: 240px;
+  --chat-surface-rail: var(--n-14, #141414);
+  --chat-surface-channels: var(--surface-sidebar);
+  --chat-surface-timeline: var(--surface-main);
+  --chat-surface-members: var(--surface-inspector);
+  --chat-surface-hover: var(--n-25, #252525);
+  --chat-surface-active: var(--n-2c, #2c2c2c);
+  --chat-voice-speaking: var(--ok);
+  --chat-status-online: var(--ok);
+  --chat-status-idle: var(--warn-text);
+  --chat-status-dnd: var(--danger-text);
+  --chat-status-offline: var(--n-66, #666);
+}
+
+/* Full-width slim top drag titlebar above the 4-pane workspace */
+.chat-app-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: var(--chat-surface-timeline);
+}
+
+.chat-titlebar {
+  height: var(--chat-titlebar-height);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: 0 var(--space-3) 0 96px;
+  background: var(--chat-surface-rail);
+  border-bottom: 1px solid var(--border-titlebar);
+  flex-shrink: 0;
+}
+
+.windows-caption .chat-titlebar,
+.is-fullscreen .chat-titlebar {
+  padding-left: var(--space-3);
+}
+
+.windows-caption .chat-titlebar {
+  padding-right: 0;
+}
+
+/* 4-pane workspace: [64px group rail] [240px channels] [flex timeline/stage] [240px members] */
+.chat-workspace-grid {
+  display: grid;
+  grid-template-columns:
+    var(--chat-group-rail-width)
+    var(--chat-channel-sidebar-width)
+    minmax(0, 1fr)
+    var(--chat-member-rail-width);
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.chat-workspace-grid.is-members-hidden {
+  grid-template-columns:
+    var(--chat-group-rail-width)
+    var(--chat-channel-sidebar-width)
+    minmax(0, 1fr);
+}
+
+.chat-group-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) 0;
+  background: var(--chat-surface-rail);
+  border-right: 1px solid var(--border-subtle);
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.chat-channel-sidebar {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--chat-surface-channels);
+  border-right: 1px solid var(--border-subtle);
+}
+
+.chat-main-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--chat-surface-timeline);
+}
+
+.chat-member-rail {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--chat-surface-members);
+  border-left: 1px solid var(--border-subtle);
+  overflow-y: auto;
+}

@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "tray",
+  "description": "Capabilities of the TruongChat menu bar / tray mini view",
+  "windows": ["tray-popover"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-hide",
+    "core:window:allow-show",
+    "core:window:allow-set-focus",
+    "allow-get-theme",
+    "allow-settings-all",
+    "allow-log-error",
+    "allow-request-quit",
+    "allow-show-main-window"
+  ]
+}

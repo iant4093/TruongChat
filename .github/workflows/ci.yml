@@ -1,0 +1,42 @@
+name: CI
+
+# The build, checks and release live in TruongTemplate's shared workflow, pinned to a commit.
+# App-specific steps go in optional composite actions under .github/actions (see the shared
+# workflow's header for the four names and when each runs).
+on:
+  push:
+    branches: [main]
+    # README, docs and screenshot changes don't need a build.
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
+  pull_request:
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
+  schedule:
+    # Monthly build of main, so a repo left alone still shows if it stops building.
+    - cron: "17 16 3 * *"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a release after desktop acceptance testing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  # Publishing has its own group so a later merge never cancels a waiting release.
+  group: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish) && 'release-main' || format('ci-{0}', github.ref) }}
+  # Newer commits replace older builds, on main too; a publish run is never cancelled.
+  cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish) }}
+
+jobs:
+  ci:
+    uses: iant4093/TruongTemplate/.github/workflows/tauri-desktop.yml@e8f7ee79909e400d98a369a1e69d2c3bb8017f63 # 2026-12-19
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    with:
+      app_name: TruongChat
+      publish: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+    secrets: inherit

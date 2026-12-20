@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <!-- Exact TruongPaper / TruongPhoto / TruongSync / TruongStream dark slate gradient -->
+    <linearGradient id="bg-slate" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#20222B" />
+      <stop offset="100%" stop-color="#1A1C27" />
+    </linearGradient>
+    <filter id="dock-shadow" x="60" y="72" width="904" height="904" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="16" stdDeviation="18" flood-color="#000000" flood-opacity="0.34" />
+    </filter>
+  </defs>
+
+  <!-- Standard macOS squircle tile (824x824 centered inside 1024x1024) -->
+  <g filter="url(#dock-shadow)">
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg-slate)" />
+    <rect x="102" y="102" width="820" height="820" rx="183" stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="4" />
+  </g>
+
+  <!-- TruongChat pure-white geometric voice-chat bubble glyph inside x=252..772, y=252..772 -->
+  <g id="glyph" fill="#FFFFFF">
+    <!-- Rounded chat bubble contour with bottom-left tail -->
+    <path
+      d="M366 286 H658 C714 286 756 328 756 384 V560 C756 616 714 658 658 658 H478 L368 742 C352 754 330 742 332 722 L340 658 H366 C310 658 268 616 268 560 V384 C268 328 310 286 366 286 Z"
+      fill="none"
+      stroke="#FFFFFF"
+      stroke-width="46"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <!-- Three balanced voice waveform / P2P signal bars centered inside the bubble -->
+    <rect x="404" y="424" width="44" height="96" rx="22" fill="#FFFFFF" />
+    <rect x="490" y="380" width="44" height="184" rx="22" fill="#FFFFFF" />
+    <rect x="576" y="424" width="44" height="96" rx="22" fill="#FFFFFF" />
+  </g>
+</svg>

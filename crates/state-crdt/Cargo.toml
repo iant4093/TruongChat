@@ -1,0 +1,22 @@
+[package]
+name = "truongchat-state-crdt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Loro CRDT monthly-sharded state store and SQLite FTS5 search index for TruongChat"
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3.workspace = true
+chacha20poly1305.workspace = true
+flate2.workspace = true
+loro.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+truongchat-protocol.workspace = true

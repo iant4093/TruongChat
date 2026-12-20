@@ -1,0 +1,24 @@
+[package]
+name = "truongchat-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Headless background P2P & media daemon for TruongChat"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "truongchat-daemon"
+path = "src/main.rs"
+
+[dependencies]
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+truongchat-ipc.workspace = true
+truongchat-net-p2p.workspace = true
+truongchat-protocol.workspace = true
+truongchat-state-crdt.workspace = true

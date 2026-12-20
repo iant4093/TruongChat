@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>TruongUninstallCleanup</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>TruongChat needs microphone access for peer-to-peer voice channels.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>TruongChat uses your local network to discover and connect directly with peers in your groups.</string>
+</dict>
+</plist>
