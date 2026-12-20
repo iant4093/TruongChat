@@ -7643,6 +7643,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "truongchat-media-transport",
  "truongchat-protocol",
  "truongchat-state-crdt",
  "uuid",

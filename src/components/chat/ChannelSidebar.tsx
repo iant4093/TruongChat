@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Bell,
+  BellOff,
   CheckCheck,
   ChevronDown,
   ChevronRight,
@@ -31,6 +33,7 @@ import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/esc
 import { toast } from '../../store/feedback';
 import { Avatar } from './Avatar';
 import { ChatContextMenu, type ChatContextMenuEntry } from './ChatContextMenu';
+import { ConfirmDialog } from './ConfirmDialog';
 import { SoundboardPopover } from './SoundboardPopover';
 
 export const ChannelSidebar: React.FC = () => {
@@ -43,10 +46,16 @@ export const ChannelSidebar: React.FC = () => {
     y: number;
     channel: ChannelMeta;
   } | null>(null);
+  const [confirmState, setConfirmState] = useState<
+    | null
+    | { kind: 'leave-group'; groupId: string; name: string }
+    | { kind: 'delete-channel'; groupId: string; channelId: string; name: string }
+  >(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
   const setPage = useAppStore((s) => s.setPage);
 
+  const ready = useChatStore((s) => s.ready);
   const identity = useChatStore((s) => s.identity);
   const localAvatarUrl = useChatStore((s) => s.localAvatarUrl);
   const groups = useChatStore((s) => s.groups);
@@ -54,6 +63,7 @@ export const ChannelSidebar: React.FC = () => {
   const activeChannelId = useChatStore((s) => s.activeChannelId);
   const channelsByGroup = useChatStore((s) => s.channelsByGroup);
   const unreadByChannel = useChatStore((s) => s.unreadByChannel);
+  const mutedChannelIds = useChatStore((s) => s.mutedChannelIds);
   const membersByGroup = useChatStore((s) => s.membersByGroup);
   const voiceByGroup = useChatStore((s) => s.voiceByGroup);
   const metricsByGroup = useChatStore((s) => s.metricsByGroup);
@@ -68,6 +78,7 @@ export const ChannelSidebar: React.FC = () => {
 
   const selectChannel = useChatStore((s) => s.selectChannel);
   const markChannelRead = useChatStore((s) => s.markChannelRead);
+  const toggleMuteChannel = useChatStore((s) => s.toggleMuteChannel);
   const deleteChannel = useChatStore((s) => s.deleteChannel);
   const joinVoice = useChatStore((s) => s.joinVoice);
   const leaveVoice = useChatStore((s) => s.leaveVoice);
@@ -125,45 +136,69 @@ export const ChannelSidebar: React.FC = () => {
   };
 
   const channelMenuItems: ChatContextMenuEntry[] = channelMenu
-    ? [
-        {
-          label: 'Mark as Read',
-          icon: <CheckCheck size={14} />,
-          disabled: (unreadByChannel[channelMenu.channel.id] ?? 0) === 0,
-          onSelect: () => {
-            markChannelRead(channelMenu.channel.id);
-            toast.success(`Marked #${channelMenu.channel.name} as read`);
+    ? (() => {
+        const isMuted = Boolean(mutedChannelIds[channelMenu.channel.id]);
+        return [
+          {
+            label: 'Mark as Read',
+            icon: <CheckCheck size={14} />,
+            disabled: (unreadByChannel[channelMenu.channel.id] ?? 0) === 0,
+            onSelect: () => {
+              markChannelRead(channelMenu.channel.id);
+              toast.success(`Marked #${channelMenu.channel.name} as read`);
+            },
           },
-        },
-        {
-          label: 'Copy Channel Name',
-          icon: <Copy size={14} />,
-          onSelect: async () => {
-            const label =
-              channelMenu.channel.kind === 'Text'
-                ? `#${channelMenu.channel.name}`
-                : channelMenu.channel.name;
-            const ok = await copyText(label);
-            if (ok) toast.success(`Copied ${label}`);
+          {
+            label: isMuted ? 'Unmute Channel' : 'Mute Channel',
+            icon: isMuted ? <Bell size={14} /> : <BellOff size={14} />,
+            onSelect: () => {
+              toggleMuteChannel(channelMenu.channel.id);
+              toast.info(
+                isMuted
+                  ? `Unmuted #${channelMenu.channel.name}`
+                  : `Muted #${channelMenu.channel.name}`,
+              );
+            },
           },
-        },
-        ...(canManageChannels && activeGroupId
-          ? [
-              { type: 'separator' as const },
-              {
-                label: 'Delete Channel',
-                icon: <Trash2 size={14} />,
-                danger: true,
-                onSelect: () => {
-                  const name = channelMenu.channel.name;
-                  void deleteChannel(activeGroupId, channelMenu.channel.id).then(() => {
-                    toast.success(`Deleted ${name}`);
-                  });
+          {
+            label: 'Copy Channel Name',
+            icon: <Copy size={14} />,
+            onSelect: async () => {
+              const label =
+                channelMenu.channel.kind === 'Text'
+                  ? `#${channelMenu.channel.name}`
+                  : channelMenu.channel.name;
+              const ok = await copyText(label);
+              if (ok) toast.success(`Copied ${label}`);
+            },
+          },
+          ...(canManageChannels && activeGroupId
+            ? [
+                { type: 'separator' as const },
+                {
+                  label: 'Delete Channel',
+                  icon: <Trash2 size={14} />,
+                  danger: true,
+                  onSelect: (evt?: { shiftKey: boolean }) => {
+                    const name = channelMenu.channel.name;
+                    if (evt?.shiftKey) {
+                      void deleteChannel(activeGroupId, channelMenu.channel.id).then(() => {
+                        toast.success(`Deleted ${name}`);
+                      });
+                      return;
+                    }
+                    setConfirmState({
+                      kind: 'delete-channel',
+                      groupId: activeGroupId,
+                      channelId: channelMenu.channel.id,
+                      name,
+                    });
+                  },
                 },
-              },
-            ]
-          : []),
-      ]
+              ]
+            : []),
+        ];
+      })()
     : [];
 
   const avgRtt =
@@ -302,9 +337,10 @@ export const ChannelSidebar: React.FC = () => {
               className="chat-group-menu-item is-danger"
               onClick={() => {
                 setGroupMenuOpen(false);
-                const name = activeGroup.name;
-                void leaveGroup(activeGroup.id).then(() => {
-                  toast.success(`Left ${name}`);
+                setConfirmState({
+                  kind: 'leave-group',
+                  groupId: activeGroup.id,
+                  name: activeGroup.name,
                 });
               }}
             >
@@ -317,6 +353,17 @@ export const ChannelSidebar: React.FC = () => {
 
       {/* Collapsible Channel List */}
       <div className="chat-channel-scroll">
+        {!ready ? (
+          <div className="chat-channel-skeleton" aria-hidden="true">
+            <div className="chat-skeleton-line" style={{ width: '58%' }} />
+            <div className="chat-skeleton-line" style={{ width: '82%' }} />
+            <div className="chat-skeleton-line" style={{ width: '74%' }} />
+            <div className="chat-skeleton-line" style={{ width: '68%' }} />
+            <div className="chat-skeleton-line" style={{ width: '50%', marginTop: 14 }} />
+            <div className="chat-skeleton-line" style={{ width: '76%' }} />
+          </div>
+        ) : (
+        <>
         <div className="chat-channel-section">
           <div className="chat-channel-section-header">
             <button
@@ -351,7 +398,8 @@ export const ChannelSidebar: React.FC = () => {
             <div className="chat-channel-list">
               {textChannels.map((channel) => {
                 const active = channel.id === activeChannelId;
-                const unread = !active && (unreadByChannel[channel.id] ?? 0) > 0;
+                const isChannelMuted = Boolean(mutedChannelIds[channel.id]);
+                const unread = !active && !isChannelMuted && (unreadByChannel[channel.id] ?? 0) > 0;
                 return (
                   <div key={channel.id} className="chat-channel-row-wrap">
                     {unread && (
@@ -362,13 +410,20 @@ export const ChannelSidebar: React.FC = () => {
                     )}
                     <button
                       type="button"
-                      className={`chat-channel-item${active ? ' is-active' : ''}${unread ? ' is-unread' : ''}`}
+                      className={`chat-channel-item${active ? ' is-active' : ''}${unread ? ' is-unread' : ''}${isChannelMuted ? ' is-muted' : ''}`}
                       aria-current={active ? 'page' : undefined}
                       onClick={() => void selectChannel(channel.id)}
                       onContextMenu={(e) => openChannelMenu(e, channel)}
                     >
                       <Hash size={15} className="chat-channel-icon" />
                       <span className="chat-channel-name">{channel.name}</span>
+                      {isChannelMuted && (
+                        <BellOff
+                          size={12}
+                          className="chat-channel-muted-icon"
+                          aria-label="Channel muted"
+                        />
+                      )}
                     </button>
                   </div>
                 );
@@ -414,12 +469,13 @@ export const ChannelSidebar: React.FC = () => {
                 const participants = snap?.participants ?? [];
                 const active = channel.id === activeChannelId;
                 const isJoinedHere = channel.id === joinedVoiceChannelId;
+                const isChannelMuted = Boolean(mutedChannelIds[channel.id]);
 
                 return (
                   <div key={channel.id} className="chat-voice-room-block">
                     <button
                       type="button"
-                      className={`chat-channel-item${active ? ' is-active' : ''}${isJoinedHere ? ' is-connected' : ''}`}
+                      className={`chat-channel-item${active ? ' is-active' : ''}${isJoinedHere ? ' is-connected' : ''}${isChannelMuted ? ' is-muted' : ''}`}
                       onClick={() => {
                         if (activeGroupId) void joinVoice(activeGroupId, channel.id);
                       }}
@@ -427,6 +483,13 @@ export const ChannelSidebar: React.FC = () => {
                     >
                       <Volume2 size={15} className="chat-channel-icon" />
                       <span className="chat-channel-name">{channel.name}</span>
+                      {isChannelMuted && (
+                        <BellOff
+                          size={12}
+                          className="chat-channel-muted-icon"
+                          aria-label="Channel muted"
+                        />
+                      )}
                     </button>
 
                     {participants.length > 0 && (
@@ -481,6 +544,8 @@ export const ChannelSidebar: React.FC = () => {
             </div>
           )}
         </div>
+        </>
+        )}
       </div>
 
       {/* Bottom Dock: Status banner + Slide-up Voice Connected (only when in voice!) + Classic Discord User Bar */}
@@ -616,6 +681,39 @@ export const ChannelSidebar: React.FC = () => {
           onClose={() => setChannelMenu(null)}
         />
       )}
+
+      <ConfirmDialog
+        open={confirmState !== null}
+        title={confirmState?.kind === 'leave-group' ? 'Leave Group' : 'Delete Channel'}
+        description={
+          confirmState?.kind === 'leave-group'
+            ? `Are you sure you want to leave ${confirmState.name}? You'll need a new invite code to rejoin.`
+            : confirmState
+              ? `Are you sure you want to delete #${confirmState.name}? This cannot be undone.`
+              : ''
+        }
+        hint={
+          confirmState?.kind === 'delete-channel'
+            ? 'Tip: Hold Shift while clicking Delete to skip this confirmation.'
+            : undefined
+        }
+        confirmLabel={confirmState?.kind === 'leave-group' ? 'Leave Group' : 'Delete Channel'}
+        onCancel={() => setConfirmState(null)}
+        onConfirm={() => {
+          const target = confirmState;
+          setConfirmState(null);
+          if (!target) return;
+          if (target.kind === 'leave-group') {
+            void leaveGroup(target.groupId).then(() => {
+              toast.success(`Left ${target.name}`);
+            });
+          } else {
+            void deleteChannel(target.groupId, target.channelId).then(() => {
+              toast.success(`Deleted ${target.name}`);
+            });
+          }
+        }}
+      />
     </aside>
   );
 };

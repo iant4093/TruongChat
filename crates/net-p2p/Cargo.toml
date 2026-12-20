@@ -24,6 +24,7 @@ serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+truongchat-media-transport.workspace = true
 truongchat-protocol.workspace = true
 truongchat-state-crdt.workspace = true
 uuid.workspace = true

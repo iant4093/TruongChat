@@ -19,6 +19,7 @@ import { toast } from '../../store/feedback';
 import { Avatar } from './Avatar';
 import { AttachmentCard } from './AttachmentCard';
 import { ChatContextMenu, type ChatContextMenuEntry } from './ChatContextMenu';
+import { ConfirmDialog } from './ConfirmDialog';
 import { EmotePicker } from './EmotePicker';
 import { ImageLightbox } from './ImageLightbox';
 import { MessageContent } from './MessageContent';
@@ -136,7 +137,7 @@ interface MessageRowProps {
   onEditDraftChange: (value: string) => void;
   onSubmitEdit: (messageId: string) => void;
   onCancelEdit: () => void;
-  onDelete: (messageId: string) => void;
+  onDelete: (messageId: string, shiftKey: boolean) => void;
   onTogglePin: (messageId: string, pinned: boolean) => void;
   onToggleReaction: (messageId: string, emoji: string, emoteId?: string | null) => void;
   onDownloadBlob: (blobHash: string, filename: string) => void;
@@ -413,8 +414,8 @@ const MessageRow: React.FC<MessageRowProps> = React.memo(
                     type="button"
                     className="icon-button"
                     aria-label="Delete message"
-                    title="Delete"
-                    onClick={() => onDelete(msg.id)}
+                    title="Delete (Shift+Click to skip confirmation)"
+                    onClick={(e) => onDelete(msg.id, e.shiftKey)}
                   >
                     <Trash2 size={14} />
                   </button>
@@ -492,6 +493,7 @@ export const MessageList: React.FC<{
     filename: string;
     blobHash: string;
   } | null>(null);
+  const [pendingDeleteMessageId, setPendingDeleteMessageId] = useState<string | null>(null);
   const editDraftRef = useRef('');
   editDraftRef.current = editDraft;
 
@@ -801,8 +803,12 @@ export const MessageList: React.FC<{
   }, []);
 
   const handleDelete = useCallback(
-    (messageId: string) => {
-      void deleteMessage(messageId);
+    (messageId: string, shiftKey: boolean) => {
+      if (shiftKey) {
+        void deleteMessage(messageId);
+        return;
+      }
+      setPendingDeleteMessageId(messageId);
     },
     [deleteMessage],
   );
@@ -882,7 +888,13 @@ export const MessageList: React.FC<{
           label: 'Delete Message',
           icon: <Trash2 size={14} />,
           danger: true,
-          onSelect: () => void deleteMessage(msg.id),
+          onSelect: (evt) => {
+            if (evt?.shiftKey) {
+              void deleteMessage(msg.id);
+              return;
+            }
+            setPendingDeleteMessageId(msg.id);
+          },
         },
       );
     }
@@ -1062,6 +1074,20 @@ export const MessageList: React.FC<{
             : undefined
         }
         onClose={() => setLightboxImage(null)}
+      />
+
+      <ConfirmDialog
+        open={pendingDeleteMessageId !== null}
+        title="Delete Message"
+        description="Are you sure you want to delete this message? This cannot be undone."
+        hint="Tip: Hold Shift while clicking Delete to skip this confirmation."
+        confirmLabel="Delete"
+        onCancel={() => setPendingDeleteMessageId(null)}
+        onConfirm={() => {
+          const targetId = pendingDeleteMessageId;
+          setPendingDeleteMessageId(null);
+          if (targetId) void deleteMessage(targetId);
+        }}
       />
     </div>
   );

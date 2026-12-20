@@ -17,14 +17,14 @@ use iroh::{Endpoint, EndpointAddr};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use truongchat_protocol::{
-    CapabilityMutation, DaemonEvent, DeviceId, EpochId, EpochKeyBundle, GroupId, MAX_GROUP_MEMBERS,
-    MAX_IPC_FRAME_BYTES, MemberRecord, MemberRole, PROTOCOL_VERSION, PeerId, ShardKey,
-    SignedCapability, UserProfile, X25519PublicKey,
+    CapabilityMutation, ChatMessage, DaemonEvent, DeviceId, EpochId, EpochKeyBundle, GroupId,
+    GroupSummary, MAX_GROUP_MEMBERS, MAX_IPC_FRAME_BYTES, MemberRecord, MemberRole,
+    PROTOCOL_VERSION, PeerId, ShardKey, SignedCapability, UserProfile, X25519PublicKey,
 };
 use truongchat_state_crdt::{
-    LocalIdentity, StateStore, create_epoch_key_bundle, decode_and_verify_invite_ticket,
-    encrypt_crdt_delta, now_ms, sign_capability, verify_capability_signature,
-    verify_epoch_key_bundle,
+    KnownPeerRecord, LocalIdentity, StateStore, create_epoch_key_bundle,
+    decode_and_verify_invite_ticket, encrypt_crdt_delta, now_ms, sign_capability,
+    verify_capability_signature, verify_epoch_key_bundle,
 };
 
 use crate::NetP2pError;
@@ -313,6 +313,13 @@ impl SyncProtocolHandler {
             .current_epoch_key(&group_id)?
             .ok_or_else(|| NetP2pError::NotFound(format!("no epoch key for group {group_id}")))?;
         let delta = self.state.export_shard_delta_since(&shard, &remote_vv)?;
+        let _ = self.state.db().upsert_known_peer(&KnownPeerRecord {
+            group_id: group_id.clone(),
+            peer_id: remote_peer.clone(),
+            relay_url: None,
+            direct_addrs: Vec::new(),
+            last_seen_ms: now_ms(),
+        });
         let sender_id = self.identity.peer_id();
         let (nonce, encrypted_delta) =
             encrypt_crdt_delta(&epoch_key, &group_id, epoch_id, &sender_id, &delta)?;
@@ -334,6 +341,13 @@ impl SyncProtocolHandler {
             .state
             .group_doc(&group_id)?
             .ok_or_else(|| NetP2pError::Unauthorized("access denied".into()))?;
+        let _ = self.state.db().upsert_known_peer(&KnownPeerRecord {
+            group_id,
+            peer_id: remote_peer.clone(),
+            relay_url: None,
+            direct_addrs: Vec::new(),
+            last_seen_ms: now_ms(),
+        });
         Ok(SyncRpcResponse::GroupSnapshotReply {
             snapshot: doc.export_snapshot()?,
         })
@@ -452,6 +466,13 @@ impl SyncProtocolHandler {
             },
         )?;
         self.state.apply_capability(&cap)?;
+        let _ = self.state.db().upsert_known_peer(&KnownPeerRecord {
+            group_id: ticket.group_id.clone(),
+            peer_id: joiner_peer_id,
+            relay_url: None,
+            direct_addrs: Vec::new(),
+            last_seen_ms: ts,
+        });
 
         let group_snapshot = doc.export_snapshot()?;
 
@@ -547,6 +568,29 @@ pub async fn perform_version_handshake(
     }
 }
 
+/// Fetches and merges the latest group CRDT snapshot from a remote peer on `/truongchat/sync/1`.
+pub async fn sync_group_snapshot_with_peer(
+    endpoint: &Endpoint,
+    remote_addr: EndpointAddr,
+    local_identity: &LocalIdentity,
+    state: &StateStore,
+    group_id: &GroupId,
+) -> Result<GroupSummary, NetP2pError> {
+    let req = SyncRpcRequest::GroupSnapshotSync {
+        group_id: group_id.clone(),
+        requester_id: local_identity.peer_id(),
+    };
+    match rpc_call(endpoint, remote_addr, &req).await? {
+        SyncRpcResponse::GroupSnapshotReply { snapshot } => {
+            Ok(state.import_group_delta(group_id, &snapshot)?)
+        }
+        SyncRpcResponse::Error { message } => Err(NetP2pError::Transport(message)),
+        other => Err(NetP2pError::Transport(format!(
+            "unexpected group snapshot reply: {other:?}"
+        ))),
+    }
+}
+
 /// Performs 1-RTT Loro CRDT anti-entropy `VersionVector` diff sync with a remote peer.
 pub async fn sync_shard_with_peer(
     endpoint: &Endpoint,
@@ -555,6 +599,20 @@ pub async fn sync_shard_with_peer(
     state: &StateStore,
     shard: ShardKey,
 ) -> Result<usize, NetP2pError> {
+    sync_shard_with_peer_messages(endpoint, remote_addr, local_identity, state, shard)
+        .await
+        .map(|msgs| msgs.len())
+}
+
+/// Performs 1-RTT Loro CRDT anti-entropy `VersionVector` diff sync and returns the resulting
+/// messages in the synchronized shard.
+pub async fn sync_shard_with_peer_messages(
+    endpoint: &Endpoint,
+    remote_addr: EndpointAddr,
+    local_identity: &LocalIdentity,
+    state: &StateStore,
+    shard: ShardKey,
+) -> Result<Vec<ChatMessage>, NetP2pError> {
     let remote_vv = state.export_shard_vv(&shard)?;
     let req = SyncRpcRequest::DeltaSync {
         group_id: shard.group_id.clone(),
@@ -596,7 +654,7 @@ pub async fn sync_shard_with_peer(
                 &revoked,
             )?;
             let msgs = state.apply_remote_shard_delta(&shard, &plain)?;
-            Ok(msgs.len())
+            Ok(msgs)
         }
         SyncRpcResponse::Error { message } => Err(NetP2pError::Transport(message)),
         other => Err(NetP2pError::Transport(format!(

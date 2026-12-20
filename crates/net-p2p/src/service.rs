@@ -1,39 +1,49 @@
 //! High-level `TruongP2pService` facade uniting `StateStore` (`state-crdt`) and `P2pNode` (`net-p2p`)
 //! with clean async methods matching `truongchat_protocol::DaemonRequest` for daemon integration.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use iroh::EndpointAddr;
+use iroh::{EndpointAddr, EndpointId};
 use parking_lot::Mutex;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
+use truongchat_media_transport::{
+    IrohMediaConfig, IrohMediaTransport, MediaEpochCipher, PeerAccessControl,
+};
 use truongchat_protocol::{
     AttachmentMeta, BlobHash, CapabilityMutation, ChannelId, ChannelKind, ChannelMeta, ChatMessage,
     ConnectionHealth, CustomEmote, DaemonEvent, DaemonStatus, GossipFrame, GroupId, GroupSummary,
     IdentityRecoveryBundle, LinkPreview, LocalIdentitySummary, MemberRecord, MemberRole, MessageId,
-    PROTOCOL_VERSION, PeerId, ReactionUpdate, SearchResult, UserProfile, UserStatus,
+    PROTOCOL_VERSION, PeerId, ReactionUpdate, SearchResult, ShardKey, UserProfile, UserStatus,
 };
 use truongchat_state_crdt::{
     EpochKey, LocalIdentity, StateStore, create_epoch_key_bundle, create_invite_ticket,
     decode_and_verify_invite_ticket, decrypt_blob_bytes, encrypt_delta_frame,
     encrypt_gossip_envelope, is_encrypted_blob, now_ms, peek_blob_epoch, sign_capability,
+    year_month_from_timestamp_ms,
 };
 
 use crate::NetP2pError;
 use crate::blobs::BlobTransferCallback;
 use crate::gossip::{EphemeralCache, GroupGossipHandle, join_group_topic};
-use crate::node::{P2pConfig, P2pNode, peer_id_to_endpoint_id};
-use crate::sync::{join_via_bootstrap_peer, perform_version_handshake};
+use crate::node::{
+    P2pConfig, P2pNode, endpoint_addr_to_known_peer, known_peer_to_bootstrap_peer,
+    peer_id_to_endpoint_id,
+};
+use crate::sync::{
+    join_via_bootstrap_peer, perform_version_handshake, sync_group_snapshot_with_peer,
+    sync_shard_with_peer_messages,
+};
 
 /// Default interval between background LRU blob quota GC and SQLite maintenance checkpoints.
 pub const DEFAULT_GC_INTERVAL: Duration = Duration::from_secs(300);
-/// Default per-group unpinned blob cache quota (512 MiB).
-pub const DEFAULT_BLOB_QUOTA_BYTES_PER_GROUP: u64 = 512 * 1024 * 1024;
-/// Default maximum age for unpinned cached blobs before GC eviction (30 days).
-pub const DEFAULT_BLOB_MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+/// Default per-group unpinned blob cache quota (1 GiB).
+pub const DEFAULT_BLOB_QUOTA_BYTES_PER_GROUP: u64 = 1024 * 1024 * 1024;
+/// Default maximum age for unpinned cached blobs before GC eviction (14 days).
+pub const DEFAULT_BLOB_MAX_AGE_MS: u64 = 14 * 24 * 60 * 60 * 1000;
 
 /// Configuration for automatic periodic LRU blob quota GC and SQLite WAL/FTS5 maintenance.
 #[derive(Debug, Clone)]
@@ -72,12 +82,16 @@ pub struct TruongP2pService {
     maintenance: MaintenanceConfig,
     gc_shutdown: watch::Sender<bool>,
     gc_task: Mutex<Option<JoinHandle<()>>>,
+    catchup_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for TruongP2pService {
     fn drop(&mut self) {
         let _ = self.gc_shutdown.send(true);
         if let Some(handle) = self.gc_task.lock().take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.catchup_task.lock().take() {
             handle.abort();
         }
     }
@@ -112,6 +126,71 @@ impl TruongP2pService {
     ) -> Result<Self, NetP2pError> {
         let (events, _) = broadcast::channel(512);
         let node = P2pNode::start(&identity, config, Arc::clone(&state), events.clone()).await?;
+        Self::finish_start_with_node(identity, profile, state, node, events, maintenance).await
+    }
+
+    /// Starts a persistent `TruongP2pService` and an [`IrohMediaTransport`] sharing the exact
+    /// same bound `iroh::Endpoint`, `MemoryLookup`, and `iroh::protocol::Router`
+    /// (`/truongchat/media/1` alongside gossip, blobs, and `/truongchat/sync/1`).
+    pub async fn start_with_shared_media(
+        identity: LocalIdentity,
+        profile: UserProfile,
+        state: Arc<StateStore>,
+        config: P2pConfig,
+        media_config: IrohMediaConfig,
+        access: Arc<PeerAccessControl>,
+        cipher: Arc<MediaEpochCipher>,
+    ) -> Result<(Self, IrohMediaTransport), NetP2pError> {
+        Self::start_with_maintenance_and_shared_media(
+            identity,
+            profile,
+            state,
+            config,
+            MaintenanceConfig::default(),
+            media_config,
+            access,
+            cipher,
+        )
+        .await
+    }
+
+    /// Starts a persistent `TruongP2pService` with custom maintenance settings and a shared
+    /// [`IrohMediaTransport`] registered on `/truongchat/media/1`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_with_maintenance_and_shared_media(
+        identity: LocalIdentity,
+        profile: UserProfile,
+        state: Arc<StateStore>,
+        config: P2pConfig,
+        maintenance: MaintenanceConfig,
+        media_config: IrohMediaConfig,
+        access: Arc<PeerAccessControl>,
+        cipher: Arc<MediaEpochCipher>,
+    ) -> Result<(Self, IrohMediaTransport), NetP2pError> {
+        let (events, _) = broadcast::channel(512);
+        let (node, media_transport) = P2pNode::start_with_shared_media(
+            &identity,
+            config,
+            Arc::clone(&state),
+            events.clone(),
+            media_config,
+            access,
+            cipher,
+        )
+        .await?;
+        let svc = Self::finish_start_with_node(identity, profile, state, node, events, maintenance)
+            .await?;
+        Ok((svc, media_transport))
+    }
+
+    async fn finish_start_with_node(
+        identity: LocalIdentity,
+        profile: UserProfile,
+        state: Arc<StateStore>,
+        node: P2pNode,
+        events: broadcast::Sender<DaemonEvent>,
+        maintenance: MaintenanceConfig,
+    ) -> Result<Self, NetP2pError> {
         let (gc_shutdown, gc_rx) = watch::channel(false);
 
         let gc_task = if maintenance.enabled && !maintenance.gc_interval.is_zero() {
@@ -137,15 +216,139 @@ impl TruongP2pService {
             maintenance,
             gc_shutdown,
             gc_task: Mutex::new(gc_task),
+            catchup_task: Mutex::new(None),
         };
 
-        // Re-subscribe to previously known groups on restart.
-        for group in svc.state.list_groups()? {
-            if let Err(err) = svc.ensure_group_topic(&group.id, Vec::new()).await {
+        // Re-subscribe to previously known groups immediately using persisted peer addresses,
+        // then kick off non-blocking 1-RTT anti-entropy catch-up in the background.
+        let persisted_groups = svc.state.list_groups()?;
+        let mut catchup_targets: Vec<(GroupId, Vec<EndpointAddr>)> = Vec::new();
+        for group in persisted_groups {
+            let addrs = svc.load_known_peer_addrs(&group.id)?;
+            let bootstrap_ids: Vec<EndpointId> = addrs.iter().map(|a| a.id).collect();
+            if let Err(err) = svc.ensure_group_topic(&group.id, bootstrap_ids).await {
                 tracing::warn!(group = %group.id, error = %err, "failed to rejoin group topic");
             }
+            if !addrs.is_empty() {
+                catchup_targets.push((group.id, addrs));
+            }
+        }
+        if !catchup_targets.is_empty() {
+            let node = svc.node.clone();
+            let identity = svc.identity.clone();
+            let state = Arc::clone(&svc.state);
+            let events = svc.events.clone();
+            let mut shutdown_rx = svc.gc_shutdown.subscribe();
+            let handle = tokio::spawn(async move {
+                for (group_id, addrs) in catchup_targets {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    for addr in addrs {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        tokio::select! {
+                            res = sync_group_and_shards_with_peer(
+                                &node,
+                                &identity,
+                                &state,
+                                &events,
+                                &group_id,
+                                addr,
+                            ) => {
+                                if let Err(err) = res {
+                                    tracing::debug!(
+                                        group = %group_id,
+                                        error = %err,
+                                        "startup catch-up sync skipped unreachable peer"
+                                    );
+                                }
+                            }
+                            _ = shutdown_rx.changed() => {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            *svc.catchup_task.lock() = Some(handle);
         }
         Ok(svc)
+    }
+
+    /// Re-joins gossip topics for every persisted group using `known_peers` from SQLite and
+    /// performs a 1-RTT anti-entropy `sync_group_and_active_shards` catch-up against online peers.
+    /// Returns the total number of messages fetched/synced across all groups.
+    pub async fn reconnect_persisted_groups(&self) -> Result<usize, NetP2pError> {
+        let mut total_synced = 0usize;
+        for group in self.state.list_groups()? {
+            let addrs = self.load_known_peer_addrs(&group.id)?;
+            let bootstrap_ids: Vec<EndpointId> = addrs.iter().map(|a| a.id).collect();
+            if let Err(err) = self.ensure_group_topic(&group.id, bootstrap_ids).await {
+                tracing::warn!(group = %group.id, error = %err, "failed to rejoin group topic");
+            }
+            for addr in addrs {
+                match self.sync_group_and_active_shards(&group.id, addr).await {
+                    Ok(count) => total_synced += count,
+                    Err(err) => {
+                        tracing::debug!(
+                            group = %group.id,
+                            error = %err,
+                            "reconnect catch-up skipped unreachable peer"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(total_synced)
+    }
+
+    /// Performs a group snapshot sync followed by 1-RTT delta anti-entropy catch-up on all
+    /// locally known and active current-month shards against `peer_addr`.
+    /// Returns the number of newly synced/updated messages.
+    pub async fn sync_group_and_active_shards(
+        &self,
+        group_id: &GroupId,
+        peer_addr: EndpointAddr,
+    ) -> Result<usize, NetP2pError> {
+        self.node.add_peer_addr(peer_addr.clone());
+        sync_group_and_shards_with_peer(
+            &self.node,
+            &self.identity,
+            &self.state,
+            &self.events,
+            group_id,
+            peer_addr,
+        )
+        .await
+    }
+
+    /// Adds `addr` to `MemoryLookup` and persists it in SQLite `known_peers` for `group_id`.
+    pub fn record_known_peer_addr(
+        &self,
+        group_id: &GroupId,
+        addr: &EndpointAddr,
+    ) -> Result<(), NetP2pError> {
+        self.node.add_peer_addr(addr.clone());
+        let record = endpoint_addr_to_known_peer(group_id.clone(), addr, now_ms());
+        self.state.db().upsert_known_peer(&record)?;
+        Ok(())
+    }
+
+    fn load_known_peer_addrs(&self, group_id: &GroupId) -> Result<Vec<EndpointAddr>, NetP2pError> {
+        let my_peer = self.identity.peer_id();
+        let revoked = self.state.revoked_peers(group_id).unwrap_or_default();
+        let records = self.state.db().list_known_peers(group_id)?;
+        let bootstrap_peers: Vec<_> = records
+            .into_iter()
+            .filter(|r| r.peer_id != my_peer && !revoked.contains(&r.peer_id))
+            .map(|r| known_peer_to_bootstrap_peer(&r))
+            .collect();
+        if bootstrap_peers.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(self.node.add_bootstrap_peers(&bootstrap_peers))
     }
 
     /// Executes one per-group LRU blob quota GC sweep followed by a SQLite WAL/FTS5 maintenance
@@ -322,6 +525,12 @@ impl TruongP2pService {
         }
         self.state
             .accept_epoch_key_bundle(&self.identity, &epoch_bundle)?;
+        // Persist bootstrap peer endpoint addresses so restarts rejoin gossip and catch up automatically.
+        let ts = now_ms();
+        for addr in &addrs {
+            let record = endpoint_addr_to_known_peer(group_id.clone(), addr, ts);
+            let _ = self.state.db().upsert_known_peer(&record);
+        }
         let bootstrap_ids = addrs.iter().map(|a| a.id).collect();
         self.ensure_group_topic(&group_id, bootstrap_ids).await?;
         let _ = self.events.send(DaemonEvent::GroupUpdated(summary.clone()));
@@ -332,7 +541,10 @@ impl TruongP2pService {
         if let Some(handle) = self.topics.lock().remove(group_id) {
             handle.leave();
         }
-        self.state.db().delete_group(group_id)?;
+        let purged_blobs = self.state.purge_group(group_id)?;
+        for hash in &purged_blobs {
+            self.node.blobs().remove_blob_tag(hash).await;
+        }
         let _ = self.events.send(DaemonEvent::GroupRemoved {
             group_id: group_id.clone(),
         });
@@ -824,6 +1036,46 @@ impl TruongP2pService {
                 user_cb(progress);
             }
         });
+        // Always enrich candidate seeders with tracked blob seeders, persisted `known_peers`
+        // (loading their relay/direct addresses into MemoryLookup), and active group members
+        // so downloading a friend's encrypted attachment works without explicit seeder hints.
+        let my_peer = self.identity.peer_id();
+        let mut candidate_seeders: Vec<PeerId> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for p in seeders {
+            if p != &my_peer && seen.insert(p.clone()) {
+                candidate_seeders.push(p.clone());
+            }
+        }
+        for p in self.node.blobs().seeders_for(blob_hash) {
+            if p != my_peer && seen.insert(p.clone()) {
+                candidate_seeders.push(p);
+            }
+        }
+        if let Ok(known_records) = self.state.db().list_known_peers(group_id) {
+            let revoked = self.state.revoked_peers(group_id).unwrap_or_default();
+            let bootstrap: Vec<_> = known_records
+                .iter()
+                .filter(|r| r.peer_id != my_peer && !revoked.contains(&r.peer_id))
+                .map(known_peer_to_bootstrap_peer)
+                .collect();
+            if !bootstrap.is_empty() {
+                let _ = self.node.add_bootstrap_peers(&bootstrap);
+                for bp in bootstrap {
+                    if seen.insert(bp.peer_id.clone()) {
+                        candidate_seeders.push(bp.peer_id);
+                    }
+                }
+            }
+        }
+        if let Ok(members) = self.state.list_members(group_id) {
+            for m in members {
+                if !m.revoked && m.peer_id != my_peer && seen.insert(m.peer_id.clone()) {
+                    candidate_seeders.push(m.peer_id);
+                }
+            }
+        }
+
         // Always download raw bytes into the local store first so `TCEB` ciphertext is NEVER
         // exported directly to `destination_path`.
         let raw_size = self
@@ -833,7 +1085,7 @@ impl TruongP2pService {
                 blob_hash,
                 filename,
                 group_id,
-                seeders,
+                &candidate_seeders,
                 total_bytes_hint,
                 None,
                 false,
@@ -910,11 +1162,24 @@ impl TruongP2pService {
         self.node.add_peer_addr(addr.clone());
         let (peer_id, _) = perform_version_handshake(
             self.node.endpoint(),
-            addr,
+            addr.clone(),
             &self.identity,
             self.node.app_version(),
         )
         .await?;
+        let ts = now_ms();
+        if let Ok(groups) = self.state.list_groups() {
+            for g in groups {
+                if self
+                    .state
+                    .is_active_member(&g.id, &peer_id)
+                    .unwrap_or(false)
+                {
+                    let rec = endpoint_addr_to_known_peer(g.id, &addr, ts);
+                    let _ = self.state.db().upsert_known_peer(&rec);
+                }
+            }
+        }
         Ok(peer_id)
     }
 
@@ -1033,12 +1298,148 @@ impl TruongP2pService {
         if let Some(handle) = gc_task {
             let _ = handle.await;
         }
+        let catchup_task = self.catchup_task.lock().take();
+        if let Some(handle) = catchup_task {
+            let _ = handle.await;
+        }
         let handles = std::mem::take(&mut *self.topics.lock());
         for (_, h) in handles {
             h.leave();
         }
         self.node.shutdown().await
     }
+}
+
+async fn sync_group_and_shards_with_peer(
+    node: &P2pNode,
+    identity: &LocalIdentity,
+    state: &StateStore,
+    events: &broadcast::Sender<DaemonEvent>,
+    group_id: &GroupId,
+    peer_addr: EndpointAddr,
+) -> Result<usize, NetP2pError> {
+    if state.group_doc(group_id)?.is_none() {
+        return Ok(0);
+    }
+    let summary = sync_group_snapshot_with_peer(
+        node.endpoint(),
+        peer_addr.clone(),
+        identity,
+        state,
+        group_id,
+    )
+    .await?;
+    if state.group_doc(group_id)?.is_none() {
+        return Ok(0);
+    }
+    let _ = events.send(DaemonEvent::GroupUpdated(summary));
+
+    let mut shard_keys: BTreeMap<String, ShardKey> = BTreeMap::new();
+    for sk in state.list_group_shards(group_id)? {
+        shard_keys.insert(sk.storage_key(), sk);
+    }
+    let current_ym = year_month_from_timestamp_ms(now_ms());
+    for ch in state.list_channels(group_id)? {
+        if let Ok(sk) = ShardKey::new(group_id.clone(), ch.id, &current_ym) {
+            shard_keys.entry(sk.storage_key()).or_insert(sk);
+        }
+    }
+
+    let mut newly_synced = 0usize;
+    for shard in shard_keys.into_values() {
+        if state.group_doc(group_id)?.is_none() {
+            return Ok(newly_synced);
+        }
+        // Snapshot prior message states before applying the remote shard delta so we never
+        // falsely emit MessageReceived for history > 1000 rows and we DO emit MessageEdited /
+        // MessageDeleted for offline updates.
+        let mut prior_states: BTreeMap<MessageId, (Option<u64>, bool, String)> = BTreeMap::new();
+        let mut cursor = None;
+        let mut prior_truncated = false;
+        let mut oldest_prior_ts = u64::MAX;
+        loop {
+            let Ok((page, has_more)) =
+                state.get_messages(&shard.group_id, &shard.channel_id, cursor, 500)
+            else {
+                break;
+            };
+            if page.is_empty() {
+                break;
+            }
+            if let Some(first) = page.first() {
+                cursor = Some(first.timestamp_ms);
+                oldest_prior_ts = oldest_prior_ts.min(first.timestamp_ms);
+            }
+            for m in page {
+                prior_states.insert(m.id, (m.edited_at_ms, m.deleted, m.content));
+            }
+            if !has_more {
+                break;
+            }
+            if prior_states.len() >= 10_000 {
+                prior_truncated = true;
+                break;
+            }
+        }
+        match sync_shard_with_peer_messages(
+            node.endpoint(),
+            peer_addr.clone(),
+            identity,
+            state,
+            shard,
+        )
+        .await
+        {
+            Ok(msgs) => {
+                for msg in msgs {
+                    match prior_states.get(&msg.id) {
+                        None => {
+                            // Never emit false MessageReceived for history older than the
+                            // 10,000-row pre-sync snapshot window, while still delivering
+                            // genuinely newer messages arrived after oldest_prior_ts.
+                            if prior_truncated && msg.timestamp_ms <= oldest_prior_ts {
+                                continue;
+                            }
+                            newly_synced += 1;
+                            if msg.deleted {
+                                let _ = events.send(DaemonEvent::MessageDeleted {
+                                    group_id: msg.group_id,
+                                    channel_id: msg.channel_id,
+                                    message_id: msg.id,
+                                });
+                            } else if msg.edited_at_ms.is_some() {
+                                let _ = events.send(DaemonEvent::MessageEdited(msg));
+                            } else {
+                                let _ = events.send(DaemonEvent::MessageReceived(msg));
+                            }
+                        }
+                        Some((old_edit, old_del, old_content)) => {
+                            if !*old_del && msg.deleted {
+                                newly_synced += 1;
+                                let _ = events.send(DaemonEvent::MessageDeleted {
+                                    group_id: msg.group_id,
+                                    channel_id: msg.channel_id,
+                                    message_id: msg.id,
+                                });
+                            } else if *old_edit != msg.edited_at_ms || *old_content != msg.content {
+                                newly_synced += 1;
+                                let _ = events.send(DaemonEvent::MessageEdited(msg));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::debug!(group = %group_id, error = %err, "shard anti-entropy sync skipped");
+            }
+        }
+    }
+
+    if state.group_doc(group_id)?.is_some() {
+        let record = endpoint_addr_to_known_peer(group_id.clone(), &peer_addr, now_ms());
+        let _ = state.db().upsert_known_peer(&record);
+    }
+    Ok(newly_synced)
 }
 
 fn spawn_maintenance_task(
@@ -1086,6 +1487,6 @@ async fn run_maintenance_sweep(
             .await?;
         evicted_total += evicted.len();
     }
-    state.maintenance_checkpoint()?;
+    state.maintenance_checkpoint_with_truncate(true)?;
     Ok(evicted_total)
 }

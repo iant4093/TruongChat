@@ -785,9 +785,16 @@ impl ChannelShardDoc {
         local_peer: Option<&PeerId>,
         compressed: &[u8],
     ) -> Result<Self, StateCrdtError> {
-        let mut decoder = GzDecoder::new(compressed);
+        /// Safety cap when decompressing a frozen `.archive.gz` shallow snapshot (256 MiB).
+        const MAX_DECOMPRESSED_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+        let mut decoder = GzDecoder::new(compressed).take(MAX_DECOMPRESSED_ARCHIVE_BYTES + 1);
         let mut raw = Vec::new();
         decoder.read_to_end(&mut raw)?;
+        if (raw.len() as u64) > MAX_DECOMPRESSED_ARCHIVE_BYTES {
+            return Err(StateCrdtError::Codec(
+                "decompressed archived shard snapshot exceeds safety cap".into(),
+            ));
+        }
         let me = Self::new(shard, local_peer);
         if !raw.is_empty() {
             me.doc.import(&raw).map_err(crdt_err)?;

@@ -8,7 +8,7 @@ export type ChatContextMenuEntry =
       icon?: React.ReactNode;
       danger?: boolean;
       disabled?: boolean;
-      onSelect: () => void | Promise<void>;
+      onSelect: (event?: { shiftKey: boolean }) => void | Promise<void>;
     }
   | { type: 'separator' };
 
@@ -112,10 +112,11 @@ export const ChatContextMenu: React.FC<{
               .filter(Boolean)
               .join(' ')}
             onMouseEnter={() => setHighlight(entry.disabled ? -1 : idx)}
-            onClick={() => {
+            onClick={(e) => {
               if (entry.disabled) return;
+              const shiftKey = e.shiftKey;
               onClose();
-              void entry.onSelect();
+              void entry.onSelect({ shiftKey });
             }}
           >
             <span className="context-menu-label">

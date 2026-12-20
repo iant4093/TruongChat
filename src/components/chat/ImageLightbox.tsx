@@ -9,7 +9,10 @@ export const ImageLightbox: React.FC<{
   onDownload?: () => void;
   onClose: () => void;
 }> = ({ src, filename, onDownload, onClose }) => {
-  const safeSrc = isSafeRasterMediaUrl(src) ? src : null;
+  const isSvg =
+    Boolean(filename && /\.svgz?$/i.test(filename.trim())) ||
+    Boolean(src && /\.svgz?(?:[?#]|$)/i.test(src.trim()));
+  const safeSrc = !isSvg && isSafeRasterMediaUrl(src) ? src : null;
 
   useEffect(() => {
     if (!safeSrc) return;

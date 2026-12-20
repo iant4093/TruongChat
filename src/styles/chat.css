@@ -3387,7 +3387,7 @@
   display: inline-flex;
   flex-direction: column;
   gap: 4px;
-  max-width: 340px;
+  max-width: 360px;
 }
 
 .chat-image-preview-btn {
@@ -3402,11 +3402,41 @@
 
 .chat-image-preview-img {
   display: block;
-  max-width: 340px;
-  max-height: 240px;
+  max-width: 360px;
+  max-height: 260px;
   width: auto;
   height: auto;
   object-fit: contain;
+}
+
+.chat-media-attachment {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 360px;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-card);
+}
+
+.chat-media-attachment.is-audio {
+  min-width: 260px;
+}
+
+.chat-video-preview {
+  display: block;
+  width: 100%;
+  max-width: 344px;
+  max-height: 220px;
+  border-radius: 6px;
+  background: #000;
+}
+
+.chat-audio-preview {
+  display: block;
+  width: 100%;
+  height: 32px;
 }
 
 .chat-image-attachment-caption {
@@ -3490,4 +3520,226 @@
 
 .chat-member-row {
   border: 0;
+}
+
+/* ==========================================================================
+ * Cycle 1 UX Edge-Case & Everyday Polish Styles
+ * ========================================================================== */
+
+/* Confirmation Dialog */
+.chat-confirm-backdrop {
+  z-index: 120;
+}
+
+.chat-confirm-modal {
+  width: min(400px, calc(100vw - 32px));
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 20px;
+}
+
+.chat-confirm-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.chat-confirm-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.chat-confirm-description {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.chat-confirm-hint {
+  margin: 0;
+  font-size: 11px;
+  opacity: 0.78;
+}
+
+.chat-confirm-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.button-danger {
+  background: var(--danger-text);
+  border-color: var(--danger-text);
+  color: #fff;
+}
+
+.button-danger:hover {
+  filter: brightness(0.92);
+}
+
+/* Failed-Send Inline Recovery Banner */
+.chat-send-error-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--danger-text);
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  font-size: 12px;
+}
+
+.chat-send-error-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Muted Channel Styling */
+.chat-channel-item.is-muted {
+  opacity: 0.56;
+}
+
+.chat-channel-item.is-muted:hover,
+.chat-channel-item.is-muted.is-active {
+  opacity: 0.9;
+}
+
+.chat-channel-muted-icon {
+  margin-left: auto;
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+/* Calm Silent Reconnect Pill */
+.chat-reconnect-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+/* Minimal Dark Startup Skeleton */
+.chat-startup-skeleton {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  padding: 28px 22px;
+}
+
+.chat-skeleton-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.chat-skeleton-avatar {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: var(--n-22, #222);
+  flex-shrink: 0;
+}
+
+.chat-skeleton-lines {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 3px;
+}
+
+.chat-skeleton-line {
+  height: 11px;
+  border-radius: 6px;
+  background: var(--n-22, #222);
+}
+
+.chat-channel-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 12px;
+}
+
+@keyframes chat-skeleton-pulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 0.9; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .chat-skeleton-avatar,
+  .chat-skeleton-line {
+    animation: chat-skeleton-pulse 1.6s ease-in-out infinite;
+  }
+}
+
+/* Live Mic Test Meter in Voice & Video Settings */
+.chat-mic-test-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.chat-mic-test-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.chat-mic-meter-track {
+  flex: 1;
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--n-24, #242424);
+  border: 1px solid var(--border-subtle);
+}
+
+.chat-mic-meter-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--ok, #3ba55d);
+  transition: width 60ms linear;
+}
+
+.chat-mic-test-hint {
+  font-size: 11px;
+}
+
+/* Narrow-window responsive polish */
+@media (max-width: 960px) {
+  .chat-titlebar-topic,
+  .chat-breadcrumb-divider {
+    display: none;
+  }
+  .chat-workspace-grid {
+    --chat-group-rail-width: 56px;
+  }
+  .chat-image-attachment,
+  .chat-image-preview-img,
+  .chat-media-attachment,
+  .chat-video-preview {
+    max-width: 100%;
+  }
+}
+
+@media (max-width: 720px) {
+  .chat-search-form {
+    width: 120px;
+  }
 }

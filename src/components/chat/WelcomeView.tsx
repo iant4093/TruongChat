@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowRight, Check, MessageSquarePlus, UserPlus } from 'lucide-react';
 import { INVITE_TICKET_PREFIX } from '../../types/ipc';
+import { extractInviteTicket } from '../../lib/inviteUtils';
 import { useChatStore } from '../../store/useChatStore';
 import { toast } from '../../store/feedback';
 
@@ -64,18 +65,22 @@ export const WelcomeView: React.FC = () => {
 
   const handleJoinGroup = async (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmed = inviteCode.trim();
-    if (!trimmed) {
+    const raw = inviteCode.trim();
+    if (!raw) {
       setJoinError('Paste an invite code from your friend.');
       return;
     }
-    if (!trimmed.startsWith(INVITE_TICKET_PREFIX) || trimmed.length <= INVITE_TICKET_PREFIX.length + 6) {
+    const extracted = extractInviteTicket(raw);
+    if (!extracted) {
       setJoinError(`That doesn't look like a valid invite code (it starts with ${INVITE_TICKET_PREFIX}).`);
       return;
     }
+    if (extracted !== inviteCode) {
+      setInviteCode(extracted);
+    }
     setJoinError(null);
     setJoining(true);
-    const res = await joinGroupByTicket(trimmed);
+    const res = await joinGroupByTicket(extracted);
     setJoining(false);
     if (!res.ok) {
       setJoinError(res.error ?? 'That invite code may be expired or invalid.');
@@ -209,6 +214,15 @@ export const WelcomeView: React.FC = () => {
                 aria-label="Invite code"
                 placeholder={`${INVITE_TICKET_PREFIX}...`}
                 value={inviteCode}
+                onPaste={(e) => {
+                  const pasted = e.clipboardData?.getData('text') ?? '';
+                  const extracted = extractInviteTicket(pasted);
+                  if (extracted) {
+                    e.preventDefault();
+                    setInviteCode(extracted);
+                    setJoinError(null);
+                  }
+                }}
                 onChange={(e) => {
                   setInviteCode(e.target.value);
                   setJoinError(null);

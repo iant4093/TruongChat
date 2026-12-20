@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getVersion } from '@tauri-apps/api/app';
 import {
   AlertTriangle,
@@ -163,6 +163,37 @@ export const SettingsModal: React.FC<{
   const [pairCodeInput, setPairCodeInput] = useState('');
   const [pairDeviceName, setPairDeviceName] = useState('');
 
+  const [micTesting, setMicTesting] = useState(false);
+  const [micStarting, setMicStarting] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
+  const [micTestError, setMicTestError] = useState<string | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const micAudioCtxRef = useRef<AudioContext | null>(null);
+  const micRafRef = useRef<number | null>(null);
+  const micRequestIdRef = useRef(0);
+
+  const stopMicTest = useCallback(() => {
+    // Invalidate any in-flight getUserMedia request so resolved tracks stop immediately.
+    micRequestIdRef.current += 1;
+    if (micRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(micRafRef.current);
+      micRafRef.current = null;
+    }
+    if (micStreamRef.current) {
+      for (const track of micStreamRef.current.getTracks()) {
+        track.stop();
+      }
+      micStreamRef.current = null;
+    }
+    if (micAudioCtxRef.current) {
+      void micAudioCtxRef.current.close().catch(() => {});
+      micAudioCtxRef.current = null;
+    }
+    setMicStarting(false);
+    setMicTesting(false);
+    setMicLevel(0);
+  }, []);
+
   const settingsTab = useChatStore((s) => s.settingsTab);
   const setSettingsTab = useChatStore((s) => s.setSettingsTab);
   const updateProfile = useChatStore((s) => s.updateProfile);
@@ -251,6 +282,83 @@ export const SettingsModal: React.FC<{
       void loadStorageQuota(grp.id);
     }
   }, [open, settingsTab, groups, loadStorageQuota]);
+
+  // Immediately stop mic test stream whenever modal closes, user leaves Voice tab, or component unmounts.
+  useEffect(() => {
+    if (!open || settingsTab !== 'voice') {
+      stopMicTest();
+    }
+  }, [open, settingsTab, stopMicTest]);
+
+  useEffect(() => () => stopMicTest(), [stopMicTest]);
+
+  const toggleMicTest = async () => {
+    if (micTesting || micStarting) {
+      stopMicTest();
+      return;
+    }
+    setMicTestError(null);
+    const getUserMedia = navigator.mediaDevices?.getUserMedia?.bind(navigator.mediaDevices);
+    const AudioCtx =
+      typeof window !== 'undefined'
+        ? (window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext)
+        : undefined;
+    if (!getUserMedia || !AudioCtx) {
+      setMicTestError('Mic preview is unavailable in this environment.');
+      return;
+    }
+    const reqId = ++micRequestIdRef.current;
+    setMicStarting(true);
+    try {
+      const stream = await getUserMedia({ audio: true });
+      // Guard against modal close, tab switch, unmount, or cancel while permission dialog was open.
+      if (reqId !== micRequestIdRef.current) {
+        for (const track of stream.getTracks()) {
+          track.stop();
+        }
+        return;
+      }
+      micStreamRef.current = stream;
+      const ctx = new AudioCtx();
+      if (reqId !== micRequestIdRef.current) {
+        for (const track of stream.getTracks()) {
+          track.stop();
+        }
+        micStreamRef.current = null;
+        void ctx.close().catch(() => {});
+        return;
+      }
+      micAudioCtxRef.current = ctx;
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+      const samples = new Uint8Array(analyser.fftSize);
+      setMicStarting(false);
+      setMicTesting(true);
+      const tick = () => {
+        if (reqId !== micRequestIdRef.current || !micStreamRef.current) return;
+        analyser.getByteTimeDomainData(samples);
+        let sumSq = 0;
+        for (let i = 0; i < samples.length; i += 1) {
+          const norm = (samples[i] - 128) / 128;
+          sumSq += norm * norm;
+        }
+        const rms = Math.sqrt(sumSq / samples.length);
+        const pct = Math.min(100, Math.round(rms * 320));
+        setMicLevel(pct);
+        if (typeof requestAnimationFrame === 'function') {
+          micRafRef.current = requestAnimationFrame(tick);
+        }
+      };
+      tick();
+    } catch {
+      if (reqId === micRequestIdRef.current) {
+        stopMicTest();
+        setMicTestError('Microphone permission denied or unavailable.');
+      }
+    }
+  };
 
   useEffect(() => {
     if (!recordingPtt) return;
@@ -767,6 +875,38 @@ export const SettingsModal: React.FC<{
                     onChange={(input_device_id) => patchVoice({ input_device_id })}
                   />
                 </label>
+
+                <div className="chat-mic-test-wrap">
+                  <div className="chat-mic-test-row">
+                    <button
+                      type="button"
+                      className={`button${micTesting ? ' button-primary' : ''}`}
+                      aria-pressed={micTesting || micStarting}
+                      onClick={() => void toggleMicTest()}
+                    >
+                      <Mic size={13} />
+                      <span>{micTesting ? 'Stop Test' : micStarting ? 'Cancel' : 'Test Mic'}</span>
+                    </button>
+                    <div
+                      className="chat-mic-meter-track"
+                      role="meter"
+                      aria-label="Microphone level"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={micLevel}
+                    >
+                      <div
+                        className="chat-mic-meter-fill"
+                        style={{ width: `${micTesting ? micLevel : 0}%` }}
+                      />
+                    </div>
+                  </div>
+                  {micTestError && (
+                    <span className="muted chat-mic-test-hint" role="status">
+                      {micTestError}
+                    </span>
+                  )}
+                </div>
 
                 <label className="settings-field">
                   <span>Speakers / Headphones</span>

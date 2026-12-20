@@ -85,6 +85,131 @@ export interface StoragePrefs {
 
 const DEFAULT_QUOTA_MB = 2048;
 
+const DRAFTS_STORAGE_KEY = 'truongchat.drafts.v1';
+const MUTED_CHANNELS_STORAGE_KEY = 'truongchat.mutedChannels.v1';
+const DRAFT_PERSIST_DEBOUNCE_MS = 250;
+const MAX_STORED_DRAFTS = 50;
+const MAX_DRAFT_CHARS = 8_000;
+const MAX_TOTAL_DRAFT_CHARS = 64_000;
+
+let draftPersistTimerId: ReturnType<typeof setTimeout> | null = null;
+let pendingDraftsSnapshot: Record<string, string> | null = null;
+let draftFlushListenersAttached = false;
+
+function boundDraftsMap(drafts: Record<string, string>): Record<string, string> {
+  const entries = Object.entries(drafts)
+    .filter(([, v]) => typeof v === 'string' && v.length > 0)
+    .map(([k, v]) => [k, v.length > MAX_DRAFT_CHARS ? v.slice(0, MAX_DRAFT_CHARS) : v] as const);
+  const capped =
+    entries.length > MAX_STORED_DRAFTS ? entries.slice(-MAX_STORED_DRAFTS) : entries;
+  const kept: Array<readonly [string, string]> = [];
+  let total = 0;
+  for (let i = capped.length - 1; i >= 0; i -= 1) {
+    const [k, v] = capped[i];
+    const cost = k.length + v.length + 8;
+    if (total + cost > MAX_TOTAL_DRAFT_CHARS && kept.length > 0) break;
+    kept.push([k, v]);
+    total += cost;
+  }
+  kept.reverse();
+  const out: Record<string, string> = {};
+  for (const [k, v] of kept) {
+    out[k] = v;
+  }
+  return out;
+}
+
+function flushPendingDrafts(): void {
+  if (draftPersistTimerId !== null) {
+    clearTimeout(draftPersistTimerId);
+    draftPersistTimerId = null;
+  }
+  if (pendingDraftsSnapshot !== null) {
+    saveJsonToStorage(DRAFTS_STORAGE_KEY, boundDraftsMap(pendingDraftsSnapshot));
+    pendingDraftsSnapshot = null;
+  }
+}
+
+function ensureDraftFlushListeners(): void {
+  if (draftFlushListenersAttached || typeof window === 'undefined') return;
+  draftFlushListenersAttached = true;
+  window.addEventListener('beforeunload', flushPendingDrafts);
+  window.addEventListener('pagehide', flushPendingDrafts);
+}
+
+function scheduleDraftPersist(drafts: Record<string, string>): void {
+  ensureDraftFlushListeners();
+  pendingDraftsSnapshot = drafts;
+  if (draftPersistTimerId !== null) {
+    clearTimeout(draftPersistTimerId);
+  }
+  draftPersistTimerId = setTimeout(() => {
+    draftPersistTimerId = null;
+    if (pendingDraftsSnapshot !== null) {
+      saveJsonToStorage(DRAFTS_STORAGE_KEY, boundDraftsMap(pendingDraftsSnapshot));
+      pendingDraftsSnapshot = null;
+    }
+  }, DRAFT_PERSIST_DEBOUNCE_MS);
+}
+
+function persistDraftsImmediately(drafts: Record<string, string>): void {
+  if (draftPersistTimerId !== null) {
+    clearTimeout(draftPersistTimerId);
+    draftPersistTimerId = null;
+  }
+  pendingDraftsSnapshot = null;
+  saveJsonToStorage(DRAFTS_STORAGE_KEY, boundDraftsMap(drafts));
+}
+
+function loadStringMapFromStorage(key: string): Record<string, string> {
+  if (typeof localStorage === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === 'string' && v.length > 0) out[k] = v;
+    }
+    return key === DRAFTS_STORAGE_KEY ? boundDraftsMap(out) : out;
+  } catch {
+    return {};
+  }
+}
+
+function loadBoolMapFromStorage(key: string): Record<string, boolean> {
+  if (typeof localStorage === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v === true) out[k] = true;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveJsonToStorage(key: string, value: unknown): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Ignore storage quota or privacy-mode errors.
+  }
+}
+
+export interface SendErrorRecord {
+  content: string;
+  linkPreview: LinkPreview | null;
+  error: string;
+}
+
 export const MAX_INACTIVE_CHANNEL_MESSAGES = 150;
 export const MAX_TOTAL_CACHED_MESSAGES = 1500;
 export const MESSAGE_PAGE_LIMIT = 50;
@@ -233,6 +358,7 @@ function hasPendingCoalescedEvents(): boolean {
 interface ChatStore {
   initialized: boolean;
   ready: boolean;
+  daemonConnected: boolean;
   status: DaemonStatus | null;
   identity: LocalIdentitySummary | null;
   groups: GroupSummary[];
@@ -245,6 +371,9 @@ interface ChatStore {
   channelAccessOrder: ChannelId[];
   unreadByChannel: Record<ChannelId, number>;
   lastReadMessageIdByChannel: Record<ChannelId, MessageId | null>;
+  draftByChannel: Record<ChannelId, string>;
+  mutedChannelIds: Record<ChannelId, boolean>;
+  sendErrorByChannel: Record<ChannelId, SendErrorRecord>;
   attachmentPreviewUrls: Record<string, string>;
   voiceByGroup: Record<GroupId, VoicePresenceSnapshot[]>;
   metricsByGroup: Record<GroupId, PeerNetworkMetrics[]>;
@@ -310,6 +439,10 @@ interface ChatStore {
   selectChannel: (channelId: ChannelId) => Promise<void>;
   selectGroupAndChannel: (groupId: GroupId, channelId: ChannelId) => Promise<void>;
   markChannelRead: (channelId: ChannelId) => void;
+  setChannelDraft: (channelId: ChannelId, draft: string) => void;
+  toggleMuteChannel: (channelId: ChannelId) => void;
+  clearSendError: (channelId: ChannelId) => void;
+  setDaemonConnected: (connected: boolean) => void;
   setStageMode: (mode: StageMode) => void;
   toggleInspector: () => void;
   setInspectorTab: (tab: InspectorTab) => void;
@@ -373,7 +506,10 @@ interface ChatStore {
   kickMember: (groupId: GroupId, targetPeer: PeerId, reason: string | null) => Promise<void>;
   addCustomEmote: (groupId: GroupId, name: string) => Promise<void>;
 
-  sendMessage: (content: string, linkPreview?: LinkPreview | null) => Promise<void>;
+  sendMessage: (
+    content: string,
+    linkPreview?: LinkPreview | null,
+  ) => Promise<{ ok: boolean; error?: string }>;
   editMessage: (messageId: MessageId, newContent: string) => Promise<void>;
   deleteMessage: (messageId: MessageId) => Promise<void>;
   toggleReaction: (messageId: MessageId, emoji: string, emoteId?: string | null) => Promise<void>;
@@ -457,6 +593,7 @@ function syntheticBlobHash(seed: string): string {
 export const useChatStore = create<ChatStore>((set, get) => ({
   initialized: false,
   ready: false,
+  daemonConnected: true,
   status: null,
   identity: null,
   groups: [],
@@ -469,6 +606,9 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   channelAccessOrder: [],
   unreadByChannel: {},
   lastReadMessageIdByChannel: {},
+  draftByChannel: loadStringMapFromStorage(DRAFTS_STORAGE_KEY),
+  mutedChannelIds: loadBoolMapFromStorage(MUTED_CHANNELS_STORAGE_KEY),
+  sendErrorByChannel: {},
   attachmentPreviewUrls: {},
   voiceByGroup: {},
   metricsByGroup: DEMO_PEER_METRICS,
@@ -566,8 +706,9 @@ export const useChatStore = create<ChatStore>((set, get) => ({
 
     const identity = hasVariant(identityRes, 'Identity') ? identityRes.Identity : null;
     const groups = hasVariant(groupsRes, 'Groups') ? groupsRes.Groups : [];
+    const daemonConnected = status ? status.running !== false : identityRes !== null || groupsRes !== null;
 
-    set({ status, identity, groups, ready: true });
+    set({ status, identity, groups, ready: true, daemonConnected });
 
     const firstGroup = groups[0];
     if (firstGroup) {
@@ -576,6 +717,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   },
 
   dispose: () => {
+    flushPendingDrafts();
     resetCoalesceBuffers();
     const fn = get().unlistenEvents;
     if (fn) fn();
@@ -653,7 +795,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
             }
             nextMessages[cid] = [...current, ...additions];
 
-            if (cid !== s.activeChannelId) {
+            if (cid !== s.activeChannelId && !s.mutedChannelIds[cid]) {
               if (!unreadChanged) {
                 nextUnread = { ...s.unreadByChannel };
                 unreadChanged = true;
@@ -771,7 +913,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       }
     };
     if ('StatusChanged' in event) {
-      set({ status: event.StatusChanged });
+      set({ status: event.StatusChanged, daemonConnected: event.StatusChanged.running !== false });
       return;
     }
     if ('GroupUpdated' in event) {
@@ -811,12 +953,52 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     }
     if ('ChannelRemoved' in event) {
       const { group_id, channel_id } = event.ChannelRemoved;
-      set((s) => ({
-        channelsByGroup: {
-          ...s.channelsByGroup,
-          [group_id]: (s.channelsByGroup[group_id] ?? []).filter((c) => c.id !== channel_id),
-        },
-      }));
+      let fallbackToSelect: string | null = null;
+      set((s) => {
+        const remaining = (s.channelsByGroup[group_id] ?? []).filter((c) => c.id !== channel_id);
+        const wasActive = s.activeGroupId === group_id && s.activeChannelId === channel_id;
+        const nextDrafts = { ...s.draftByChannel };
+        const nextMuted = { ...s.mutedChannelIds };
+        const nextErrors = { ...s.sendErrorByChannel };
+        const hadDraft = channel_id in nextDrafts;
+        const hadMuted = channel_id in nextMuted;
+        delete nextDrafts[channel_id];
+        delete nextMuted[channel_id];
+        delete nextErrors[channel_id];
+        if (hadDraft) persistDraftsImmediately(nextDrafts);
+        if (hadMuted) saveJsonToStorage(MUTED_CHANNELS_STORAGE_KEY, nextMuted);
+        if (!wasActive) {
+          return {
+            channelsByGroup: {
+              ...s.channelsByGroup,
+              [group_id]: remaining,
+            },
+            draftByChannel: nextDrafts,
+            mutedChannelIds: nextMuted,
+            sendErrorByChannel: nextErrors,
+          };
+        }
+        const fallback = remaining.find((c) => c.kind === 'Text') ?? remaining[0] ?? null;
+        if (fallback && fallback.kind === 'Text') {
+          fallbackToSelect = fallback.id;
+        }
+        return {
+          channelsByGroup: {
+            ...s.channelsByGroup,
+            [group_id]: remaining,
+          },
+          draftByChannel: nextDrafts,
+          mutedChannelIds: nextMuted,
+          sendErrorByChannel: nextErrors,
+          activeChannelId: fallback?.id ?? null,
+          stageMode: fallback?.kind === 'Voice' ? 'voice' : 'text',
+          replyToMessage: null,
+          editingMessageId: null,
+        };
+      });
+      if (fallbackToSelect) {
+        void get().selectChannel(fallbackToSelect);
+      }
       return;
     }
     if ('MemberUpdated' in event) {
@@ -1002,6 +1184,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   },
 
   selectGroup: async (groupId) => {
+    flushPendingDrafts();
     set({
       activeGroupId: groupId,
       replyToMessage: null,
@@ -1038,6 +1221,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   },
 
   selectChannel: async (channelId) => {
+    flushPendingDrafts();
     const groupId = get().activeGroupId;
     if (!groupId) return;
     if (pendingMessagesByChannel.size > 0) get().flushPendingEvents();
@@ -1141,6 +1325,45 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         lastReadMessageIdByChannel: { ...s.lastReadMessageIdByChannel, [channelId]: null },
       };
     }),
+
+  setChannelDraft: (channelId, draft) =>
+    set((s) => {
+      const bounded = draft.length > MAX_DRAFT_CHARS ? draft.slice(0, MAX_DRAFT_CHARS) : draft;
+      const prev = s.draftByChannel[channelId] ?? '';
+      if (prev === bounded) return s;
+      const next = { ...s.draftByChannel };
+      if (bounded.length === 0) {
+        delete next[channelId];
+      } else {
+        delete next[channelId];
+        next[channelId] = bounded;
+      }
+      scheduleDraftPersist(next);
+      return { draftByChannel: next };
+    }),
+
+  toggleMuteChannel: (channelId) =>
+    set((s) => {
+      const next = { ...s.mutedChannelIds };
+      if (next[channelId]) {
+        delete next[channelId];
+      } else {
+        next[channelId] = true;
+      }
+      saveJsonToStorage(MUTED_CHANNELS_STORAGE_KEY, next);
+      return { mutedChannelIds: next };
+    }),
+
+  clearSendError: (channelId) =>
+    set((s) => {
+      if (!(channelId in s.sendErrorByChannel)) return s;
+      const next = { ...s.sendErrorByChannel };
+      delete next[channelId];
+      return { sendErrorByChannel: next };
+    }),
+
+  setDaemonConnected: (connected) =>
+    set((s) => (s.daemonConnected === connected ? s : { daemonConnected: connected })),
 
   setStageMode: (mode) => set({ stageMode: mode }),
   toggleInspector: () => set((s) => ({ inspectorOpen: !s.inspectorOpen })),
@@ -1414,13 +1637,47 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     if (get().joinedVoiceGroupId === groupId) {
       await get().leaveVoice();
     }
+    const removedChannelIds = new Set((get().channelsByGroup[groupId] ?? []).map((c) => c.id));
     await daemonRequest({ LeaveGroup: { group_id: groupId } }).catch(() => null);
     const remaining = get().groups.filter((g) => g.id !== groupId);
     const wasActive = get().activeGroupId === groupId;
-    set({
-      groups: remaining,
-      activeGroupId: wasActive ? (remaining[0]?.id ?? null) : get().activeGroupId,
-      activeChannelId: wasActive ? null : get().activeChannelId,
+    set((s) => {
+      const nextDrafts = { ...s.draftByChannel };
+      const nextMuted = { ...s.mutedChannelIds };
+      const nextErrors = { ...s.sendErrorByChannel };
+      let draftsChanged = false;
+      let mutedChanged = false;
+      for (const cid of removedChannelIds) {
+        if (cid in nextDrafts) {
+          delete nextDrafts[cid];
+          draftsChanged = true;
+        }
+        if (cid in nextMuted) {
+          delete nextMuted[cid];
+          mutedChanged = true;
+        }
+        delete nextErrors[cid];
+      }
+      if (draftsChanged) persistDraftsImmediately(nextDrafts);
+      else flushPendingDrafts();
+      if (mutedChanged) saveJsonToStorage(MUTED_CHANNELS_STORAGE_KEY, nextMuted);
+      return {
+        groups: remaining,
+        draftByChannel: nextDrafts,
+        mutedChannelIds: nextMuted,
+        sendErrorByChannel: nextErrors,
+        activeGroupId: wasActive ? (remaining[0]?.id ?? null) : s.activeGroupId,
+        activeChannelId: wasActive ? null : s.activeChannelId,
+        ...(wasActive
+          ? {
+              stageMode: 'text' as StageMode,
+              replyToMessage: null,
+              editingMessageId: null,
+              searchOpen: false,
+              searchResults: [],
+            }
+          : {}),
+      };
     });
     if (wasActive && remaining[0]) {
       await get().selectGroup(remaining[0].id);
@@ -1472,12 +1729,45 @@ export const useChatStore = create<ChatStore>((set, get) => ({
 
   deleteChannel: async (groupId, channelId) => {
     await daemonRequest({ DeleteChannel: { group_id: groupId, channel_id: channelId } });
-    set((s) => ({
-      channelsByGroup: {
-        ...s.channelsByGroup,
-        [groupId]: (s.channelsByGroup[groupId] ?? []).filter((c) => c.id !== channelId),
-      },
-    }));
+    const remaining = (get().channelsByGroup[groupId] ?? []).filter((c) => c.id !== channelId);
+    const wasActive = get().activeGroupId === groupId && get().activeChannelId === channelId;
+    const fallback = wasActive
+      ? (remaining.find((c) => c.kind === 'Text') ?? remaining[0] ?? null)
+      : null;
+
+    set((s) => {
+      const nextDrafts = { ...s.draftByChannel };
+      const nextMuted = { ...s.mutedChannelIds };
+      const nextErrors = { ...s.sendErrorByChannel };
+      const hadDraft = channelId in nextDrafts;
+      const hadMuted = channelId in nextMuted;
+      delete nextDrafts[channelId];
+      delete nextMuted[channelId];
+      delete nextErrors[channelId];
+      if (hadDraft) persistDraftsImmediately(nextDrafts);
+      if (hadMuted) saveJsonToStorage(MUTED_CHANNELS_STORAGE_KEY, nextMuted);
+      return {
+        channelsByGroup: {
+          ...s.channelsByGroup,
+          [groupId]: remaining,
+        },
+        draftByChannel: nextDrafts,
+        mutedChannelIds: nextMuted,
+        sendErrorByChannel: nextErrors,
+        ...(wasActive
+          ? {
+              activeChannelId: fallback?.id ?? null,
+              stageMode: fallback?.kind === 'Voice' ? 'voice' : 'text',
+              replyToMessage: null,
+              editingMessageId: null,
+            }
+          : {}),
+      };
+    });
+
+    if (wasActive && fallback && fallback.kind === 'Text') {
+      await get().selectChannel(fallback.id);
+    }
   },
 
   setMemberRole: async (groupId, targetPeer, role) => {
@@ -1526,32 +1816,76 @@ export const useChatStore = create<ChatStore>((set, get) => ({
 
   sendMessage: async (content, linkPreview = null) => {
     const { activeGroupId, activeChannelId, replyToMessage, pendingAttachments } = get();
-    if (!activeGroupId || !activeChannelId) return;
+    if (!activeGroupId || !activeChannelId) {
+      return { ok: false, error: 'No active channel selected.' };
+    }
     const trimmed = content.trim();
-    if (!trimmed && pendingAttachments.length === 0) return;
+    if (!trimmed && pendingAttachments.length === 0) {
+      return { ok: false, error: 'Message is empty.' };
+    }
 
-    const res = await daemonRequest({
-      SendMessage: {
-        group_id: activeGroupId,
-        channel_id: activeChannelId,
-        content: trimmed,
-        reply_to: replyToMessage?.id ?? null,
-        attachments: pendingAttachments,
-        link_preview: linkPreview,
-      },
-    });
-
-    if (hasVariant(res, 'MessageSent')) {
-      const msg = res.MessageSent;
-      set((s) => {
-        const list = s.messagesByChannel[activeChannelId] ?? [];
-        const nextList = list.some((m) => m.id === msg.id) ? list : [...list, msg];
-        return {
-          messagesByChannel: { ...s.messagesByChannel, [activeChannelId]: nextList },
-          replyToMessage: null,
-          pendingAttachments: [],
-        };
+    try {
+      const res = await daemonRequest({
+        SendMessage: {
+          group_id: activeGroupId,
+          channel_id: activeChannelId,
+          content: trimmed,
+          reply_to: replyToMessage?.id ?? null,
+          attachments: pendingAttachments,
+          link_preview: linkPreview,
+        },
       });
+
+      if (hasVariant(res, 'MessageSent')) {
+        const msg = res.MessageSent;
+        set((s) => {
+          const list = s.messagesByChannel[activeChannelId] ?? [];
+          const nextList = list.some((m) => m.id === msg.id) ? list : [...list, msg];
+          const nextErrors = { ...s.sendErrorByChannel };
+          delete nextErrors[activeChannelId];
+          const nextDrafts = { ...s.draftByChannel };
+          delete nextDrafts[activeChannelId];
+          persistDraftsImmediately(nextDrafts);
+          return {
+            messagesByChannel: { ...s.messagesByChannel, [activeChannelId]: nextList },
+            replyToMessage: null,
+            pendingAttachments: [],
+            sendErrorByChannel: nextErrors,
+            draftByChannel: nextDrafts,
+            daemonConnected: true,
+          };
+        });
+        return { ok: true };
+      }
+
+      if (hasVariant(res, 'Error')) {
+        const errorMsg = res.Error.message || "Couldn't send message.";
+        set((s) => ({
+          sendErrorByChannel: {
+            ...s.sendErrorByChannel,
+            [activeChannelId]: { content, linkPreview, error: errorMsg },
+          },
+        }));
+        return { ok: false, error: errorMsg };
+      }
+
+      const fallbackError = "Couldn't send message.";
+      set((s) => ({
+        sendErrorByChannel: {
+          ...s.sendErrorByChannel,
+          [activeChannelId]: { content, linkPreview, error: fallbackError },
+        },
+      }));
+      return { ok: false, error: fallbackError };
+    } catch (err) {
+      const errorMsg = err instanceof Error ? err.message : "Couldn't send message.";
+      set((s) => ({
+        sendErrorByChannel: {
+          ...s.sendErrorByChannel,
+          [activeChannelId]: { content, linkPreview, error: errorMsg },
+        },
+      }));
+      return { ok: false, error: errorMsg };
     }
   },
 

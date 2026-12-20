@@ -13,6 +13,73 @@ import type { AttachmentMeta, BlobTransferProgress } from '../../types/ipc';
 import { formatBytes } from '../../lib/format';
 import { isSafeRasterMediaUrl } from './Avatar';
 
+function isSvgAttachment(att: AttachmentMeta): boolean {
+  const lower = att.filename.trim().toLowerCase();
+  return (
+    att.mime_type.toLowerCase() === 'image/svg+xml' ||
+    lower.endsWith('.svg') ||
+    lower.endsWith('.svgz')
+  );
+}
+
+/**
+ * Only allows safe local media URLs (blob:, loopback 127.0.0.1 HTTP(S), or asset://) for inline
+ * audio/video. Strictly rejects data:, javascript:, vbscript:, file://, remote HTTP(S), userinfo
+ * spoofing, and SVG/HTML payloads so rendering an attachment can never execute scripts or leak
+ * the user's IP over the open internet.
+ */
+export function isSafeLocalMediaUrl(url: string | null | undefined): url is string {
+  if (!url) return false;
+  const trimmed = url.trim();
+  if (/^(?:data|javascript|vbscript|file):/i.test(trimmed)) return false;
+  if (/\.svgz?(?:[?#]|$)/i.test(trimmed)) return false;
+  if (/^blob:/i.test(trimmed)) {
+    const inner = trimmed.slice(5);
+    if (/^(?:javascript|vbscript|data|file):/i.test(inner)) return false;
+    return true;
+  }
+  if (/^asset:\/\//i.test(trimmed)) return true;
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      parsed.hostname === '127.0.0.1' &&
+      !parsed.username &&
+      !parsed.password
+    ) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function isVideoAttachment(att: AttachmentMeta): boolean {
+  const mime = att.mime_type.toLowerCase();
+  const lower = att.filename.toLowerCase();
+  return (
+    mime === 'video/mp4' ||
+    mime === 'video/webm' ||
+    lower.endsWith('.mp4') ||
+    lower.endsWith('.webm')
+  );
+}
+
+function isAudioAttachment(att: AttachmentMeta): boolean {
+  const mime = att.mime_type.toLowerCase();
+  const lower = att.filename.toLowerCase();
+  return (
+    mime === 'audio/mpeg' ||
+    mime === 'audio/mp3' ||
+    mime === 'audio/wav' ||
+    mime === 'audio/ogg' ||
+    lower.endsWith('.mp3') ||
+    lower.endsWith('.wav') ||
+    lower.endsWith('.ogg')
+  );
+}
+
 function iconForMime(mime: string) {
   if (mime.startsWith('video/')) return <FileVideo size={18} />;
   if (mime.startsWith('image/')) return <FileImage size={18} />;
@@ -38,9 +105,14 @@ export const AttachmentCard: React.FC<{
   const isOffline = seeders === 0 || progress?.state === 'Unavailable';
   const isTransferring = progress?.state === 'Transferring';
   const isCompleted = progress?.state === 'Completed';
+  const isSvg = isSvgAttachment(attachment);
   const isRasterImage =
+    !isSvg &&
     /^image\/(?:png|jpeg|webp|gif|avif)$/i.test(attachment.mime_type) &&
     isSafeRasterMediaUrl(previewUrl);
+  const safeMediaUrl = !isSvg && isSafeLocalMediaUrl(previewUrl) ? previewUrl : null;
+  const showInlineVideo = safeMediaUrl !== null && isVideoAttachment(attachment);
+  const showInlineAudio = safeMediaUrl !== null && isAudioAttachment(attachment);
 
   const statusLabel = isCompleted
     ? 'Downloaded'
@@ -81,6 +153,68 @@ export const AttachmentCard: React.FC<{
             <Download size={13} />
           </button>
         </div>
+      </div>
+    );
+  }
+
+  if (showInlineVideo && safeMediaUrl) {
+    return (
+      <div className="chat-media-attachment">
+        <video
+          src={safeMediaUrl}
+          className="chat-video-preview"
+          controls
+          preload="metadata"
+          aria-label={`Video preview: ${attachment.filename}`}
+        />
+        <div className="chat-image-attachment-caption">
+          <span className="chat-attachment-name" title={attachment.filename}>
+            {attachment.filename}
+          </span>
+          <span className="muted tabular" style={{ fontSize: 11 }}>
+            {formatBytes(attachment.size_bytes)}
+          </span>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label={`Download ${attachment.filename}`}
+            title="Download"
+            onClick={() => onDownload(attachment.blob_hash, attachment.filename)}
+          >
+            <Download size={13} />
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (showInlineAudio && safeMediaUrl) {
+    return (
+      <div className="chat-media-attachment is-audio">
+        <div className="chat-image-attachment-caption">
+          <span className="chat-attachment-name" title={attachment.filename}>
+            {attachment.filename}
+          </span>
+          <span className="muted tabular" style={{ fontSize: 11 }}>
+            {formatBytes(attachment.size_bytes)}
+          </span>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label={`Download ${attachment.filename}`}
+            title="Download"
+            onClick={() => onDownload(attachment.blob_hash, attachment.filename)}
+          >
+            <Download size={13} />
+          </button>
+        </div>
+        <audio
+          src={safeMediaUrl}
+          className="chat-audio-preview"
+          controls
+          preload="metadata"
+          aria-label={`Audio preview: ${attachment.filename}`}
+        />
       </div>
     );
   }

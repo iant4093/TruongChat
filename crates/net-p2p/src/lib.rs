@@ -14,7 +14,10 @@ pub use blobs::{AuthorizedBlobsHandler, BlobManager, BlobStoreConfig, BlobTransf
 pub use gossip::{
     EphemeralCache, GroupGossipHandle, group_topic_id, process_incoming_gossip_frame,
 };
-pub use node::{P2pConfig, P2pNode, endpoint_id_to_peer_id, peer_id_to_endpoint_id};
+pub use node::{
+    P2pConfig, P2pNode, endpoint_addr_to_known_peer, endpoint_id_to_peer_id,
+    known_peer_to_bootstrap_peer, known_peer_to_endpoint_addr, peer_id_to_endpoint_id,
+};
 pub use service::{
     DEFAULT_BLOB_MAX_AGE_MS, DEFAULT_BLOB_QUOTA_BYTES_PER_GROUP, DEFAULT_GC_INTERVAL,
     MaintenanceConfig, TruongP2pService,
@@ -22,7 +25,7 @@ pub use service::{
 pub use sync::{
     SYNC_ALPN, SYNC_COMPRESS_THRESHOLD_BYTES, SyncProtocolHandler, SyncRpcRequest, SyncRpcResponse,
     decode_sync_payload, encode_sync_payload, join_via_bootstrap_peer, perform_version_handshake,
-    sync_shard_with_peer,
+    sync_group_snapshot_with_peer, sync_shard_with_peer, sync_shard_with_peer_messages,
 };
 
 use thiserror::Error;

@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { getDaemonStatus } from './lib/daemonClient';
 import { useAppStore } from './store/useAppStore';
 import { useChatStore } from './store/useChatStore';
 import { FeedbackHost } from './components/Feedback';
@@ -41,6 +42,8 @@ export const App: React.FC = () => {
   const setPage = useAppStore((s) => s.setPage);
 
   const ready = useChatStore((s) => s.ready);
+  const daemonConnected = useChatStore((s) => s.daemonConnected);
+  const setDaemonConnected = useChatStore((s) => s.setDaemonConnected);
   const groups = useChatStore((s) => s.groups);
   const bootstrap = useChatStore((s) => s.bootstrap);
   const activeChannelId = useChatStore((s) => s.activeChannelId);
@@ -55,6 +58,19 @@ export const App: React.FC = () => {
   const setPttActive = useChatStore((s) => s.setPttActive);
   const selectChannel = useChatStore((s) => s.selectChannel);
   const closeSearch = useChatStore((s) => s.closeSearch);
+  const wasNarrowRef = useRef(
+    typeof window !== 'undefined' ? window.innerWidth < 960 : false,
+  );
+  const highlightTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     void bootstrap();
@@ -67,6 +83,97 @@ export const App: React.FC = () => {
       document.documentElement.classList.add('tauri-frameless');
       document.body.classList.add('tauri-transparent');
     }
+  }, []);
+
+  // Auto-collapse right Members rail when window drops below 960px (user can toggle back open).
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (window.innerWidth < 960 && useChatStore.getState().inspectorOpen) {
+      useChatStore.setState({ inspectorOpen: false });
+    }
+    const onResize = () => {
+      const narrow = window.innerWidth < 960;
+      if (narrow && !wasNarrowRef.current && useChatStore.getState().inspectorOpen) {
+        useChatStore.setState({ inspectorOpen: false });
+      }
+      wasNarrowRef.current = narrow;
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  // Silently retry daemon status while disconnected so the Reconnecting pill clears automatically.
+  useEffect(() => {
+    if (daemonConnected) return;
+    let cancelled = false;
+    let inFlight = false;
+    const timer = window.setInterval(() => {
+      if (inFlight) return;
+      inFlight = true;
+      void getDaemonStatus()
+        .then((next) => {
+          if (!cancelled && next?.running !== false) {
+            setDaemonConnected(true);
+            useChatStore.setState({ status: next });
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+        });
+    }, 4000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [daemonConnected, setDaemonConnected]);
+
+  // Type-anywhere-to-chat: typing a printable key with no modal/input/control focused focuses the composer.
+  useEffect(() => {
+    const isInteractiveOrEditable = (el: EventTarget | null): boolean => {
+      if (!(el instanceof HTMLElement)) return false;
+      const tag = el.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        tag === 'BUTTON' ||
+        tag === 'A' ||
+        el.isContentEditable
+      ) {
+        return true;
+      }
+      return Boolean(
+        el.closest(
+          '[role="menu"], [role="menuitem"], [role="listbox"], [role="option"], [role="combobox"], [aria-expanded="true"]',
+        ),
+      );
+    };
+    const onTypeAnywhere = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+      if (e.key.length !== 1) return;
+      if (isInteractiveOrEditable(e.target) || isInteractiveOrEditable(document.activeElement)) return;
+      if (useAppStore.getState().page === 'settings') return;
+      const st = useChatStore.getState();
+      if (
+        !st.ready ||
+        st.groups.length === 0 ||
+        !st.activeChannelId ||
+        st.stageMode === 'voice' ||
+        st.activeModal !== null ||
+        st.quickSwitcherOpen ||
+        st.screenShareModalOpen
+      ) {
+        return;
+      }
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      const composer = document.querySelector<HTMLTextAreaElement>('[data-chat-composer="true"]');
+      if (composer && !composer.disabled) {
+        composer.focus();
+      }
+    };
+    window.addEventListener('keydown', onTypeAnywhere);
+    return () => window.removeEventListener('keydown', onTypeAnywhere);
   }, []);
 
   // Discord keyboard shortcuts:
@@ -152,17 +259,26 @@ export const App: React.FC = () => {
     };
   }, [pttEnabled, pttKeybind, setPttActive]);
 
+  const scheduleHighlightClear = (messageId: string) => {
+    setHighlightedMessageId(messageId);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightedMessageId(null);
+    }, 2200);
+  };
+
   const jumpToMessage = (channelId: string, messageId: string) => {
     closeSearch();
     if (channelId !== activeChannelId) {
       void selectChannel(channelId).then(() => {
-        setHighlightedMessageId(messageId);
-        window.setTimeout(() => setHighlightedMessageId(null), 2200);
+        scheduleHighlightClear(messageId);
       });
     } else {
       setStageMode('text');
-      setHighlightedMessageId(messageId);
-      window.setTimeout(() => setHighlightedMessageId(null), 2200);
+      scheduleHighlightClear(messageId);
     }
   };
 
@@ -199,21 +315,54 @@ export const App: React.FC = () => {
           <ChannelSidebar />
 
           <main className="chat-main-pane">
-            <SearchDrawer onJumpToMessage={jumpToMessage} />
-
-            <div className={`chat-stage-content is-mode-${stageMode}`}>
-              {(stageMode === 'voice' || stageMode === 'split') && <VoiceStage />}
-
-              {(stageMode === 'text' || stageMode === 'split') && (
-                <div className="chat-text-pane">
-                  <MessageList highlightedMessageId={highlightedMessageId} />
-                  <MessageComposer />
+            {!ready ? (
+              <div
+                className="chat-startup-skeleton"
+                role="status"
+                aria-label="Loading TruongChat"
+              >
+                <div className="chat-skeleton-row">
+                  <div className="chat-skeleton-avatar" />
+                  <div className="chat-skeleton-lines">
+                    <div className="chat-skeleton-line" style={{ width: '24%' }} />
+                    <div className="chat-skeleton-line" style={{ width: '62%' }} />
+                  </div>
                 </div>
-              )}
-            </div>
+                <div className="chat-skeleton-row">
+                  <div className="chat-skeleton-avatar" />
+                  <div className="chat-skeleton-lines">
+                    <div className="chat-skeleton-line" style={{ width: '18%' }} />
+                    <div className="chat-skeleton-line" style={{ width: '48%' }} />
+                    <div className="chat-skeleton-line" style={{ width: '36%' }} />
+                  </div>
+                </div>
+                <div className="chat-skeleton-row">
+                  <div className="chat-skeleton-avatar" />
+                  <div className="chat-skeleton-lines">
+                    <div className="chat-skeleton-line" style={{ width: '22%' }} />
+                    <div className="chat-skeleton-line" style={{ width: '54%' }} />
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <>
+                <SearchDrawer onJumpToMessage={jumpToMessage} />
+
+                <div className={`chat-stage-content is-mode-${stageMode}`}>
+                  {(stageMode === 'voice' || stageMode === 'split') && <VoiceStage />}
+
+                  {(stageMode === 'text' || stageMode === 'split') && (
+                    <div className="chat-text-pane">
+                      <MessageList highlightedMessageId={highlightedMessageId} />
+                      <MessageComposer />
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
           </main>
 
-          <RightInspector />
+          {ready && <RightInspector />}
         </div>
       )}
 

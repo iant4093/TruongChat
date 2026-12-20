@@ -9,9 +9,11 @@ import {
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { copyText } from '../../lib/clipboard';
 import { formatDateTime } from '../../lib/format';
+import { extractInviteTicket } from '../../lib/inviteUtils';
 import { Dropdown } from '../Dropdown';
 import { useChatStore } from '../../store/useChatStore';
 import { toast } from '../../store/feedback';
+import { ConfirmDialog } from './ConfirmDialog';
 
 const TTL_OPTIONS: ReadonlyArray<readonly [number, string]> = [
   [3600, '1 hour'],
@@ -84,6 +86,11 @@ export const GroupModals: React.FC = () => {
   const [newChannelKind, setNewChannelKind] = useState<ChannelKind>('Text');
   const [newChannelTopic, setNewChannelTopic] = useState('');
   const [newEmoteName, setNewEmoteName] = useState('');
+  const [pendingDeleteChannel, setPendingDeleteChannel] = useState<{
+    groupId: string;
+    channelId: string;
+    name: string;
+  } | null>(null);
 
   const close = () => {
     setFormError(null);
@@ -162,12 +169,15 @@ export const GroupModals: React.FC = () => {
 
     const handleJoin = async (e: React.FormEvent) => {
       e.preventDefault();
-      const trimmed = ticketInput.trim();
-      if (!trimmed.startsWith(INVITE_TICKET_PREFIX) || trimmed.length <= INVITE_TICKET_PREFIX.length + 6) {
+      const extracted = extractInviteTicket(ticketInput);
+      if (!extracted) {
         setFormError(`Invite codes start with ${INVITE_TICKET_PREFIX}`);
         return;
       }
-      const res = await joinGroupByTicket(trimmed);
+      if (extracted !== ticketInput) {
+        setTicketInput(extracted);
+      }
+      const res = await joinGroupByTicket(extracted);
       if (!res.ok) {
         setFormError(res.error ?? 'That invite code may be expired or invalid.');
         return;
@@ -266,6 +276,15 @@ export const GroupModals: React.FC = () => {
                   className="text-input mono"
                   placeholder={`${INVITE_TICKET_PREFIX}...`}
                   value={ticketInput}
+                  onPaste={(e) => {
+                    const pasted = e.clipboardData?.getData('text') ?? '';
+                    const extracted = extractInviteTicket(pasted);
+                    if (extracted) {
+                      e.preventDefault();
+                      setTicketInput(extracted);
+                      setFormError(null);
+                    }
+                  }}
                   onChange={(e) => {
                     setTicketInput(e.target.value);
                     setFormError(null);
@@ -566,7 +585,19 @@ export const GroupModals: React.FC = () => {
                     type="button"
                     className="icon-button button-danger-quiet"
                     aria-label={`Delete ${ch.name}`}
-                    onClick={() => void deleteChannel(activeModal.groupId, ch.id)}
+                    onClick={(e) => {
+                      if (e.shiftKey) {
+                        void deleteChannel(activeModal.groupId, ch.id).then(() => {
+                          toast.success(`Deleted ${ch.name}`);
+                        });
+                        return;
+                      }
+                      setPendingDeleteChannel({
+                        groupId: activeModal.groupId,
+                        channelId: ch.id,
+                        name: ch.name,
+                      });
+                    }}
                   >
                     <Trash2 size={13} />
                   </button>
@@ -620,6 +651,27 @@ export const GroupModals: React.FC = () => {
           </section>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={pendingDeleteChannel !== null}
+        title="Delete Channel"
+        description={
+          pendingDeleteChannel
+            ? `Are you sure you want to delete #${pendingDeleteChannel.name}? This cannot be undone.`
+            : ''
+        }
+        hint="Tip: Hold Shift while clicking Delete to skip this confirmation."
+        confirmLabel="Delete Channel"
+        onCancel={() => setPendingDeleteChannel(null)}
+        onConfirm={() => {
+          const target = pendingDeleteChannel;
+          setPendingDeleteChannel(null);
+          if (!target) return;
+          void deleteChannel(target.groupId, target.channelId).then(() => {
+            toast.success(`Deleted ${target.name}`);
+          });
+        }}
+      />
     </div>
   );
 };

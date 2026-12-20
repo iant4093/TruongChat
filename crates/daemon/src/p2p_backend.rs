@@ -9,6 +9,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
+use truongchat_media_transport::IrohMediaConfig;
 use truongchat_net_p2p::{BlobStoreConfig, NetP2pError, P2pConfig, TruongP2pService};
 use truongchat_protocol::{
     BlobHash, BlobTransferDirection, BlobTransferProgress, BlobTransferState, ChannelId,
@@ -259,15 +260,21 @@ impl P2pDaemonBackend {
                     app_version: env!("CARGO_PKG_VERSION").to_owned(),
                 };
 
-                match TruongP2pService::start(
+                match TruongP2pService::start_with_shared_media(
                     identity.clone(),
                     profile.clone(),
                     Arc::new(state_store),
                     p2p_config,
+                    IrohMediaConfig::default(),
+                    video.access_control(),
+                    video.media_cipher(),
                 )
                 .await
                 {
-                    Ok(svc) => break Arc::new(svc),
+                    Ok((svc, media_transport)) => {
+                        video.attach_media_transport(Arc::new(media_transport));
+                        break Arc::new(svc);
+                    }
                     Err(err) if attempt < 15 && is_transient_store_lock_error(&err) => {
                         attempt += 1;
                         tracing::debug!(
@@ -511,6 +518,48 @@ impl P2pDaemonBackend {
             summary.devices = devices;
         }
         summary
+    }
+
+    fn find_group_for_blob(&self, blob_hash: &BlobHash) -> Option<GroupId> {
+        {
+            let rt = self.runtime.lock();
+            if let Some((gid, _)) = rt
+                .group_blob_hashes
+                .iter()
+                .find(|(_, hashes)| hashes.contains(blob_hash))
+            {
+                return Some(gid.clone());
+            }
+        }
+        if let Ok(groups) = self.service.list_groups() {
+            for g in groups {
+                if self.collect_group_blob_hashes(&g.id).contains(blob_hash) {
+                    return Some(g.id);
+                }
+            }
+        }
+        None
+    }
+
+    fn map_download_blob_err(err: NetP2pError) -> DaemonResponse {
+        let lower = err.to_string().to_ascii_lowercase();
+        if matches!(err, NetP2pError::NotFound(_) | NetP2pError::Transport(_))
+            || lower.contains("no seeder")
+            || lower.contains("no online seeder")
+            || lower.contains("invalid seeder")
+            || lower.contains("unreachable")
+            || lower.contains("not found")
+            || lower.contains("timed out")
+            || lower.contains("timeout")
+            || lower.contains("offline")
+        {
+            tracing::warn!(code = "no_seeder_online", error = %err, "blob download failed: no online seeder");
+            return Self::err(
+                "no_seeder_online",
+                "No one with this file is online right now. Ask a group member to open TruongChat and try again.",
+            );
+        }
+        Self::map_p2p_err(err)
     }
 
     fn collect_group_blob_hashes(&self, group_id: &GroupId) -> BTreeSet<BlobHash> {
@@ -785,14 +834,35 @@ impl P2pDaemonBackend {
                 }
             }
             DaemonRequest::LeaveGroup { group_id } => {
-                let left_voice = {
+                let (left_voice, soundboard_snapshot, quotas_snapshot) = {
                     let mut rt = self.runtime.lock();
-                    if rt.voice.as_ref().is_some_and(|v| v.group_id == group_id) {
+                    let lv = if rt.voice.as_ref().is_some_and(|v| v.group_id == group_id) {
                         rt.voice.take()
                     } else {
                         None
+                    };
+                    let removed_clips = rt.soundboard_clips.remove(&group_id);
+                    if let Some(clips) = &removed_clips {
+                        for clip in clips {
+                            rt.soundboard_paths.remove(&clip.id);
+                        }
                     }
+                    let removed_quota = rt.storage_quotas.remove(&group_id);
+                    rt.group_blob_hashes.remove(&group_id);
+                    (
+                        lv,
+                        removed_clips.map(|_| rt.soundboard_clips.clone()),
+                        removed_quota.map(|_| rt.storage_quotas.clone()),
+                    )
                 };
+                if let Some(ref dir) = self.data_dir {
+                    if let Some(ref clips) = soundboard_snapshot {
+                        save_json(dir, SOUNDBOARD_FILE, clips);
+                    }
+                    if let Some(ref quotas) = quotas_snapshot {
+                        save_json(dir, STORAGE_QUOTAS_FILE, quotas);
+                    }
+                }
                 if left_voice.is_some() {
                     self.video.stop_share();
                     self.video.clear_media_security();
@@ -846,7 +916,33 @@ impl P2pDaemonBackend {
                 group_id,
                 channel_id,
             } => match self.service.delete_channel(&group_id, &channel_id).await {
-                Ok(()) => DaemonResponse::Ack,
+                Ok(()) => {
+                    let left_voice =
+                        {
+                            let mut rt = self.runtime.lock();
+                            if rt.voice.as_ref().is_some_and(|v| {
+                                v.group_id == group_id && v.channel_id == channel_id
+                            }) {
+                                rt.voice.take()
+                            } else {
+                                None
+                            }
+                        };
+                    if let Some(v) = left_voice {
+                        self.video.stop_share();
+                        self.video.clear_media_security();
+                        self.voice.stop_voice_session();
+                        self.emit(DaemonEvent::VoicePresenceChanged(VoicePresenceSnapshot {
+                            group_id: v.group_id,
+                            channel_id: v.channel_id,
+                            participants: Vec::new(),
+                            active_screen_sharer: None,
+                            loopback_ws_url: None,
+                            loopback_ws_token: None,
+                        }));
+                    }
+                    DaemonResponse::Ack
+                }
                 Err(err) => Self::map_p2p_err(err),
             },
             DaemonRequest::ListMembers { group_id } => match self.service.list_members(&group_id) {
@@ -875,10 +971,11 @@ impl P2pDaemonBackend {
                 .await
             {
                 Ok(()) => {
-                    // Immediately cut off the kicked peer on /truongchat/media/1 and rotate the
-                    // media AEAD cipher if this group is active in voice/screen share.
-                    self.video.revoke_media_peer(&target_peer).await;
+                    // Only cut off the kicked peer on /truongchat/media/1 when this group owns the
+                    // active media security context, so kicking from Group A never disrupts an
+                    // active call in Group B where the peer remains an active member.
                     if self.video.security_group().as_ref() == Some(&group_id) {
+                        self.video.revoke_media_peer(&target_peer).await;
                         sync_media_security_for_group(&self.service, &self.video, &group_id);
                     }
                     if let Ok(members) = self.service.list_members(&group_id)
@@ -1175,6 +1272,7 @@ impl P2pDaemonBackend {
                 let group_id = cache_entry
                     .as_ref()
                     .map(|e| e.group_id.clone())
+                    .or_else(|| self.find_group_for_blob(&blob_hash))
                     .unwrap_or_else(|| GroupId::new("local"));
                 let size_hint = cache_entry.map(|e| e.size_bytes).unwrap_or(0);
                 let seeders = self.service.node().blobs().seeders_for(&blob_hash);
@@ -1194,7 +1292,7 @@ impl P2pDaemonBackend {
                 self.active_transfers.fetch_sub(1, Ordering::SeqCst);
                 match res {
                     Ok(_) => DaemonResponse::BlobDownloadStarted { blob_hash },
-                    Err(err) => Self::map_p2p_err(err),
+                    Err(err) => Self::map_download_blob_err(err),
                 }
             }
             DaemonRequest::ListCustomEmotes { group_id } => {
@@ -1855,11 +1953,22 @@ impl DaemonBackend for P2pDaemonBackend {
 
     fn shutdown(&self) -> BackendFuture<'_, ()> {
         Box::pin(async move {
+            let media = self.video.media_transport();
             self.video.shutdown();
+            if let Some(transport) = media {
+                let _ = transport.shutdown().await;
+            }
             self.voice.shutdown();
             let _ = self.service.shutdown().await;
             if let Some(handle) = self.event_forwarder.lock().take() {
                 handle.abort();
+            }
+            if let Err(err) = self
+                .service
+                .state()
+                .maintenance_checkpoint_with_truncate(true)
+            {
+                tracing::warn!(error = %err, "clean shutdown WAL truncate checkpoint failed");
             }
         })
     }

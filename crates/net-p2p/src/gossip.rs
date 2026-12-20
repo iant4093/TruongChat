@@ -18,8 +18,9 @@ use truongchat_protocol::{
     VoicePresenceSnapshot, VoiceRosterEntry,
 };
 use truongchat_state_crdt::{
-    EpochKey, LocalIdentity, StateStore, decrypt_delta_frame, decrypt_gossip_envelope,
-    encrypt_gossip_envelope, is_encrypted_gossip_envelope, peek_gossip_envelope_epoch,
+    EpochKey, KnownPeerRecord, LocalIdentity, StateStore, decrypt_delta_frame,
+    decrypt_gossip_envelope, encrypt_gossip_envelope, is_encrypted_gossip_envelope, now_ms,
+    peek_gossip_envelope_epoch,
 };
 
 use crate::NetP2pError;
@@ -370,6 +371,16 @@ pub async fn join_group_topic(
                 }
                 Ok(Event::NeighborUp(peer)) => {
                     tracing::debug!(group = %gid, neighbor = %peer, "gossip neighbor up");
+                    let peer_id = crate::node::endpoint_id_to_peer_id(&peer);
+                    if state.is_active_member(&gid, &peer_id).unwrap_or(false) {
+                        let _ = state.db().upsert_known_peer(&KnownPeerRecord {
+                            group_id: gid.clone(),
+                            peer_id,
+                            relay_url: None,
+                            direct_addrs: Vec::new(),
+                            last_seen_ms: now_ms(),
+                        });
+                    }
                 }
                 Ok(Event::NeighborDown(peer)) => {
                     tracing::debug!(group = %gid, neighbor = %peer, "gossip neighbor down");
@@ -462,6 +473,15 @@ fn handle_incoming_frame(
             "rejected gossip frame from outdated epoch {verified_epoch} (current {current_epoch})"
         )));
     }
+
+    // Record authenticated peer sighting without clobbering stored relay/direct addresses.
+    let _ = state.db().upsert_known_peer(&KnownPeerRecord {
+        group_id: group_id.clone(),
+        peer_id: authenticated_sender.clone(),
+        relay_url: None,
+        direct_addrs: Vec::new(),
+        last_seen_ms: now_ms(),
+    });
 
     match &frame {
         GossipFrame::VersionHandshake {

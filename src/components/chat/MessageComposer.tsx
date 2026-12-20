@@ -1,9 +1,11 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   CornerUpLeft,
   Film,
   Link2,
   PlusCircle,
+  RotateCcw,
   SendHorizontal,
   Smile,
   X,
@@ -61,7 +63,6 @@ function detectAutocomplete(value: string, caret: number): AutocompleteState {
 
 export const MessageComposer: React.FC = () => {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const [draft, setDraft] = useState('');
   const [caretPos, setCaretPos] = useState(0);
   const [acIndex, setAcIndex] = useState(0);
   const [acDismissed, setAcDismissed] = useState(false);
@@ -69,6 +70,7 @@ export const MessageComposer: React.FC = () => {
   const [dragOver, setDragOver] = useState(false);
   const [preview, setPreview] = useState<LinkPreview | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const [lightboxImage, setLightboxImage] = useState<{ src: string; filename: string } | null>(
     null,
   );
@@ -81,16 +83,37 @@ export const MessageComposer: React.FC = () => {
   const emotesByGroup = useChatStore((s) => s.emotesByGroup);
   const messagesByChannel = useChatStore((s) => s.messagesByChannel);
   const typingByChannel = useChatStore((s) => s.typingByChannel);
+  const draft = useChatStore((s) =>
+    s.activeChannelId ? (s.draftByChannel[s.activeChannelId] ?? '') : '',
+  );
+  const sendError = useChatStore((s) =>
+    s.activeChannelId ? (s.sendErrorByChannel[s.activeChannelId] ?? null) : null,
+  );
   const replyToMessage = useChatStore((s) => s.replyToMessage);
   const pendingAttachments = useChatStore((s) => s.pendingAttachments);
   const attachmentPreviewUrls = useChatStore((s) => s.attachmentPreviewUrls);
 
   const sendMessage = useChatStore((s) => s.sendMessage);
+  const setChannelDraft = useChatStore((s) => s.setChannelDraft);
+  const clearSendError = useChatStore((s) => s.clearSendError);
   const setReplyToMessage = useChatStore((s) => s.setReplyToMessage);
   const setEditingMessageId = useChatStore((s) => s.setEditingMessageId);
   const stageAttachmentPaths = useChatStore((s) => s.stageAttachmentPaths);
   const stageAttachmentFiles = useChatStore((s) => s.stageAttachmentFiles);
   const removePendingAttachment = useChatStore((s) => s.removePendingAttachment);
+
+  const setDraft = (next: string | ((prev: string) => string)) => {
+    if (!activeChannelId) return;
+    const resolved = typeof next === 'function' ? next(useChatStore.getState().draftByChannel[activeChannelId] ?? '') : next;
+    setChannelDraft(activeChannelId, resolved);
+  };
+
+  useEffect(() => {
+    setAcIndex(0);
+    setAcDismissed(false);
+    setPreview(null);
+    setCaretPos(0);
+  }, [activeChannelId]);
 
   const channel = activeGroupId
     ? (channelsByGroup[activeGroupId] ?? []).find((c) => c.id === activeChannelId)
@@ -175,12 +198,33 @@ export const MessageComposer: React.FC = () => {
     .join(', ');
 
   const submit = async () => {
+    if (!activeChannelId) return;
     if (!draft.trim() && pendingAttachments.length === 0) return;
     const text = draft;
     const attachedPreview = preview;
-    setDraft('');
     setPreview(null);
-    await sendMessage(text, attachedPreview);
+    const res = await sendMessage(text, attachedPreview);
+    if (res.ok) {
+      setDraft('');
+    }
+  };
+
+  const handleRetrySend = async () => {
+    if (!activeChannelId || !sendError) return;
+    setRetrying(true);
+    const res = await sendMessage(sendError.content, sendError.linkPreview);
+    setRetrying(false);
+    if (res.ok && draft === sendError.content) {
+      setDraft('');
+    }
+  };
+
+  const handleDismissSendError = () => {
+    if (!activeChannelId || !sendError) return;
+    if (!draft.trim() && sendError.content) {
+      setDraft(sendError.content);
+    }
+    clearSendError(activeChannelId);
   };
 
   const handlePickFiles = async () => {
@@ -270,6 +314,31 @@ export const MessageComposer: React.FC = () => {
       {typingPeers.length > 0 && (
         <div className="chat-typing-bar muted">
           <strong>{typingNames}</strong> {typingPeers.length === 1 ? 'is' : 'are'} typing…
+        </div>
+      )}
+
+      {sendError && (
+        <div className="chat-send-error-banner" role="alert">
+          <AlertCircle size={13} />
+          <span className="chat-send-error-text">
+            Couldn&apos;t send{sendError.error ? ` — ${sendError.error}` : ''}
+          </span>
+          <button
+            type="button"
+            className="button button-quiet chat-mini-btn"
+            disabled={retrying}
+            onClick={() => void handleRetrySend()}
+          >
+            <RotateCcw size={12} />
+            <span>{retrying ? 'Retrying…' : 'Retry'}</span>
+          </button>
+          <button
+            type="button"
+            className="button button-quiet chat-mini-btn"
+            onClick={handleDismissSendError}
+          >
+            Dismiss
+          </button>
         </div>
       )}
 
@@ -417,6 +486,7 @@ export const MessageComposer: React.FC = () => {
 
         <textarea
           ref={textareaRef}
+          data-chat-composer="true"
           className="chat-composer-input"
           aria-label={channel ? `Message #${channel.name}` : 'Message composer'}
           placeholder={channel ? `Message #${channel.name}` : 'Select a channel'}

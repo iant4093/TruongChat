@@ -20,6 +20,7 @@ export const Titlebar: React.FC<{
   const [pinsOpen, setPinsOpen] = useState(false);
 
   const groups = useChatStore((s) => s.groups);
+  const daemonConnected = useChatStore((s) => s.daemonConnected);
   const activeGroupId = useChatStore((s) => s.activeGroupId);
   const activeChannelId = useChatStore((s) => s.activeChannelId);
   const channelsByGroup = useChatStore((s) => s.channelsByGroup);
@@ -69,6 +70,11 @@ export const Titlebar: React.FC<{
       </div>
 
       <div className="chat-titlebar-right">
+        {!daemonConnected && (
+          <span className="chat-reconnect-pill" role="status" aria-live="polite">
+            Reconnecting…
+          </span>
+        )}
         {hasGroups && (
           <>
             <div className="chat-pins-anchor">

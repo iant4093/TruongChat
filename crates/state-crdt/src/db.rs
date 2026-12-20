@@ -25,9 +25,28 @@ pub struct BlobCacheEntry {
     pub pinned: bool,
 }
 
+/// Persisted peer endpoint record enabling automatic gossip rejoin, anti-entropy catch-up,
+/// and cross-peer blob seeder fallback after app restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownPeerRecord {
+    pub group_id: GroupId,
+    pub peer_id: PeerId,
+    pub relay_url: Option<String>,
+    pub direct_addrs: Vec<String>,
+    pub last_seen_ms: u64,
+}
+
 /// Thread-safe SQLite WAL + FTS5 database handle.
 pub struct StateDb {
     conn: Mutex<Connection>,
+}
+
+impl Drop for StateDb {
+    fn drop(&mut self) {
+        let conn = self.conn.get_mut();
+        let _ = run_incremental_vacuum(conn, Some(200));
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
 }
 
 impl StateDb {
@@ -47,6 +66,8 @@ impl StateDb {
     }
 
     fn init_conn(conn: Connection) -> Result<Self, StateCrdtError> {
+        // Must be set before any tables are created so new DB files physically shrink on vacuum.
+        conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -57,6 +78,7 @@ impl StateDb {
              PRAGMA mmap_size = 67108864;",
         )?;
         conn.execute_batch(SCHEMA_SQL)?;
+        migrate_messages_fts_if_needed(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -115,15 +137,36 @@ impl StateDb {
     }
 
     pub fn delete_group(&self, group_id: &GroupId) -> Result<(), StateCrdtError> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE group_id = ?1)",
-            params![group_id.as_str()],
-        )?;
-        conn.execute(
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "SELECT rowid, content, author_id, group_id, channel_id, id
+                 FROM messages WHERE group_id = ?1 AND deleted = 0",
+            )?;
+            let rows = stmt
+                .query_map(params![group_id.as_str()], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (rid, content, author_id, gid, cid, mid) in rows {
+                if !content.trim().is_empty() {
+                    fts_delete_entry(&tx, rid, &content, &author_id, &gid, &cid, &mid)?;
+                }
+            }
+        }
+        tx.execute(
             "DELETE FROM groups WHERE id = ?1",
             params![group_id.as_str()],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -157,15 +200,40 @@ impl StateDb {
     }
 
     pub fn delete_channel(&self, channel_id: &ChannelId) -> Result<(), StateCrdtError> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE channel_id = ?1)",
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "SELECT rowid, content, author_id, group_id, channel_id, id
+                 FROM messages WHERE channel_id = ?1 AND deleted = 0",
+            )?;
+            let rows = stmt
+                .query_map(params![channel_id.as_str()], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (rid, content, author_id, gid, cid, mid) in rows {
+                if !content.trim().is_empty() {
+                    fts_delete_entry(&tx, rid, &content, &author_id, &gid, &cid, &mid)?;
+                }
+            }
+        }
+        tx.execute(
+            "DELETE FROM messages WHERE channel_id = ?1",
             params![channel_id.as_str()],
         )?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM channels WHERE id = ?1",
             params![channel_id.as_str()],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -266,8 +334,11 @@ impl StateDb {
 
     /// Inserts or updates a chat message and keeps `messages_fts` strictly synchronized.
     pub fn upsert_message(&self, msg: &ChatMessage) -> Result<(), StateCrdtError> {
-        let conn = self.conn.lock();
-        upsert_message_on_conn(&conn, msg)
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        upsert_message_on_conn(&tx, msg)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Inserts or updates a batch of chat messages inside a single SQLite transaction.
@@ -285,21 +356,53 @@ impl StateDb {
     }
 
     pub fn mark_message_deleted(&self, message_id: &MessageId) -> Result<(), StateCrdtError> {
-        let conn = self.conn.lock();
-        let rowid: Option<i64> = conn
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let existing: Option<(i64, String, String, String, String, String, i64)> = tx
             .query_row(
-                "SELECT rowid FROM messages WHERE id = ?1",
+                "SELECT rowid, content, author_id, group_id, channel_id, id, deleted
+                 FROM messages WHERE id = ?1",
                 params![message_id.as_str()],
-                |row| row.get(0),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
             )
             .optional()?;
-        conn.execute(
+        if let Some((
+            rid,
+            old_content,
+            old_author_id,
+            old_group_id,
+            old_channel_id,
+            old_id,
+            old_deleted,
+        )) = existing
+            && old_deleted == 0
+            && !old_content.trim().is_empty()
+        {
+            fts_delete_entry(
+                &tx,
+                rid,
+                &old_content,
+                &old_author_id,
+                &old_group_id,
+                &old_channel_id,
+                &old_id,
+            )?;
+        }
+        tx.execute(
             "UPDATE messages SET deleted = 1, content = '' WHERE id = ?1",
             params![message_id.as_str()],
         )?;
-        if let Some(rid) = rowid {
-            conn.execute("DELETE FROM messages_fts WHERE rowid = ?1", params![rid])?;
-        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -465,10 +568,10 @@ impl StateDb {
         let mut hits: Vec<(ChatMessage, String, f64)> = if let Some(ch) = channel_id {
             let mut stmt = conn.prepare(
                 "SELECT m.id, m.group_id, m.channel_id, m.author_id, m.timestamp_ms, m.content, m.edited_at_ms, m.deleted, m.reply_to, m.attachments_json, m.link_preview_json, m.pinned,
-                        snippet(messages_fts, 3, '<b>', '</b>', '…', 16),
+                        snippet(messages_fts, 0, '<b>', '</b>', '…', 16),
                         bm25(messages_fts)
                  FROM messages_fts
-                 JOIN messages m ON m.id = messages_fts.message_id
+                 JOIN messages m ON m.rowid = messages_fts.rowid
                  WHERE messages_fts MATCH ?1 AND m.group_id = ?2 AND m.channel_id = ?3 AND m.deleted = 0
                  ORDER BY bm25(messages_fts) ASC, m.timestamp_ms DESC, m.id ASC
                  LIMIT ?4",
@@ -487,10 +590,10 @@ impl StateDb {
         } else {
             let mut stmt = conn.prepare(
                 "SELECT m.id, m.group_id, m.channel_id, m.author_id, m.timestamp_ms, m.content, m.edited_at_ms, m.deleted, m.reply_to, m.attachments_json, m.link_preview_json, m.pinned,
-                        snippet(messages_fts, 3, '<b>', '</b>', '…', 16),
+                        snippet(messages_fts, 0, '<b>', '</b>', '…', 16),
                         bm25(messages_fts)
                  FROM messages_fts
-                 JOIN messages m ON m.id = messages_fts.message_id
+                 JOIN messages m ON m.rowid = messages_fts.rowid
                  WHERE messages_fts MATCH ?1 AND m.group_id = ?2 AND m.deleted = 0
                  ORDER BY bm25(messages_fts) ASC, m.timestamp_ms DESC, m.id ASC
                  LIMIT ?3",
@@ -962,29 +1065,157 @@ impl StateDb {
         Ok(rows)
     }
 
-    /// Runs passive WAL checkpointing, FTS5 segment optimization, and SQLite planner optimization.
-    pub fn maintenance_checkpoint(&self) -> Result<(), StateCrdtError> {
-        self.maintenance_checkpoint_with_truncate(false)
+    /// Deletes all `blob_cache` entries belonging to `group_id` and returns their hashes
+    /// so `iroh-blobs` can release their named retention tags.
+    pub fn delete_blob_cache_for_group(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Vec<BlobHash>, StateCrdtError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT hash FROM blob_cache WHERE group_id = ?1")?;
+        let hashes: Vec<String> = stmt
+            .query_map(params![group_id.as_str()], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        conn.execute(
+            "DELETE FROM blob_cache WHERE group_id = ?1",
+            params![group_id.as_str()],
+        )?;
+        Ok(hashes.into_iter().map(BlobHash).collect())
     }
 
-    /// Runs WAL checkpointing (`TRUNCATE` when idle/requested, otherwise `PASSIVE`),
-    /// FTS5 segment optimization, and SQLite `PRAGMA optimize`.
-    pub fn maintenance_checkpoint_with_truncate(
-        &self,
-        truncate: bool,
-    ) -> Result<(), StateCrdtError> {
+    /// Persists a peer's reachable endpoint hints for a group.
+    /// Empty `relay_url` / `direct_addrs` preserve previously learned address hints.
+    /// Caps retained entries per group to `MAX_KNOWN_PEERS_PER_GROUP` (pruning oldest).
+    pub fn upsert_known_peer(&self, record: &KnownPeerRecord) -> Result<(), StateCrdtError> {
+        const MAX_KNOWN_PEERS_PER_GROUP: i64 = 128;
+        let direct_addrs_json = serde_json::to_string(&record.direct_addrs)
+            .map_err(|e| StateCrdtError::Codec(e.to_string()))?;
         let conn = self.conn.lock();
-        let pragma = if truncate {
-            "PRAGMA wal_checkpoint(TRUNCATE);"
-        } else {
-            "PRAGMA wal_checkpoint(PASSIVE);"
-        };
-        conn.execute_batch(pragma)?;
+        conn.execute(
+            "INSERT INTO known_peers (group_id, peer_id, relay_url, direct_addrs_json, last_seen_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(group_id, peer_id) DO UPDATE SET
+               relay_url = COALESCE(excluded.relay_url, known_peers.relay_url),
+               direct_addrs_json = CASE
+                 WHEN excluded.direct_addrs_json = '[]' THEN known_peers.direct_addrs_json
+                 ELSE excluded.direct_addrs_json
+               END,
+               last_seen_ms = MAX(known_peers.last_seen_ms, excluded.last_seen_ms)",
+            params![
+                record.group_id.as_str(),
+                record.peer_id.as_str(),
+                record.relay_url,
+                direct_addrs_json,
+                record.last_seen_ms as i64,
+            ],
+        )?;
+        conn.execute(
+            "DELETE FROM known_peers
+             WHERE group_id = ?1
+               AND peer_id NOT IN (
+                   SELECT peer_id FROM known_peers
+                   WHERE group_id = ?1
+                   ORDER BY last_seen_ms DESC, peer_id ASC
+                   LIMIT ?2
+               )",
+            params![record.group_id.as_str(), MAX_KNOWN_PEERS_PER_GROUP],
+        )?;
+        Ok(())
+    }
+
+    /// Lists known peers for `group_id`, ordered most-recently-seen first.
+    pub fn list_known_peers(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Vec<KnownPeerRecord>, StateCrdtError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT group_id, peer_id, relay_url, direct_addrs_json, last_seen_ms
+             FROM known_peers
+             WHERE group_id = ?1
+             ORDER BY last_seen_ms DESC, peer_id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![group_id.as_str()], |row| {
+                let direct_json: String = row.get(3)?;
+                let direct_addrs: Vec<String> =
+                    serde_json::from_str(&direct_json).unwrap_or_default();
+                Ok(KnownPeerRecord {
+                    group_id: GroupId::new(row.get::<_, String>(0)?),
+                    peer_id: PeerId(row.get(1)?),
+                    relay_url: row.get(2)?,
+                    direct_addrs,
+                    last_seen_ms: row.get::<_, i64>(4)? as u64,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Deletes all `crdt_snapshots` and `crdt_deltas` rows belonging to `group_id`.
+    pub fn delete_crdt_group_data(&self, group_id: &GroupId) -> Result<(), StateCrdtError> {
+        let group_key = format!("group_{group_id}");
+        let shard_prefix = format!("{group_id}_");
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM crdt_snapshots
+             WHERE shard_key = ?1 OR substr(shard_key, 1, length(?2)) = ?2",
+            params![group_key, shard_prefix],
+        )?;
+        conn.execute(
+            "DELETE FROM crdt_deltas
+             WHERE shard_key = ?1 OR substr(shard_key, 1, length(?2)) = ?2",
+            params![group_key, shard_prefix],
+        )?;
+        Ok(())
+    }
+
+    /// Reclaims freelist pages from SQLite when `auto_vacuum = INCREMENTAL` is enabled.
+    pub fn incremental_vacuum(&self, max_pages: Option<u32>) -> Result<(), StateCrdtError> {
+        let conn = self.conn.lock();
+        run_incremental_vacuum(&conn, max_pages)?;
+        Ok(())
+    }
+
+    /// Runs FTS5 segment optimization, SQLite `PRAGMA optimize`, reclaims ALL freelist pages,
+    /// and truncates the WAL file. Used after purging an entire group so disk space returns immediately.
+    pub fn optimize_and_full_incremental_vacuum(&self) -> Result<(), StateCrdtError> {
+        let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO messages_fts(messages_fts) VALUES('optimize')",
             [],
         )?;
         conn.execute_batch("PRAGMA optimize;")?;
+        run_incremental_vacuum(&conn, None)?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+
+    /// Runs passive WAL checkpointing, FTS5 segment optimization, and SQLite planner optimization.
+    pub fn maintenance_checkpoint(&self) -> Result<(), StateCrdtError> {
+        self.maintenance_checkpoint_with_truncate(false)
+    }
+
+    /// Runs FTS5 segment optimization, SQLite `PRAGMA optimize`, and WAL checkpointing.
+    /// When `truncate` is `true`, also runs `PRAGMA incremental_vacuum(200);` and
+    /// `PRAGMA wal_checkpoint(TRUNCATE);` to physically shrink `.db` and `-wal` files on disk.
+    pub fn maintenance_checkpoint_with_truncate(
+        &self,
+        truncate: bool,
+    ) -> Result<(), StateCrdtError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO messages_fts(messages_fts) VALUES('optimize')",
+            [],
+        )?;
+        conn.execute_batch("PRAGMA optimize;")?;
+        if truncate {
+            run_incremental_vacuum(&conn, Some(200))?;
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        } else {
+            conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
+        }
         Ok(())
     }
 }
@@ -1116,6 +1347,18 @@ CREATE TABLE IF NOT EXISTS blob_cache (
 CREATE INDEX IF NOT EXISTS idx_blob_cache_lru
     ON blob_cache (group_id, pinned, last_accessed_ms ASC);
 
+CREATE TABLE IF NOT EXISTS known_peers (
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    peer_id TEXT NOT NULL,
+    relay_url TEXT,
+    direct_addrs_json TEXT NOT NULL DEFAULT '[]',
+    last_seen_ms INTEGER NOT NULL,
+    PRIMARY KEY (group_id, peer_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_known_peers_last_seen
+    ON known_peers (group_id, last_seen_ms DESC);
+
 CREATE TABLE IF NOT EXISTS crdt_snapshots (
     shard_key TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
@@ -1133,12 +1376,119 @@ CREATE INDEX IF NOT EXISTS idx_crdt_deltas_shard
     ON crdt_deltas (shard_key, seq ASC);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-    message_id UNINDEXED,
+    content,
+    author_id UNINDEXED,
     group_id UNINDEXED,
     channel_id UNINDEXED,
-    content
+    id UNINDEXED,
+    content='messages',
+    content_rowid='rowid',
+    tokenize='unicode61 remove_diacritics 2'
 );
 ";
+
+fn run_incremental_vacuum(conn: &Connection, max_pages: Option<u32>) -> Result<(), StateCrdtError> {
+    const HARD_MAX_VACUUM_STEPS: usize = 500_000;
+    let max_steps = match max_pages {
+        Some(pages) => (pages as usize)
+            .saturating_add(1)
+            .min(HARD_MAX_VACUUM_STEPS),
+        None => {
+            let page_count: i64 = conn
+                .query_row("PRAGMA page_count;", [], |row| row.get(0))
+                .unwrap_or(0);
+            (page_count.max(0) as usize)
+                .saturating_add(1)
+                .min(HARD_MAX_VACUUM_STEPS)
+        }
+    };
+    let sql = match max_pages {
+        Some(pages) => format!("PRAGMA incremental_vacuum({pages});"),
+        None => "PRAGMA incremental_vacuum;".to_owned(),
+    };
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    // SQLite returns one row per freed page; stepping until exhaustion is mandatory
+    // because execute_batch stops after freeing only the first page. Bound iterations
+    // so edge-case SQLite states can never loop indefinitely.
+    let mut steps = 0usize;
+    while steps < max_steps && rows.next()?.is_some() {
+        steps += 1;
+    }
+    Ok(())
+}
+
+fn migrate_messages_fts_if_needed(conn: &Connection) -> Result<(), StateCrdtError> {
+    let fts_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let needs_rebuild = match fts_sql {
+        Some(sql) => {
+            let norm = sql.to_ascii_lowercase().replace('"', "'");
+            !(norm.contains("content='messages'")
+                && norm.contains("content_rowid='rowid'")
+                && norm.contains("remove_diacritics 2")
+                && norm.contains("id unindexed")
+                && !norm.contains("message_id"))
+        }
+        None => true,
+    };
+    if needs_rebuild {
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS messages_fts;
+             CREATE VIRTUAL TABLE messages_fts USING fts5(
+                 content,
+                 author_id UNINDEXED,
+                 group_id UNINDEXED,
+                 channel_id UNINDEXED,
+                 id UNINDEXED,
+                 content='messages',
+                 content_rowid='rowid',
+                 tokenize='unicode61 remove_diacritics 2'
+             );
+             INSERT INTO messages_fts(messages_fts) VALUES('rebuild');",
+        )?;
+    }
+    Ok(())
+}
+
+fn fts_delete_entry(
+    conn: &Connection,
+    rowid: i64,
+    content: &str,
+    author_id: &str,
+    group_id: &str,
+    channel_id: &str,
+    id: &str,
+) -> Result<(), StateCrdtError> {
+    conn.execute(
+        "INSERT INTO messages_fts(messages_fts, rowid, content, author_id, group_id, channel_id, id)
+         VALUES('delete', ?1, ?2, ?3, ?4, ?5, ?6)",
+        params![rowid, content, author_id, group_id, channel_id, id],
+    )?;
+    Ok(())
+}
+
+fn fts_insert_entry(
+    conn: &Connection,
+    rowid: i64,
+    content: &str,
+    author_id: &str,
+    group_id: &str,
+    channel_id: &str,
+    id: &str,
+) -> Result<(), StateCrdtError> {
+    conn.execute(
+        "INSERT INTO messages_fts(rowid, content, author_id, group_id, channel_id, id)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        params![rowid, content, author_id, group_id, channel_id, id],
+    )?;
+    Ok(())
+}
 
 fn row_to_group(row: &rusqlite::Row<'_>) -> rusqlite::Result<GroupSummary> {
     Ok(GroupSummary {
@@ -1189,13 +1539,77 @@ fn upsert_message_on_conn(conn: &Connection, msg: &ChatMessage) -> Result<(), St
         .transpose()
         .map_err(|e| StateCrdtError::Codec(e.to_string()))?;
 
-    let existing_rowid: Option<i64> = conn
+    let existing: Option<(i64, String, String, String, String, String, i64)> = conn
         .query_row(
-            "SELECT rowid FROM messages WHERE id = ?1",
+            "SELECT rowid, content, author_id, group_id, channel_id, id, deleted
+             FROM messages WHERE id = ?1",
             params![msg.id.as_str()],
-            |row| row.get(0),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
         )
         .optional()?;
+
+    let existing_rowid = existing.as_ref().map(|r| r.0);
+    // Deleted rows always persist empty content so a later FTS5 'rebuild' never re-indexes them.
+    let effective_content = if msg.deleted {
+        ""
+    } else {
+        msg.content.as_str()
+    };
+    // `ON CONFLICT(id) DO UPDATE` preserves the original author_id/group_id/channel_id columns,
+    // so FTS5 must index those exact persisted values to prevent index drift on conflicting ids.
+    let (fts_author, fts_group, fts_channel) = match &existing {
+        Some((_, _, old_author, old_group, old_channel, _, _)) => (
+            old_author.as_str(),
+            old_group.as_str(),
+            old_channel.as_str(),
+        ),
+        None => (
+            msg.author_id.as_str(),
+            msg.group_id.as_str(),
+            msg.channel_id.as_str(),
+        ),
+    };
+
+    // Keep external-content FTS5 synchronized using the exact delete-command protocol
+    // with the prior row's indexed values before updating `messages`.
+    let old_indexed = existing
+        .as_ref()
+        .is_some_and(|(_, old_content, _, _, _, _, old_deleted)| {
+            *old_deleted == 0 && !old_content.trim().is_empty()
+        });
+    let new_indexed = !msg.deleted && !effective_content.trim().is_empty();
+    let fts_unchanged = match &existing {
+        Some((_, old_content, _, _, _, old_id, _)) => {
+            old_indexed == new_indexed
+                && (!new_indexed || (old_content == effective_content && old_id == msg.id.as_str()))
+        }
+        None => !new_indexed,
+    };
+
+    if !fts_unchanged
+        && old_indexed
+        && let Some((rid, old_content, old_author, old_group, old_channel, old_id, _)) = &existing
+    {
+        fts_delete_entry(
+            conn,
+            *rid,
+            old_content,
+            old_author,
+            old_group,
+            old_channel,
+            old_id,
+        )?;
+    }
 
     conn.execute(
         "INSERT INTO messages (id, group_id, channel_id, author_id, timestamp_ms, content, edited_at_ms, deleted, reply_to, attachments_json, link_preview_json, pinned)
@@ -1213,7 +1627,7 @@ fn upsert_message_on_conn(conn: &Connection, msg: &ChatMessage) -> Result<(), St
             msg.channel_id.as_str(),
             msg.author_id.as_str(),
             msg.timestamp_ms as i64,
-            msg.content,
+            effective_content,
             msg.edited_at_ms.map(|v| v as i64),
             msg.deleted as i64,
             msg.reply_to.as_ref().map(MessageId::as_str),
@@ -1223,25 +1637,16 @@ fn upsert_message_on_conn(conn: &Connection, msg: &ChatMessage) -> Result<(), St
         ],
     )?;
 
-    // Keep FTS5 synchronized using O(log N) rowid lookups instead of scanning UNINDEXED message_id.
-    let rowid = match existing_rowid {
-        Some(rid) => {
-            conn.execute("DELETE FROM messages_fts WHERE rowid = ?1", params![rid])?;
-            rid
-        }
-        None => conn.last_insert_rowid(),
-    };
-    if !msg.deleted && !msg.content.trim().is_empty() {
-        conn.execute(
-            "INSERT INTO messages_fts (rowid, message_id, group_id, channel_id, content)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                rowid,
-                msg.id.as_str(),
-                msg.group_id.as_str(),
-                msg.channel_id.as_str(),
-                msg.content,
-            ],
+    if !fts_unchanged && new_indexed {
+        let rowid = existing_rowid.unwrap_or_else(|| conn.last_insert_rowid());
+        fts_insert_entry(
+            conn,
+            rowid,
+            effective_content,
+            fts_author,
+            fts_group,
+            fts_channel,
+            msg.id.as_str(),
         )?;
     }
 
@@ -1482,11 +1887,364 @@ mod tests {
             "idx_members_peer_revoked",
             "idx_emotes_group_name",
             "idx_pinned_messages_lookup",
+            "idx_known_peers_last_seen",
         ] {
             assert!(
                 names.iter().any(|n| n == expected),
                 "missing expected index {expected}; found {names:?}"
             );
         }
+    }
+
+    #[test]
+    fn external_content_fts5_search_edit_delete_diacritics_and_integrity() {
+        let db = StateDb::open_in_memory().expect("open db");
+        let gid = GroupId::new("g-fts");
+        let cid = ChannelId::new("c-fts");
+        db.upsert_group(&sample_group("g-fts")).unwrap();
+
+        let mut msg = sample_msg(
+            "m1",
+            "g-fts",
+            "c-fts",
+            "meeting at the café tomorrow morning",
+        );
+        db.upsert_message(&msg).unwrap();
+
+        // Diacritics removed by unicode61 remove_diacritics 2.
+        let hits = db.search_messages(&gid, Some(&cid), "cafe", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].snippet.contains("<b>"));
+
+        // Edit message: old token removed, new token searchable.
+        msg.content = "meeting moved to the bakery downtown".into();
+        msg.edited_at_ms = Some(200);
+        db.upsert_message(&msg).unwrap();
+        assert!(
+            db.search_messages(&gid, Some(&cid), "cafe", 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.search_messages(&gid, Some(&cid), "bakery", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Upsert with whitespace-only content removes from FTS cleanly.
+        msg.content = "   ".into();
+        db.upsert_message(&msg).unwrap();
+        assert!(
+            db.search_messages(&gid, Some(&cid), "bakery", 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Restore non-empty content then soft-delete via mark_message_deleted.
+        msg.content = "zephyr phoenix aurora".into();
+        db.upsert_message(&msg).unwrap();
+        assert_eq!(
+            db.search_messages(&gid, Some(&cid), "zephyr", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        db.mark_message_deleted(&msg.id).unwrap();
+        assert!(
+            db.search_messages(&gid, Some(&cid), "zephyr", 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Verify FTS5 internal integrity check passes cleanly.
+        let conn = db.conn.lock();
+        conn.execute(
+            "INSERT INTO messages_fts(messages_fts) VALUES('integrity-check')",
+            [],
+        )
+        .expect("FTS5 integrity-check must pass");
+    }
+
+    #[test]
+    fn legacy_standalone_fts5_migrates_losslessly_and_shrinks_db() {
+        let dir =
+            std::env::temp_dir().join(format!("truongchat_fts_migrate_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("truongchat.db");
+
+        // Build a DB with the legacy standalone FTS5 table (duplicated content).
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE groups (
+                     id TEXT PRIMARY KEY,
+                     name TEXT NOT NULL,
+                     description TEXT,
+                     icon_blob TEXT,
+                     current_epoch INTEGER NOT NULL DEFAULT 1,
+                     member_count INTEGER NOT NULL DEFAULT 1,
+                     unread_count INTEGER NOT NULL DEFAULT 0,
+                     mention_count INTEGER NOT NULL DEFAULT 0,
+                     created_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE messages (
+                     id TEXT PRIMARY KEY,
+                     group_id TEXT NOT NULL,
+                     channel_id TEXT NOT NULL,
+                     author_id TEXT NOT NULL,
+                     timestamp_ms INTEGER NOT NULL,
+                     content TEXT NOT NULL,
+                     edited_at_ms INTEGER,
+                     deleted INTEGER NOT NULL DEFAULT 0,
+                     reply_to TEXT,
+                     attachments_json TEXT NOT NULL DEFAULT '[]',
+                     link_preview_json TEXT,
+                     pinned INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE VIRTUAL TABLE messages_fts USING fts5(
+                     message_id UNINDEXED,
+                     group_id UNINDEXED,
+                     channel_id UNINDEXED,
+                     content
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO groups (id, name, created_at_ms) VALUES ('g1', 'Legacy', 1)",
+                [],
+            )
+            .unwrap();
+            for i in 0..1000 {
+                let id = format!("m{i}");
+                let content = format!(
+                    "legacy standalone message #{i} discussing distributed storage efficiency, incremental vacuum, and deduplicated full text search indexing"
+                );
+                conn.execute(
+                    "INSERT INTO messages (id, group_id, channel_id, author_id, timestamp_ms, content)
+                     VALUES (?1, 'g1', 'c1', 'peer-1', ?2, ?3)",
+                    params![id, i as i64, content],
+                )
+                .unwrap();
+                let rid = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO messages_fts (rowid, message_id, group_id, channel_id, content)
+                     VALUES (?1, ?2, 'g1', 'c1', ?3)",
+                    params![rid, id, content],
+                )
+                .unwrap();
+            }
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+
+        // Reopen with StateDb — should seamlessly migrate and rebuild external-content FTS5.
+        {
+            let db = StateDb::open(&db_path).expect("migrate legacy db");
+            let sql: String = db
+                .conn
+                .lock()
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                sql.to_ascii_lowercase().contains("content='messages'"),
+                "expected external-content FTS5, got: {sql}"
+            );
+            let hits = db
+                .search_messages(&GroupId::new("g1"), None, "deduplicated", 20)
+                .unwrap();
+            assert_eq!(hits.len(), 20);
+            db.conn
+                .lock()
+                .execute(
+                    "INSERT INTO messages_fts(messages_fts) VALUES('integrity-check')",
+                    [],
+                )
+                .expect("post-migration integrity-check");
+        }
+
+        // Also compare IDENTICAL schema standalone FTS5 vs external-content FTS5 (both with auto_vacuum = INCREMENTAL).
+        let standalone_cmp_path = dir.join("truongchat_standalone_cmp.db");
+        let standalone_cmp_size = {
+            let conn = Connection::open(&standalone_cmp_path).unwrap();
+            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
+                .unwrap();
+            conn.execute_batch(SCHEMA_SQL).unwrap();
+            conn.execute_batch(
+                "DROP TABLE messages_fts;
+                 CREATE VIRTUAL TABLE messages_fts USING fts5(
+                     message_id UNINDEXED,
+                     group_id UNINDEXED,
+                     channel_id UNINDEXED,
+                     content
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO groups (id, name, created_at_ms) VALUES ('g1', 'Standalone', 1)",
+                [],
+            )
+            .unwrap();
+            for i in 0..1000 {
+                let id = format!("m{i}");
+                let content = format!(
+                    "legacy standalone message #{i} discussing distributed storage efficiency, incremental vacuum, and deduplicated full text search indexing"
+                );
+                conn.execute(
+                    "INSERT INTO messages (id, group_id, channel_id, author_id, timestamp_ms, content)
+                     VALUES (?1, 'g1', 'c1', 'peer-1', ?2, ?3)",
+                    params![id, i as i64, content],
+                )
+                .unwrap();
+                let rid = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO messages_fts (rowid, message_id, group_id, channel_id, content)
+                     VALUES (?1, ?2, 'g1', 'c1', ?3)",
+                    params![rid, id, content],
+                )
+                .unwrap();
+            }
+            conn.execute_batch(
+                "INSERT INTO messages_fts(messages_fts) VALUES('optimize');
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .unwrap();
+            std::fs::metadata(&standalone_cmp_path).unwrap().len()
+        };
+
+        let ext_path = dir.join("truongchat_ext.db");
+        let (ext_before_delete, ext_after_delete) = {
+            let db = StateDb::open(&ext_path).unwrap();
+            db.upsert_group(&sample_group("g1")).unwrap();
+            let msgs: Vec<ChatMessage> = (0..1000)
+                .map(|i| {
+                    sample_msg(
+                        &format!("m{i}"),
+                        "g1",
+                        "c1",
+                        &format!(
+                            "legacy standalone message #{i} discussing distributed storage efficiency, incremental vacuum, and deduplicated full text search indexing"
+                        ),
+                    )
+                })
+                .collect();
+            db.upsert_messages_batch(&msgs).unwrap();
+            db.maintenance_checkpoint_with_truncate(true).unwrap();
+            let before = std::fs::metadata(&ext_path).unwrap().len();
+
+            db.delete_group(&GroupId::new("g1")).unwrap();
+            db.optimize_and_full_incremental_vacuum().unwrap();
+            let after = std::fs::metadata(&ext_path).unwrap().len();
+            (before, after)
+        };
+
+        println!(
+            "FTS5_SIZE_BENCH standalone_same_schema_b={standalone_cmp_size} external_content_b={ext_before_delete} savings_pct={:.1}% after_delete_vacuum_b={ext_after_delete} shrunk_pct={:.1}%",
+            (1.0 - (ext_before_delete as f64 / standalone_cmp_size as f64)) * 100.0,
+            (1.0 - (ext_after_delete as f64 / ext_before_delete as f64)) * 100.0,
+        );
+        assert!(
+            ext_before_delete < standalone_cmp_size,
+            "external-content FTS5 ({ext_before_delete} B) must be smaller than standalone ({standalone_cmp_size} B)"
+        );
+        assert!(
+            ext_after_delete < ext_before_delete,
+            "optimize + incremental_vacuum + TRUNCATE must shrink DB file ({ext_after_delete} B vs {ext_before_delete} B)"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn known_peers_upsert_preserves_existing_addrs() {
+        let db = StateDb::open_in_memory().unwrap();
+        let gid = GroupId::new("g-kp");
+        let peer = PeerId("peer-alpha".into());
+        db.upsert_group(&sample_group("g-kp")).unwrap();
+
+        db.upsert_known_peer(&KnownPeerRecord {
+            group_id: gid.clone(),
+            peer_id: peer.clone(),
+            relay_url: Some("https://relay.example.com".into()),
+            direct_addrs: vec!["127.0.0.1:12345".into()],
+            last_seen_ms: 100,
+        })
+        .unwrap();
+
+        // Sighting with empty addrs must advance last_seen_ms without wiping relay/direct addrs.
+        db.upsert_known_peer(&KnownPeerRecord {
+            group_id: gid.clone(),
+            peer_id: peer.clone(),
+            relay_url: None,
+            direct_addrs: Vec::new(),
+            last_seen_ms: 500,
+        })
+        .unwrap();
+
+        let peers = db.list_known_peers(&gid).unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(
+            peers[0].relay_url.as_deref(),
+            Some("https://relay.example.com")
+        );
+        assert_eq!(peers[0].direct_addrs, vec!["127.0.0.1:12345".to_owned()]);
+        assert_eq!(peers[0].last_seen_ms, 500);
+    }
+
+    #[test]
+    fn fts5_conflict_metadata_deleted_content_and_known_peers_cap() {
+        let db = StateDb::open_in_memory().unwrap();
+        let gid = GroupId::new("g-audit");
+        let cid = ChannelId::new("c-audit");
+        db.upsert_group(&sample_group("g-audit")).unwrap();
+
+        let mut msg = sample_msg("m-conflict", "g-audit", "c-audit", "original alpha phrase");
+        db.upsert_message(&msg).unwrap();
+
+        // Update with mismatched author/group/channel on conflict: FTS5 must stay in sync with
+        // the persisted row's original metadata and pass integrity-check.
+        msg.author_id = PeerId("spoofed-author".into());
+        msg.group_id = GroupId::new("other-group");
+        msg.channel_id = ChannelId::new("other-channel");
+        msg.content = "updated beta phrase".into();
+        db.upsert_message(&msg).unwrap();
+
+        let hits = db.search_messages(&gid, Some(&cid), "beta", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message.id.as_str(), "m-conflict");
+
+        // Upsert deleted = true with non-empty content must scrub content so rebuild never indexes it.
+        msg.deleted = true;
+        msg.content = "secret deleted payload".into();
+        db.upsert_message(&msg).unwrap();
+        let stored = db.get_message(&msg.id).unwrap().unwrap();
+        assert!(stored.deleted);
+        assert_eq!(stored.content, "");
+
+        db.conn
+            .lock()
+            .execute_batch("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check');")
+            .expect("FTS5 integrity-check must pass after conflict + deleted upsert");
+
+        // known_peers must cap at 128 per group, keeping the most recently seen.
+        for i in 0..160u64 {
+            db.upsert_known_peer(&KnownPeerRecord {
+                group_id: gid.clone(),
+                peer_id: PeerId(format!("peer-{i:03}")),
+                relay_url: None,
+                direct_addrs: Vec::new(),
+                last_seen_ms: 1000 + i,
+            })
+            .unwrap();
+        }
+        let peers = db.list_known_peers(&gid).unwrap();
+        assert_eq!(peers.len(), 128);
+        assert_eq!(peers[0].peer_id.as_str(), "peer-159");
+        assert_eq!(peers[127].peer_id.as_str(), "peer-032");
     }
 }

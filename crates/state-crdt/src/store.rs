@@ -5,15 +5,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use parking_lot::Mutex;
 use truongchat_protocol::{
-    CapabilityMutation, ChannelId, ChannelKind, ChannelMeta, ChatMessage, CustomEmote, EpochId,
-    EpochKeyBundle, GroupId, GroupSummary, MemberRecord, MemberRole, MessageId, PeerId,
+    BlobHash, CapabilityMutation, ChannelId, ChannelKind, ChannelMeta, ChatMessage, CustomEmote,
+    EpochId, EpochKeyBundle, GroupId, GroupSummary, MemberRecord, MemberRole, MessageId, PeerId,
     ReactionUpdate, SearchResult, ShardKey, SignedCapability, UserProfile,
 };
 
@@ -31,6 +34,10 @@ const SNAPSHOT_KIND_ARCHIVE: &str = "shard_archive";
 const SNAP_EXT: &str = ".snap";
 const DELTA_LOG_EXT: &str = ".delta.log";
 const ARCHIVE_EXT: &str = ".archive.gz";
+/// 4-byte magic prefix marking a fast-gzip-compressed active `.snap` file.
+const SNAP_COMPRESSED_MAGIC: &[u8; 4] = b"TCSG";
+/// Safety cap when decompressing an on-disk `.snap` file (256 MiB).
+const MAX_DECOMPRESSED_SNAP_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Default maximum number of active `ChannelShardDoc`s kept resident in RAM.
 pub const DEFAULT_MAX_CACHED_SHARDS: usize = 8;
@@ -170,6 +177,12 @@ impl ShardLruCache {
         self.entries.remove(key).map(|v| v.doc)
     }
 
+    fn remove_with_prefix(&mut self, prefix: &str) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|k, _| !k.starts_with(prefix));
+        before - self.entries.len()
+    }
+
     fn len(&self) -> usize {
         self.entries.len()
     }
@@ -283,6 +296,111 @@ impl StateStore {
     /// Runs passive SQLite WAL checkpointing, FTS5 segment optimization, and `PRAGMA optimize`.
     pub fn maintenance_checkpoint(&self) -> Result<(), StateCrdtError> {
         self.db.maintenance_checkpoint()
+    }
+
+    /// Runs FTS5 optimization, `PRAGMA optimize`, and WAL checkpointing.
+    /// When `truncate` is `true`, also runs `PRAGMA incremental_vacuum(200);` and
+    /// `PRAGMA wal_checkpoint(TRUNCATE);` to physically shrink `.db` and `-wal` files on disk.
+    pub fn maintenance_checkpoint_with_truncate(
+        &self,
+        truncate: bool,
+    ) -> Result<(), StateCrdtError> {
+        self.db.maintenance_checkpoint_with_truncate(truncate)
+    }
+
+    /// Completely purges ALL persisted state for `group_id`:
+    /// - evicts cached shards & group CRDT docs from RAM
+    /// - deletes all `.snap`, `.delta.log`, `.archive.gz`, and `.tmp.*` files for the group
+    /// - removes SQLite `crdt_snapshots`, `crdt_deltas`, `blob_cache`, `known_peers`,
+    ///   group rows, and external-content FTS5 entries
+    /// - runs `incremental_vacuum` + `wal_checkpoint(TRUNCATE)` so disk space is reclaimed immediately
+    ///
+    /// Returns the purged group's cached [`BlobHash`]es so `iroh-blobs` can untag them.
+    pub fn purge_group(&self, group_id: &GroupId) -> Result<Vec<BlobHash>, StateCrdtError> {
+        let prefix = format!("{group_id}_");
+        self.groups.lock().remove(group_id);
+        self.shards.lock().remove_with_prefix(&prefix);
+        self.journal_stats
+            .lock()
+            .retain(|k, _| !k.starts_with(&prefix));
+
+        if let Some(dir) = &self.shards_dir
+            && let Ok(rd) = fs::read_dir(dir)
+        {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    && name.starts_with(&prefix)
+                {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+
+        let blob_hashes = self.db.delete_blob_cache_for_group(group_id)?;
+        self.db.delete_crdt_group_data(group_id)?;
+        self.db.delete_group(group_id)?;
+        self.db.optimize_and_full_incremental_vacuum()?;
+        Ok(blob_hashes)
+    }
+
+    /// Lists all known [`ShardKey`]s for `group_id` from RAM cache, disk shard files,
+    /// SQLite CRDT tables, and current UTC month shards for every channel in the group.
+    pub fn list_group_shards(&self, group_id: &GroupId) -> Result<Vec<ShardKey>, StateCrdtError> {
+        let prefix = format!("{group_id}_");
+        let mut keys = BTreeSet::new();
+
+        for k in self.shards.lock().keys() {
+            if k.starts_with(&prefix) {
+                keys.insert(k);
+            }
+        }
+        if let Some(dir) = &self.shards_dir
+            && let Ok(rd) = fs::read_dir(dir)
+        {
+            for entry in rd.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if !name.starts_with(&prefix) {
+                    continue;
+                }
+                if let Some(stem) = name
+                    .strip_suffix(SNAP_EXT)
+                    .or_else(|| name.strip_suffix(DELTA_LOG_EXT))
+                    .or_else(|| name.strip_suffix(ARCHIVE_EXT))
+                {
+                    keys.insert(stem.to_owned());
+                }
+            }
+        }
+        for k in self.db.list_crdt_snapshot_keys(SNAPSHOT_KIND_SHARD)? {
+            if k.starts_with(&prefix) {
+                keys.insert(k);
+            }
+        }
+        for k in self.db.list_crdt_snapshot_keys(SNAPSHOT_KIND_ARCHIVE)? {
+            if k.starts_with(&prefix) {
+                keys.insert(k);
+            }
+        }
+        for k in self.db.list_crdt_delta_keys()? {
+            if k.starts_with(&prefix) {
+                keys.insert(k);
+            }
+        }
+
+        let current_ym = year_month_from_timestamp_ms(now_ms());
+        for ch in self.db.list_channels(group_id)? {
+            if let Ok(sk) = ShardKey::new(group_id.clone(), ch.id, &current_ym) {
+                keys.insert(sk.storage_key());
+            }
+        }
+
+        Ok(keys
+            .into_iter()
+            .filter_map(|k| parse_shard_storage_key(&k))
+            .collect())
     }
 
     /// Creates a new group with initial epoch key, genesis Owner record, and default `#general` text channel.
@@ -839,7 +957,8 @@ impl StateStore {
             let delta_path = dir.join(format!("{key}{DELTA_LOG_EXT}"));
 
             let base = if snap_path.exists() {
-                let bytes = fs::read(&snap_path)?;
+                let raw = fs::read(&snap_path)?;
+                let bytes = decode_snapshot_bytes(&raw)?;
                 Arc::new(ChannelShardDoc::from_snapshot(
                     shard_key.clone(),
                     Some(&self.local_peer),
@@ -862,11 +981,14 @@ impl StateStore {
                             &bytes,
                         )?)
                     }
-                    Some((_, bytes)) => Arc::new(ChannelShardDoc::from_snapshot(
-                        shard_key.clone(),
-                        Some(&self.local_peer),
-                        &bytes,
-                    )?),
+                    Some((_, raw)) => {
+                        let bytes = decode_snapshot_bytes(&raw)?;
+                        Arc::new(ChannelShardDoc::from_snapshot(
+                            shard_key.clone(),
+                            Some(&self.local_peer),
+                            &bytes,
+                        )?)
+                    }
                     None => Arc::new(ChannelShardDoc::new(
                         shard_key.clone(),
                         Some(&self.local_peer),
@@ -910,11 +1032,14 @@ impl StateStore {
                         &bytes,
                     )?)
                 }
-                Some((_, bytes)) => Arc::new(ChannelShardDoc::from_snapshot(
-                    shard_key.clone(),
-                    Some(&self.local_peer),
-                    &bytes,
-                )?),
+                Some((_, raw)) => {
+                    let bytes = decode_snapshot_bytes(&raw)?;
+                    Arc::new(ChannelShardDoc::from_snapshot(
+                        shard_key.clone(),
+                        Some(&self.local_peer),
+                        &bytes,
+                    )?)
+                }
                 None => Arc::new(ChannelShardDoc::new(
                     shard_key.clone(),
                     Some(&self.local_peer),
@@ -976,7 +1101,8 @@ impl StateStore {
 
     fn compact_shard_doc(&self, shard: &ChannelShardDoc) -> Result<(), StateCrdtError> {
         let key = shard.shard().storage_key();
-        let snap = shard.export_snapshot()?;
+        let raw_snap = shard.export_snapshot()?;
+        let snap = encode_snapshot_bytes(&raw_snap)?;
 
         if let Some(dir) = &self.shards_dir {
             let snap_path = dir.join(format!("{key}{SNAP_EXT}"));
@@ -1082,6 +1208,48 @@ impl StateStore {
 
         Ok(())
     }
+}
+
+fn encode_snapshot_bytes(raw: &[u8]) -> Result<Vec<u8>, StateCrdtError> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut encoder = GzEncoder::new(Vec::with_capacity(raw.len() / 4), Compression::fast());
+    encoder.write_all(raw)?;
+    let gz = encoder.finish()?;
+    if SNAP_COMPRESSED_MAGIC.len().saturating_add(gz.len()) < raw.len() {
+        let mut out = Vec::with_capacity(SNAP_COMPRESSED_MAGIC.len() + gz.len());
+        out.extend_from_slice(SNAP_COMPRESSED_MAGIC);
+        out.extend_from_slice(&gz);
+        Ok(out)
+    } else {
+        Ok(raw.to_vec())
+    }
+}
+
+fn decode_snapshot_bytes(bytes: &[u8]) -> Result<Vec<u8>, StateCrdtError> {
+    let gz_body = if let Some(body) = bytes.strip_prefix(SNAP_COMPRESSED_MAGIC) {
+        Some(body)
+    } else if bytes.starts_with(&[0x1f, 0x8b]) {
+        // Transparent raw gzip fallback.
+        Some(bytes)
+    } else {
+        None
+    };
+    let Some(body) = gz_body else {
+        return Ok(bytes.to_vec());
+    };
+    let mut decoder = GzDecoder::new(body).take(MAX_DECOMPRESSED_SNAP_BYTES + 1);
+    let mut out = Vec::new();
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|e| StateCrdtError::Codec(format!("decompress shard snapshot: {e}")))?;
+    if (out.len() as u64) > MAX_DECOMPRESSED_SNAP_BYTES {
+        return Err(StateCrdtError::Codec(
+            "decompressed shard snapshot exceeds safety cap".into(),
+        ));
+    }
+    Ok(out)
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StateCrdtError> {

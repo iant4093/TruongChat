@@ -376,3 +376,224 @@ async fn p2p_daemon_disk_blobs_and_svg_media_guard_e2e() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn daemon_shared_media_endpoint_leave_group_zero_orphan_and_wal_truncate() {
+    let dir = std::env::temp_dir().join(format!(
+        "tc-c2-daemon-audit-{}-{}",
+        std::process::id(),
+        uuid::Uuid::now_v7()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (events_tx, _) = tokio::sync::broadcast::channel(128);
+    let (shutdown_tx, _) = watch::channel(false);
+    let backend = P2pDaemonBackend::start(
+        P2pBackendOptions::disk_without_keyring(dir.clone()),
+        events_tx,
+        shutdown_tx,
+    )
+    .await
+    .expect("start disk-backed P2pDaemonBackend");
+
+    // 1. Shared /truongchat/media/1 endpoint registration: exact same EndpointId as P2pNode!
+    let media_transport = backend
+        .video_session()
+        .media_transport()
+        .expect("VideoSessionManager must hold live shared IrohMediaTransport");
+    assert_eq!(
+        media_transport.endpoint().id(),
+        backend.service().node().endpoint().id(),
+        "IrohMediaTransport must share the exact same iroh::Endpoint as TruongP2pService"
+    );
+
+    // 2. Create group, add soundboard clip, storage quota, and messages -> leave_group clears all!
+    let DaemonResponse::GroupCreated(group) = backend
+        .handle_request(DaemonRequest::CreateGroup {
+            name: "Cleanup Check".into(),
+            description: None,
+        })
+        .await
+    else {
+        panic!("expected GroupCreated");
+    };
+    let DaemonResponse::Channels(channels) = backend
+        .handle_request(DaemonRequest::ListChannels {
+            group_id: group.id.clone(),
+        })
+        .await
+    else {
+        panic!("expected Channels");
+    };
+    let text_ch = channels
+        .into_iter()
+        .find(|c| c.kind == ChannelKind::Text)
+        .expect("default #general channel");
+
+    for i in 0..10 {
+        let res = backend
+            .handle_request(DaemonRequest::SendMessage {
+                group_id: group.id.clone(),
+                channel_id: text_ch.id.clone(),
+                content: format!("audit message #{i} destined for zero-orphan cleanup"),
+                reply_to: None,
+                attachments: Vec::new(),
+                link_preview: None,
+            })
+            .await;
+        assert!(matches!(res, DaemonResponse::MessageSent(_)));
+    }
+
+    let _ = backend
+        .handle_request(DaemonRequest::AddSoundboardClip {
+            group_id: group.id.clone(),
+            name: "horn".into(),
+            file_path: dir.join("missing.ogg").to_string_lossy().into_owned(),
+            is_join_sound: true,
+        })
+        .await;
+    let _ = backend
+        .handle_request(DaemonRequest::UpdateStorageQuota {
+            group_id: group.id.clone(),
+            max_cache_bytes: 10 * 1024 * 1024,
+            max_blob_age_days: 7,
+        })
+        .await;
+
+    let leave_res = backend
+        .handle_request(DaemonRequest::LeaveGroup {
+            group_id: group.id.clone(),
+        })
+        .await;
+    assert_eq!(leave_res, DaemonResponse::Ack);
+
+    let DaemonResponse::Groups(remaining_groups) =
+        backend.handle_request(DaemonRequest::ListGroups).await
+    else {
+        panic!("expected Groups");
+    };
+    assert!(remaining_groups.is_empty(), "group must be purged");
+
+    let DaemonResponse::SoundboardClips(remaining_clips) = backend
+        .handle_request(DaemonRequest::ListSoundboardClips {
+            group_id: group.id.clone(),
+        })
+        .await
+    else {
+        panic!("expected SoundboardClips");
+    };
+    assert!(
+        remaining_clips.is_empty(),
+        "per-group soundboard clips must be cleared on LeaveGroup"
+    );
+
+    let shards_dir = dir.join("shards");
+    if shards_dir.exists() {
+        let prefix = format!("{}_", group.id);
+        let leftovers: Vec<_> = std::fs::read_dir(&shards_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "zero orphaned shard files allowed after LeaveGroup: {leftovers:?}"
+        );
+    }
+
+    // 3. DownloadBlob for an unknown hash returns a friendly no_seeder_online error
+    let dl_res = backend
+        .handle_request(DaemonRequest::DownloadBlob {
+            blob_hash: truongchat_protocol::BlobHash("00".repeat(32)),
+            destination_path: dir.join("missing.bin").to_string_lossy().into_owned(),
+        })
+        .await;
+    assert!(
+        matches!(dl_res, DaemonResponse::Error { ref code, .. } if code == "no_seeder_online"),
+        "expected friendly no_seeder_online error, got {dl_res:?}"
+    );
+
+    // 4. Clean shutdown truncates SQLite WAL to 0 bytes (or removes it completely).
+    backend.shutdown().await;
+    let wal_path = dir.join("truongchat.db-wal");
+    let wal_len = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(wal_len, 0, "clean shutdown must truncate -wal to 0 bytes");
+    drop(backend);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn daemon_delete_active_voice_channel_clears_voice_and_media_security() {
+    let dir = std::env::temp_dir().join(format!(
+        "tc-c3-del-voice-{}-{}",
+        std::process::id(),
+        uuid::Uuid::now_v7()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (events_tx, _) = tokio::sync::broadcast::channel(128);
+    let (shutdown_tx, _) = watch::channel(false);
+    let backend = P2pDaemonBackend::start(
+        P2pBackendOptions::disk_without_keyring(dir.clone()),
+        events_tx,
+        shutdown_tx,
+    )
+    .await
+    .expect("start disk-backed P2pDaemonBackend");
+
+    let DaemonResponse::GroupCreated(group) = backend
+        .handle_request(DaemonRequest::CreateGroup {
+            name: "Voice Group".into(),
+            description: None,
+        })
+        .await
+    else {
+        panic!("expected GroupCreated");
+    };
+
+    let DaemonResponse::Channels(channels) = backend
+        .handle_request(DaemonRequest::ListChannels {
+            group_id: group.id.clone(),
+        })
+        .await
+    else {
+        panic!("expected Channels");
+    };
+    let voice_ch = channels
+        .iter()
+        .find(|c| matches!(c.kind, truongchat_protocol::ChannelKind::Voice))
+        .expect("default Lounge voice channel")
+        .clone();
+
+    let joined = backend
+        .handle_request(DaemonRequest::JoinVoiceChannel {
+            group_id: group.id.clone(),
+            channel_id: voice_ch.id.clone(),
+        })
+        .await;
+    assert!(
+        matches!(joined, DaemonResponse::VoiceJoined(_)),
+        "expected VoiceJoined, got {joined:?}"
+    );
+    assert_eq!(
+        backend.video_session().security_group().as_ref(),
+        Some(&group.id)
+    );
+
+    let deleted = backend
+        .handle_request(DaemonRequest::DeleteChannel {
+            group_id: group.id.clone(),
+            channel_id: voice_ch.id.clone(),
+        })
+        .await;
+    assert!(matches!(deleted, DaemonResponse::Ack));
+    assert_eq!(
+        backend.video_session().security_group(),
+        None,
+        "deleting active voice channel must clear media security context"
+    );
+
+    backend.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

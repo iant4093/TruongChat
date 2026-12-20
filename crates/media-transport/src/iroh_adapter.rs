@@ -449,7 +449,7 @@ fn evict_peer_if_matching(
 pub struct IrohMediaTransport {
     endpoint: Endpoint,
     memory_lookup: MemoryLookup,
-    router: Router,
+    router: Option<Router>,
     peers: Arc<RwLock<HashMap<PeerId, Connection>>>,
     access: Arc<PeerAccessControl>,
     cipher: Arc<MediaEpochCipher>,
@@ -520,7 +520,7 @@ impl IrohMediaTransport {
         Ok(Self {
             endpoint,
             memory_lookup,
-            router,
+            router: Some(router),
             peers,
             access,
             cipher,
@@ -534,6 +534,51 @@ impl IrohMediaTransport {
             last_rung: RwLock::new(StreamQualityRung::Primary4k60),
             last_dims: RwLock::new((3840, 2160)),
         })
+    }
+
+    /// Creates an [`IrohMediaTransport`] and matching [`IrohMediaProtocol`] handler bound to an
+    /// existing shared `iroh::Endpoint` and [`MemoryLookup`], so voice datagrams and 4K60 video
+    /// GoPs reuse the exact same NAT hole-punched endpoint and `iroh::protocol::Router` as
+    /// gossip, blobs, and `/truongchat/sync/1`.
+    pub fn from_shared_endpoint(
+        endpoint: Endpoint,
+        memory_lookup: MemoryLookup,
+        config: IrohMediaConfig,
+        access: Arc<PeerAccessControl>,
+        cipher: Arc<MediaEpochCipher>,
+    ) -> (Self, IrohMediaProtocol) {
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let peers = Arc::new(RwLock::new(HashMap::new()));
+        let protocol = IrohMediaProtocol {
+            events: events_tx.clone(),
+            peers: peers.clone(),
+            access: access.clone(),
+            cipher: cipher.clone(),
+        };
+        let transport = Self {
+            endpoint,
+            memory_lookup,
+            router: None,
+            peers,
+            access,
+            cipher,
+            active_gops: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            relay_tree: Arc::new(RwLock::new(None)),
+            events_tx,
+            events_rx: Mutex::new(Some(events_rx)),
+            gop_ttl: config.gop_ttl,
+            dropped_gops: AtomicU64::new(0),
+            last_codec: RwLock::new(VideoCodec::Hevc),
+            last_rung: RwLock::new(StreamQualityRung::Primary4k60),
+            last_dims: RwLock::new((3840, 2160)),
+        };
+        (transport, protocol)
+    }
+
+    /// Returns the underlying `iroh::Endpoint`.
+    #[must_use]
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
     }
 
     /// Returns this node's [`PeerId`].
@@ -770,12 +815,19 @@ impl IrohMediaTransport {
         }
     }
 
-    /// Gracefully shuts down the protocol router and QUIC endpoint.
+    /// Gracefully shuts down the protocol router (if owned by this transport) and closes
+    /// cached media peer connections.
     pub async fn shutdown(&self) -> Result<(), MediaTransportError> {
-        self.router
-            .shutdown()
-            .await
-            .map_err(|e| MediaTransportError::Stream(format!("router shutdown: {e}")))?;
+        let cached: Vec<Connection> = self.peers.write().drain().map(|(_, c)| c).collect();
+        for conn in cached {
+            conn.close(VarInt::from_u32(0), b"shutdown");
+        }
+        if let Some(router) = &self.router {
+            router
+                .shutdown()
+                .await
+                .map_err(|e| MediaTransportError::Stream(format!("router shutdown: {e}")))?;
+        }
         Ok(())
     }
 

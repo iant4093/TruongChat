@@ -23,7 +23,7 @@ pub use crypto::{
     verify_capability_signature, verify_epoch_key_bundle, verify_invite_ticket,
     wrap_epoch_key_for_recipient, zeroize_bytes,
 };
-pub use db::{BlobCacheEntry, StateDb};
+pub use db::{BlobCacheEntry, KnownPeerRecord, StateDb};
 pub use identity::{
     DEFAULT_KEYRING_SERVICE, KeyringSecretStore, LocalIdentity, MemorySecretStore, SecretStore,
     derive_x25519_secret_bytes, verify_device_record, verify_peer_signature,

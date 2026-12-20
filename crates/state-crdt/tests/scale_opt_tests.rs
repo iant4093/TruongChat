@@ -341,3 +341,123 @@ fn scale_lru_compaction_freeze_and_query_latency() {
         fts_elapsed.as_secs_f64() * 1000.0,
     );
 }
+
+#[test]
+fn compressed_active_snap_ratio_and_legacy_uncompressed_compat() {
+    let tmp = TempDirGuard::new("compressed_snap");
+    let owner = LocalIdentity::generate(DeviceId::generate());
+    let cfg = StateStoreConfig {
+        max_cached_shards: 4,
+        compact_delta_count: 500,
+        compact_delta_bytes: 1024 * 1024,
+        auto_freeze_prior_months: false,
+    };
+
+    let store = StateStore::open_with_config(&tmp.0, owner.peer_id(), cfg.clone()).unwrap();
+    let (group, ch, _bundle) = store
+        .create_group(
+            &owner,
+            "Snap Test".into(),
+            None,
+            UserProfile {
+                display_name: "Alice".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let base_ts = 1_775_001_600_000u64; // 2026-04-01
+    let shard_key = ShardKey::new(group.id.clone(), ch.id.clone(), "2026-04").unwrap();
+    for i in 0..450u64 {
+        let msg = ChatMessage {
+            id: MessageId::generate(),
+            group_id: group.id.clone(),
+            channel_id: ch.id.clone(),
+            author_id: owner.peer_id(),
+            timestamp_ms: base_ts + i * 1000,
+            content: format!(
+                "message #{i} room-0 2026-04 conversation: testing fast gzip compression of active Loro shard snapshots on disk for TruongChat scale"
+            ),
+            edited_at_ms: None,
+            deleted: false,
+            reply_to: None,
+            attachments: Vec::new(),
+            link_preview: None,
+            reactions: Vec::new(),
+            pinned: false,
+        };
+        store.record_message(&msg).unwrap();
+    }
+
+    let raw_snap = store
+        .get_or_load_shard(&shard_key)
+        .unwrap()
+        .export_snapshot()
+        .unwrap();
+    store.compact_shard(&shard_key).unwrap();
+
+    let snap_path = store
+        .shards_dir()
+        .unwrap()
+        .join(format!("{}.snap", shard_key.storage_key()));
+    let disk_bytes = fs::read(&snap_path).expect("read compressed .snap");
+    assert!(
+        disk_bytes.starts_with(b"TCSG"),
+        "expected TCSG compressed snapshot header"
+    );
+    let ratio = raw_snap.len() as f64 / disk_bytes.len().max(1) as f64;
+    let frozen_bytes = store.archive_shard(&shard_key).unwrap();
+    let frozen_ratio = raw_snap.len() as f64 / frozen_bytes.len().max(1) as f64;
+    println!(
+        "SNAP_COMPRESS_BENCH raw_b={} active_gz_fast_b={} active_ratio={ratio:.2}x archive_gz_default_b={} archive_ratio={frozen_ratio:.2}x",
+        raw_snap.len(),
+        disk_bytes.len(),
+        frozen_bytes.len(),
+    );
+    // Active .snap keeps full Loro oplog history (higher entropy from UUIDv7 ops) compressed with fast gzip (~1.9x+).
+    // Frozen ShallowSnapshot archive strips history + default gzip (>3x).
+    assert!(
+        ratio > 1.7,
+        "expected >1.7x compression on active .snap (fast gzip over full Loro oplog), got {ratio:.2}x (raw={} B, compressed={} B)",
+        raw_snap.len(),
+        disk_bytes.len()
+    );
+    assert!(
+        frozen_ratio > 3.0,
+        "expected >3.0x compression on archived ShallowSnapshot, got {frozen_ratio:.2}x"
+    );
+    drop(store);
+
+    // Reload compressed .snap cleanly (write it back since archive_shard replaced it with .archive.gz).
+    let archive_path = store_archive_path(&tmp.0, &shard_key);
+    let _ = fs::remove_file(&archive_path);
+    fs::write(&snap_path, &disk_bytes).unwrap();
+    let reopened = StateStore::open_with_config(&tmp.0, owner.peer_id(), cfg.clone()).unwrap();
+    assert_eq!(
+        reopened
+            .get_or_load_shard(&shard_key)
+            .unwrap()
+            .list_messages()
+            .len(),
+        450
+    );
+    drop(reopened);
+
+    // Backward-compat: overwrite .snap with raw legacy uncompressed Loro snapshot bytes.
+    fs::write(&snap_path, &raw_snap).unwrap();
+    let reopened_legacy = StateStore::open_with_config(&tmp.0, owner.peer_id(), cfg).unwrap();
+    assert_eq!(
+        reopened_legacy
+            .get_or_load_shard(&shard_key)
+            .unwrap()
+            .list_messages()
+            .len(),
+        450
+    );
+}
+
+fn store_archive_path(data_dir: &std::path::Path, shard_key: &ShardKey) -> PathBuf {
+    data_dir
+        .join("shards")
+        .join(format!("{}.archive.gz", shard_key.storage_key()))
+}
