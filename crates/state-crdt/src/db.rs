@@ -1633,20 +1633,35 @@ impl StateDb {
     }
 
     /// Runs FTS5 segment optimization, SQLite `PRAGMA optimize`, and WAL checkpointing.
+    /// Also prunes expired `issued_invites` and stale `known_peers` entries older than 90 days
+    /// for peers who are no longer active members of that group.
     /// When `truncate` is `true`, also runs `PRAGMA incremental_vacuum(200);` and
     /// `PRAGMA wal_checkpoint(TRUNCATE);` to physically shrink `.db` and `-wal` files on disk.
     pub fn maintenance_checkpoint_with_truncate(
         &self,
         truncate: bool,
     ) -> Result<(), StateCrdtError> {
+        const STALE_KNOWN_PEER_RETENTION_MS: u64 = 90 * 24 * 60 * 60 * 1000;
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
+        let stale_cutoff_ms = now_ms.saturating_sub(STALE_KNOWN_PEER_RETENTION_MS);
         let conn = self.conn.lock();
         conn.execute(
             "DELETE FROM issued_invites WHERE expires_at_ms <= ?1",
             params![now_ms as i64],
+        )?;
+        conn.execute(
+            "DELETE FROM known_peers
+             WHERE last_seen_ms < ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM members m
+                   WHERE m.group_id = known_peers.group_id
+                     AND m.peer_id = known_peers.peer_id
+                     AND m.revoked = 0
+               )",
+            params![stale_cutoff_ms as i64],
         )?;
         fts_optimize(&conn, self.storage_key.is_some())?;
         conn.execute_batch("PRAGMA optimize;")?;
@@ -3370,5 +3385,78 @@ mod tests {
         assert_eq!(peers.len(), 128);
         assert_eq!(peers[0].peer_id.as_str(), "peer-159");
         assert_eq!(peers[127].peer_id.as_str(), "peer-032");
+    }
+
+    #[test]
+    fn maintenance_prunes_stale_non_member_known_peers_only() {
+        let db = StateDb::open_in_memory().unwrap();
+        let gid = GroupId::new("g-hygiene");
+        db.upsert_group(&sample_group("g-hygiene")).unwrap();
+
+        let now = now_ms();
+        let old_ts = now.saturating_sub(95 * 24 * 60 * 60 * 1000);
+        let recent_ts = now.saturating_sub(10 * 24 * 60 * 60 * 1000);
+
+        let active_member = PeerId("peer-active-old".into());
+        let revoked_member = PeerId("peer-revoked-old".into());
+        let stale_stranger = PeerId("peer-stranger-old".into());
+        let recent_stranger = PeerId("peer-stranger-recent".into());
+
+        db.upsert_member(
+            &gid,
+            &MemberRecord {
+                peer_id: active_member.clone(),
+                x25519_pubkey: X25519PublicKey::from_bytes([1u8; 32]),
+                role: MemberRole::Member,
+                profile: UserProfile::default(),
+                joined_at_ms: old_ts,
+                revoked: false,
+                revoked_at_ms: None,
+                devices: Vec::new(),
+            },
+        )
+        .unwrap();
+        db.upsert_member(
+            &gid,
+            &MemberRecord {
+                peer_id: revoked_member.clone(),
+                x25519_pubkey: X25519PublicKey::from_bytes([2u8; 32]),
+                role: MemberRole::Member,
+                profile: UserProfile::default(),
+                joined_at_ms: old_ts,
+                revoked: true,
+                revoked_at_ms: Some(old_ts),
+                devices: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        for (pid, last_seen_ms) in [
+            (&active_member, old_ts),
+            (&revoked_member, old_ts),
+            (&stale_stranger, old_ts),
+            (&recent_stranger, recent_ts),
+        ] {
+            db.upsert_known_peer(&KnownPeerRecord {
+                group_id: gid.clone(),
+                peer_id: pid.clone(),
+                relay_url: None,
+                direct_addrs: vec!["127.0.0.1:9000".into()],
+                last_seen_ms,
+            })
+            .unwrap();
+        }
+
+        db.maintenance_checkpoint_with_truncate(false).unwrap();
+        let remaining: Vec<PeerId> = db
+            .list_known_peers(&gid)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.peer_id)
+            .collect();
+        assert!(remaining.contains(&active_member));
+        assert!(remaining.contains(&recent_stranger));
+        assert!(!remaining.contains(&revoked_member));
+        assert!(!remaining.contains(&stale_stranger));
     }
 }

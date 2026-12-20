@@ -51,6 +51,8 @@ enum VoiceCmd {
     PlaySoundboardClip(DecodedSoundboardClip),
     PushInboundDatagram(VoiceDatagramPacket),
     SetOutboundSink(Option<tokio_mpsc::UnboundedSender<VoiceDatagramPacket>>),
+    SetDeviceChangeSink(Option<tokio_mpsc::UnboundedSender<Vec<AudioDeviceInfo>>>),
+    DevicesChanged(Vec<AudioDeviceInfo>),
     InjectCaptureFrame20ms(Box<[f32; AUDIO_FRAME_SAMPLES_20MS]>),
     SpeakingLevels {
         reply: mpsc::SyncSender<Vec<PeerAudioLevel>>,
@@ -94,6 +96,7 @@ impl VoiceController {
         let worker_live = Arc::clone(&is_live);
         let worker_in = Arc::clone(&inbound_count);
         let worker_out = Arc::clone(&outbound_count);
+        let rt_handle = tokio::runtime::Handle::try_current().ok();
 
         let handle = thread::Builder::new()
             .name("truongchat-voice-engine".into())
@@ -105,8 +108,12 @@ impl VoiceController {
 
                 let mut session_active = false;
                 let mut live_io: Option<LiveIoHandles> = None;
+                let mut watcher_rx: Option<tokio_mpsc::Receiver<Vec<AudioDeviceInfo>>> = None;
                 let mut outbound_sink: Option<tokio_mpsc::UnboundedSender<VoiceDatagramPacket>> =
                     None;
+                let mut device_change_sink: Option<
+                    tokio_mpsc::UnboundedSender<Vec<AudioDeviceInfo>>,
+                > = None;
                 let mut out_stereo = [0.0f32; AUDIO_FRAME_SAMPLES_20MS * 2];
                 let silence_mono = [0.0f32; AUDIO_FRAME_SAMPLES_20MS];
 
@@ -119,6 +126,62 @@ impl VoiceController {
                             if let Some(tx) = sink {
                                 let _ = tx.send(pkt);
                             }
+                        }
+                    };
+
+                let handle_device_change =
+                    |eng: &mut VoiceEngine,
+                     live_slot: &mut Option<LiveIoHandles>,
+                     live_flag: &AtomicBool,
+                     dev_sink: &Option<tokio_mpsc::UnboundedSender<Vec<AudioDeviceInfo>>>,
+                     devices: Vec<AudioDeviceInfo>| {
+                        if live_slot.is_some() {
+                            let (cap_tx, cap_rx) = RingBuffer::<f32>::new(LIVE_RING_CAPACITY);
+                            let (pb_tx, pb_rx) = RingBuffer::<f32>::new(LIVE_RING_CAPACITY);
+                            let xrun = Arc::new(AtomicBool::new(false));
+                            let xrun_clone = Arc::clone(&xrun);
+                            let restart_res = std::panic::catch_unwind(
+                                std::panic::AssertUnwindSafe(|| {
+                                    eng.restart_audio_io(cap_tx, pb_rx, xrun_clone)
+                                }),
+                            );
+                            match restart_res {
+                                Ok(Ok(())) => {
+                                    live_flag.store(true, Ordering::Relaxed);
+                                    *live_slot = Some(LiveIoHandles {
+                                        capture_rx: cap_rx,
+                                        playback_tx: pb_tx,
+                                        _xrun_flag: xrun,
+                                        capture_accum: Vec::with_capacity(
+                                            AUDIO_FRAME_SAMPLES_20MS * 2,
+                                        ),
+                                    });
+                                    tracing::info!(
+                                        devices = devices.len(),
+                                        "restarted live audio I/O after OS device change"
+                                    );
+                                }
+                                Ok(Err(err)) => {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "failed to restart live audio I/O on device change; falling back to headless mode"
+                                    );
+                                    *live_slot = None;
+                                    live_flag.store(false, Ordering::Relaxed);
+                                    eng.start_headless();
+                                }
+                                Err(_) => {
+                                    tracing::warn!(
+                                        "live audio I/O hot-swap panicked; falling back to headless mode"
+                                    );
+                                    *live_slot = None;
+                                    live_flag.store(false, Ordering::Relaxed);
+                                    eng.start_headless();
+                                }
+                            }
+                        }
+                        if let Some(tx) = dev_sink {
+                            let _ = tx.send(devices);
                         }
                     };
 
@@ -144,6 +207,7 @@ impl VoiceController {
                             } => {
                                 engine.set_epoch_id(epoch_id);
                                 live_io = None;
+                                watcher_rx = None;
                                 worker_live.store(false, Ordering::Relaxed);
                                 if live_audio {
                                     let (cap_tx, cap_rx) =
@@ -153,12 +217,15 @@ impl VoiceController {
                                     let xrun_clone = Arc::clone(&xrun);
                                     let start_res = std::panic::catch_unwind(
                                         std::panic::AssertUnwindSafe(|| {
+                                            // Enter Tokio handle so AudioDeviceWatcher::start can spawn cleanly.
+                                            let _rt_guard = rt_handle.as_ref().map(|h| h.enter());
                                             engine.start_live(cap_tx, pb_rx, xrun_clone)
                                         }),
                                     );
                                     match start_res {
-                                        Ok(Ok(_watcher_rx)) => {
+                                        Ok(Ok(rx)) => {
                                             worker_live.store(true, Ordering::Relaxed);
+                                            watcher_rx = Some(rx);
                                             live_io = Some(LiveIoHandles {
                                                 capture_rx: cap_rx,
                                                 playback_tx: pb_tx,
@@ -190,6 +257,7 @@ impl VoiceController {
                             VoiceCmd::Stop => {
                                 engine.stop();
                                 live_io = None;
+                                watcher_rx = None;
                                 worker_live.store(false, Ordering::Relaxed);
                                 session_active = false;
                             }
@@ -231,6 +299,22 @@ impl VoiceController {
                             VoiceCmd::SetOutboundSink(sink) => {
                                 outbound_sink = sink;
                             }
+                            VoiceCmd::SetDeviceChangeSink(sink) => {
+                                device_change_sink = sink;
+                            }
+                            VoiceCmd::DevicesChanged(devices) => {
+                                if session_active {
+                                    handle_device_change(
+                                        &mut engine,
+                                        &mut live_io,
+                                        &worker_live,
+                                        &device_change_sink,
+                                        devices,
+                                    );
+                                } else if let Some(tx) = &device_change_sink {
+                                    let _ = tx.send(devices);
+                                }
+                            }
                             VoiceCmd::InjectCaptureFrame20ms(frame) => {
                                 if engine.process_capture_frame_20ms(&frame).is_ok() {
                                     drain_outbound(&mut engine, &outbound_sink, &worker_out);
@@ -241,6 +325,8 @@ impl VoiceController {
                             }
                             VoiceCmd::Shutdown => {
                                 engine.stop();
+                                drop(live_io);
+                                drop(watcher_rx);
                                 worker_live.store(false, Ordering::Relaxed);
                                 break;
                             }
@@ -248,6 +334,29 @@ impl VoiceController {
                     }
 
                     if session_active {
+                        if let Some(rx) = watcher_rx.as_mut() {
+                            let mut latest = None;
+                            loop {
+                                match rx.try_recv() {
+                                    Ok(devices) => latest = Some(devices),
+                                    Err(tokio_mpsc::error::TryRecvError::Empty) => break,
+                                    Err(tokio_mpsc::error::TryRecvError::Disconnected) => {
+                                        watcher_rx = None;
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(devices) = latest {
+                                handle_device_change(
+                                    &mut engine,
+                                    &mut live_io,
+                                    &worker_live,
+                                    &device_change_sink,
+                                    devices,
+                                );
+                            }
+                        }
+
                         if let Some(io) = live_io.as_mut() {
                             while let Ok(sample) = io.capture_rx.pop() {
                                 io.capture_accum.push(sample);
@@ -388,6 +497,21 @@ impl VoiceController {
         sink: Option<tokio_mpsc::UnboundedSender<VoiceDatagramPacket>>,
     ) {
         let _ = self.cmd_tx.send(VoiceCmd::SetOutboundSink(sink));
+    }
+
+    /// Attaches (or clears) the sink receiving updated OS audio device snapshots whenever
+    /// [`truongchat_audio_engine::AudioDeviceWatcher`] detects a hot-swap change.
+    pub fn set_device_change_sink(
+        &self,
+        sink: Option<tokio_mpsc::UnboundedSender<Vec<AudioDeviceInfo>>>,
+    ) {
+        let _ = self.cmd_tx.send(VoiceCmd::SetDeviceChangeSink(sink));
+    }
+
+    /// Triggers an immediate audio device change notification and (if live OS audio is active)
+    /// restarts capture/playback I/O without dropping the active voice session.
+    pub fn notify_audio_devices_changed(&self, devices: Vec<AudioDeviceInfo>) {
+        let _ = self.cmd_tx.send(VoiceCmd::DevicesChanged(devices));
     }
 
     /// Feeds one 20 ms 48 kHz mono PCM frame through DSP + Opus encode + outbound sink.
@@ -536,4 +660,52 @@ pub fn load_or_synthesize_soundboard_clip(
         mono.push(0.15 * env * (2.0 * std::f32::consts::PI * 880.0 * t).sin());
     }
     DecodedSoundboardClip::from_mono_48k(clip_id, &mono, volume)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_change_notifies_sink_and_preserves_active_voice_session() {
+        let vc = VoiceController::spawn(VoiceConfig::default(), 77, 3);
+        let (dg_tx, mut dg_rx) = tokio_mpsc::unbounded_channel();
+        let (dev_tx, mut dev_rx) = tokio_mpsc::unbounded_channel();
+        vc.set_outbound_datagram_sink(Some(dg_tx));
+        vc.set_device_change_sink(Some(dev_tx));
+        vc.start_voice_session(3);
+        vc.add_peer(PeerId("peer-remote".into()), 99);
+
+        let updated_devices = vec![AudioDeviceInfo {
+            id: "usb-headset-1".into(),
+            name: "USB Studio Headset".into(),
+            is_input: true,
+            is_default: true,
+            is_bluetooth_hfp: false,
+            sample_rate_hz: 48_000,
+            channels: 1,
+        }];
+        vc.notify_audio_devices_changed(updated_devices.clone());
+
+        let got = dev_rx
+            .blocking_recv()
+            .expect("expected device change notification");
+        assert_eq!(got, updated_devices);
+
+        // Active voice session state (epoch, outbound sink, capture encoding) must stay intact.
+        let mut tone = [0.0f32; AUDIO_FRAME_SAMPLES_20MS];
+        for (i, sample) in tone.iter_mut().enumerate() {
+            let t = i as f32 / AUDIO_SAMPLE_RATE_HZ as f32;
+            *sample = 0.25 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+        }
+        vc.inject_capture_frame_20ms(tone);
+        let pkt = dg_rx
+            .blocking_recv()
+            .expect("outbound voice datagram must still flow after device hot-swap");
+        assert_eq!(pkt.epoch_id, 3);
+        assert_eq!(pkt.sender_ssrc, 77);
+        assert!(vc.outbound_datagram_count() >= 1);
+
+        vc.shutdown();
+    }
 }

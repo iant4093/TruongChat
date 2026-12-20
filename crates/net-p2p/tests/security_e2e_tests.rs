@@ -1282,3 +1282,127 @@ async fn offline_honest_member_catches_up_after_epoch_rotation_while_kicked_peer
     let _ = std::fs::remove_dir_all(&bob_dir);
     let _ = std::fs::remove_dir_all(&alice_dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn demoted_admin_invite_ticket_is_rejected() {
+    let alice = start_service("Alice").await;
+    let bob = start_service("Bob").await;
+    let stranger = start_service("Stranger").await;
+    let friend = start_service("Friend").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let alice_addr = alice.node().endpoint_addr();
+    let bob_addr = bob.node().endpoint_addr();
+    let bob_peer = bob.node().peer_id();
+    let group = alice
+        .create_group("Role Audit".into(), Some("Demotion test".into()))
+        .await
+        .unwrap();
+
+    // Owner Alice admits Bob as Member, then promotes Bob to Admin.
+    let (alice_ticket, _) = alice.create_invite_ticket(&group.id, 600).unwrap();
+    bob.join_group_by_ticket(&alice_ticket).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    alice
+        .set_member_role(&group.id, bob_peer.clone(), MemberRole::Admin)
+        .await
+        .unwrap();
+    bob.sync_group_and_active_shards(&group.id, alice_addr.clone())
+        .await
+        .unwrap();
+
+    assert!(
+        bob.list_members(&group.id)
+            .unwrap()
+            .iter()
+            .any(|m| m.peer_id == bob_peer && m.role == MemberRole::Admin),
+        "Bob must observe Admin promotion"
+    );
+
+    // Admin Bob creates an InviteTicket while authorized.
+    let (bob_ticket, _) = bob.create_invite_ticket(&group.id, 600).unwrap();
+    let decoded_bob_ticket = truongchat_protocol::InviteTicket::decode_ticket(&bob_ticket).unwrap();
+    // Register Bob's invite secret on Alice too so Alice's rejection proves the inviter role check
+    // specifically (not merely an unknown invite secret).
+    alice
+        .state()
+        .register_invite_secret(
+            &group.id,
+            &decoded_bob_ticket.invite_secret,
+            decoded_bob_ticket.expires_at_ms,
+        )
+        .unwrap();
+
+    // Owner Alice demotes Bob back to Member.
+    alice
+        .set_member_role(&group.id, bob_peer.clone(), MemberRole::Member)
+        .await
+        .unwrap();
+    bob.sync_group_and_active_shards(&group.id, alice_addr.clone())
+        .await
+        .unwrap();
+
+    assert!(
+        bob.list_members(&group.id)
+            .unwrap()
+            .iter()
+            .any(|m| m.peer_id == bob_peer && m.role == MemberRole::Member),
+        "Bob must observe Member demotion"
+    );
+
+    // Stranger presenting Bob's previously issued ticket MUST be rejected by BOTH Alice and Bob.
+    let resp_alice = raw_sync_rpc(
+        &stranger,
+        alice_addr,
+        &SyncRpcRequest::InviteJoin {
+            ticket_encoded: bob_ticket.clone(),
+            joiner_peer_id: stranger.node().peer_id(),
+            joiner_x25519_pubkey: stranger.identity_summary().x25519_pubkey,
+            profile: UserProfile::default(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(resp_alice, SyncRpcResponse::Error { .. }),
+        "Alice must reject demoted-admin InviteTicket, got {resp_alice:?}"
+    );
+
+    let resp_bob = raw_sync_rpc(
+        &stranger,
+        bob_addr,
+        &SyncRpcRequest::InviteJoin {
+            ticket_encoded: bob_ticket,
+            joiner_peer_id: stranger.node().peer_id(),
+            joiner_x25519_pubkey: stranger.identity_summary().x25519_pubkey,
+            profile: UserProfile::default(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(resp_bob, SyncRpcResponse::Error { .. }),
+        "demoted Bob must reject his own prior InviteTicket, got {resp_bob:?}"
+    );
+
+    let stranger_peer = stranger.node().peer_id();
+    assert!(
+        alice
+            .list_members(&group.id)
+            .unwrap()
+            .iter()
+            .all(|m| m.peer_id != stranger_peer)
+    );
+    assert!(
+        bob.list_members(&group.id)
+            .unwrap()
+            .iter()
+            .all(|m| m.peer_id != stranger_peer)
+    );
+
+    // Confirm Owner Alice's own active ticket still admits legitimate peers.
+    friend.join_group_by_ticket(&alice_ticket).await.unwrap();
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+    stranger.shutdown().await.unwrap();
+    friend.shutdown().await.unwrap();
+}

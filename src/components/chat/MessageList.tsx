@@ -67,6 +67,19 @@ function formatShortTime(timestampMs: number): string {
   });
 }
 
+function formatFullTimestamp(timestampMs: number): string {
+  if (!Number.isFinite(timestampMs) || timestampMs <= 0) return '';
+  return new Date(timestampMs).toLocaleString(undefined, {
+    weekday: 'long',
+    month: 'long',
+    day: 'numeric',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
 function findFirstVisibleIndex(offsets: Float64Array, count: number, scrollTop: number): number {
   let lo = 0;
   let hi = count;
@@ -193,6 +206,7 @@ const MessageRow: React.FC<MessageRowProps> = React.memo(
     const rowRef = useRef<HTMLDivElement | null>(null);
     const authorName = author?.profile.display_name ?? msg.author_id.slice(0, 8);
     const shortTime = formatShortTime(msg.timestamp_ms);
+    const fullTimestamp = formatFullTimestamp(msg.timestamp_ms);
 
     useLayoutEffect(() => {
       const el = rowRef.current;
@@ -235,7 +249,7 @@ const MessageRow: React.FC<MessageRowProps> = React.memo(
         >
           <div className="chat-message-avatar-col">
             {isGrouped ? (
-              <span className="chat-message-gutter-time muted" title={formatRelativeTime(msg.timestamp_ms)}>
+              <span className="chat-message-gutter-time muted" title={fullTimestamp}>
                 {shortTime}
               </span>
             ) : (
@@ -266,7 +280,7 @@ const MessageRow: React.FC<MessageRowProps> = React.memo(
                     {author.role}
                   </span>
                 )}
-                <span className="chat-message-time muted">
+                <span className="chat-message-time muted" title={fullTimestamp}>
                   {formatRelativeTime(msg.timestamp_ms)}
                 </span>
                 {msg.edited_at_ms && <span className="muted chat-edited-tag">(edited)</span>}

@@ -95,6 +95,7 @@ pub enum ReceivedMediaEvent {
 
 struct ActiveGopStream {
     gop_id: u32,
+    conn_stable_id: usize,
     opened_at: Instant,
     ttl: Duration,
     stream: SendStream,
@@ -237,12 +238,22 @@ fn decode_bounded_voice_datagram(bytes: &[u8]) -> Result<VoiceDatagramPacket, Me
 }
 
 /// Incoming `/truongchat/media/1` protocol handler spawning datagram and uni-stream readers.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct IrohMediaProtocol {
     events: mpsc::UnboundedSender<ReceivedMediaEvent>,
     peers: Arc<RwLock<HashMap<PeerId, Connection>>>,
+    active_gops: Arc<tokio::sync::Mutex<HashMap<GopKey, ActiveGopStream>>>,
     access: Arc<PeerAccessControl>,
     cipher: Arc<MediaEpochCipher>,
+}
+
+impl std::fmt::Debug for IrohMediaProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IrohMediaProtocol")
+            .field("peer_count", &self.peers.read().len())
+            .field("access_enforced", &self.access.is_enforced())
+            .finish()
+    }
 }
 
 impl ProtocolHandler for IrohMediaProtocol {
@@ -264,6 +275,7 @@ impl ProtocolHandler for IrohMediaProtocol {
             peer_id,
             connection,
             self.peers.clone(),
+            self.active_gops.clone(),
             self.access.clone(),
             self.cipher.clone(),
             self.events.clone(),
@@ -276,6 +288,7 @@ fn spawn_connection_readers(
     peer_id: PeerId,
     connection: Connection,
     peers: Arc<RwLock<HashMap<PeerId, Connection>>>,
+    active_gops: Arc<tokio::sync::Mutex<HashMap<GopKey, ActiveGopStream>>>,
     access: Arc<PeerAccessControl>,
     cipher: Arc<MediaEpochCipher>,
     events: mpsc::UnboundedSender<ReceivedMediaEvent>,
@@ -287,6 +300,7 @@ fn spawn_connection_readers(
     let dg_peer = peer_id.clone();
     let dg_tx = events.clone();
     let dg_peers = peers.clone();
+    let dg_gops = active_gops.clone();
     let dg_access = access.clone();
     let dg_cipher = cipher.clone();
     tokio::spawn(async move {
@@ -330,6 +344,7 @@ fn spawn_connection_readers(
             }
         }
         evict_peer_if_matching(&dg_peers, &dg_peer, conn_id);
+        evict_gops_for_connection(&dg_gops, &dg_peer, conn_id).await;
     });
 
     // Priorities 1-4: unidirectional streams demultiplexed by leading `MediaStreamKind` byte.
@@ -337,6 +352,7 @@ fn spawn_connection_readers(
     let uni_peer = peer_id;
     let uni_tx = events;
     let uni_peers = peers;
+    let uni_gops = active_gops;
     let stream_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_UNI_STREAMS_PER_PEER));
     tokio::spawn(async move {
         while let Ok(mut recv) = uni_conn.accept_uni().await {
@@ -479,6 +495,7 @@ fn spawn_connection_readers(
             });
         }
         evict_peer_if_matching(&uni_peers, &uni_peer, conn_id);
+        evict_gops_for_connection(&uni_gops, &uni_peer, conn_id).await;
     });
 }
 
@@ -494,6 +511,22 @@ fn evict_peer_if_matching(
     {
         map.remove(peer_id);
     }
+}
+
+async fn evict_gops_for_connection(
+    active_gops: &tokio::sync::Mutex<HashMap<GopKey, ActiveGopStream>>,
+    peer_id: &PeerId,
+    stable_id: usize,
+) {
+    let mut gops = active_gops.lock().await;
+    gops.retain(|(p, _), active| {
+        if p == peer_id && active.conn_stable_id == stable_id {
+            cancel_gop_stream(&mut active.stream, RESET_CODE_GOP_TTL_EXPIRED);
+            false
+        } else {
+            true
+        }
+    });
 }
 
 /// Concrete [`MediaTransport`] backed by `iroh 1.7.0` / `noq 1.7.0` over `/truongchat/media/1`.
@@ -558,9 +591,11 @@ impl IrohMediaTransport {
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let peers = Arc::new(RwLock::new(HashMap::new()));
+        let active_gops = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let protocol = IrohMediaProtocol {
             events: events_tx.clone(),
             peers: peers.clone(),
+            active_gops: active_gops.clone(),
             access: access.clone(),
             cipher: cipher.clone(),
         };
@@ -575,7 +610,7 @@ impl IrohMediaTransport {
             peers,
             access,
             cipher,
-            active_gops: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            active_gops,
             relay_tree: Arc::new(RwLock::new(None)),
             events_tx,
             events_rx: Mutex::new(Some(events_rx)),
@@ -600,9 +635,11 @@ impl IrohMediaTransport {
     ) -> (Self, IrohMediaProtocol) {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let peers = Arc::new(RwLock::new(HashMap::new()));
+        let active_gops = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let protocol = IrohMediaProtocol {
             events: events_tx.clone(),
             peers: peers.clone(),
+            active_gops: active_gops.clone(),
             access: access.clone(),
             cipher: cipher.clone(),
         };
@@ -613,7 +650,7 @@ impl IrohMediaTransport {
             peers,
             access,
             cipher,
-            active_gops: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            active_gops,
             relay_tree: Arc::new(RwLock::new(None)),
             events_tx,
             events_rx: Mutex::new(Some(events_rx)),
@@ -728,6 +765,11 @@ impl IrohMediaTransport {
         self.peers.read().len()
     }
 
+    /// Returns the number of active outbound GoP stream entries retained in memory.
+    pub async fn active_gop_count(&self) -> usize {
+        self.active_gops.lock().await.len()
+    }
+
     /// Connects directly to a peer over `/truongchat/media/1` and registers the connection.
     ///
     /// Reuses an existing open cached connection for the peer (avoiding a redundant QUIC
@@ -756,6 +798,7 @@ impl IrohMediaTransport {
             peer_id.clone(),
             connection,
             self.peers.clone(),
+            self.active_gops.clone(),
             self.access.clone(),
             self.cipher.clone(),
             self.events_tx.clone(),
@@ -808,6 +851,7 @@ impl IrohMediaTransport {
                 key.clone(),
                 ActiveGopStream {
                     gop_id: frame.gop_id,
+                    conn_stable_id: conn.stable_id(),
                     opened_at: Instant::now(),
                     ttl,
                     stream,
@@ -875,6 +919,12 @@ impl IrohMediaTransport {
     /// Gracefully shuts down the protocol router (if owned by this transport) and closes
     /// cached media peer connections.
     pub async fn shutdown(&self) -> Result<(), MediaTransportError> {
+        {
+            let mut gops = self.active_gops.lock().await;
+            for (_, mut active) in gops.drain() {
+                cancel_gop_stream(&mut active.stream, RESET_CODE_GOP_TTL_EXPIRED);
+            }
+        }
         let cached: Vec<Connection> = self.peers.write().drain().map(|(_, c)| c).collect();
         for conn in cached {
             conn.close(VarInt::from_u32(0), b"shutdown");
@@ -1025,11 +1075,26 @@ impl MediaTransport for IrohMediaTransport {
 
     fn publish_relay_telemetry(&self, telemetry: RelayTelemetry) -> TransportFuture<'_, ()> {
         Box::pin(async move {
-            let peer_ids: Vec<PeerId> = {
+            let live_peers: HashMap<PeerId, usize> = {
                 let mut peers = self.peers.write();
                 peers.retain(|_, conn| conn.close_reason().is_none());
-                peers.keys().cloned().collect()
+                peers
+                    .iter()
+                    .map(|(p, conn)| (p.clone(), conn.stable_id()))
+                    .collect()
             };
+            {
+                let mut gops = self.active_gops.lock().await;
+                gops.retain(|(p, _), active| {
+                    if live_peers.get(p).copied() == Some(active.conn_stable_id) {
+                        true
+                    } else {
+                        cancel_gop_stream(&mut active.stream, RESET_CODE_GOP_TTL_EXPIRED);
+                        false
+                    }
+                });
+            }
+            let peer_ids: Vec<PeerId> = live_peers.into_keys().collect();
             let msg = MediaControlMessage::TelemetryHeartbeat(telemetry);
             for peer_id in peer_ids {
                 let _ = self.send_control_message(&peer_id, &msg).await;
@@ -1369,6 +1434,56 @@ mod tests {
             !saw_video_frame,
             "malicious >4 MiB video frame length prefix must never emit VideoFrame"
         );
+
+        let _ = sender.shutdown().await;
+        let _ = receiver.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn active_gops_evicted_on_connection_close_and_revoke() {
+        let cfg = IrohMediaConfig {
+            use_relays: false,
+            gop_ttl: DEFAULT_GOP_TTL,
+        };
+        let sender = IrohMediaTransport::start(rand_secret(), cfg.clone())
+            .await
+            .expect("sender");
+        let receiver = IrohMediaTransport::start(rand_secret(), cfg)
+            .await
+            .expect("receiver");
+        let rx_pid = sender
+            .connect_peer(receiver.endpoint_addr())
+            .await
+            .expect("connect");
+
+        let frame = EncodedVideoFrame {
+            track_rung: StreamQualityRung::Primary4k60,
+            gop_id: 1,
+            frame_index: 0,
+            is_keyframe: true,
+            codec: VideoCodec::H264,
+            width: 1280,
+            height: 720,
+            pts_us: 0,
+            data: vec![0x42; 64],
+        };
+        sender
+            .send_video_frame(&rx_pid, &frame)
+            .await
+            .expect("send frame");
+        assert_eq!(sender.active_gop_count().await, 1);
+
+        // Natural peer disconnect must evict BOTH cached connection and active_gops entry.
+        let conn = sender.peer_connection(&rx_pid).unwrap();
+        conn.close(VarInt::from_u32(0), b"peer disconnected");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline
+            && (sender.cached_peer_count() > 0 || sender.active_gop_count().await > 0)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(sender.cached_peer_count(), 0);
+        assert_eq!(sender.active_gop_count().await, 0);
 
         let _ = sender.shutdown().await;
         let _ = receiver.shutdown().await;

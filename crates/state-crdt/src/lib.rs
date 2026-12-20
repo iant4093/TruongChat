@@ -40,7 +40,7 @@ pub use media_guard::{
 };
 pub use store::{
     DEFAULT_COMPACT_DELTA_BYTES, DEFAULT_COMPACT_DELTA_COUNT, DEFAULT_MAX_CACHED_SHARDS,
-    StateStore, StateStoreConfig, StoreWriteMetrics,
+    StateStore, StateStoreConfig, StoreWriteMetrics, sweep_orphan_temp_files,
 };
 
 use std::time::{SystemTime, UNIX_EPOCH};

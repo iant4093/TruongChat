@@ -168,7 +168,7 @@ fn raw_disk_byte_scan_proves_zero_plaintext_on_disk() {
                 peer_id: PeerId("peer-bob".into()),
                 relay_url: Some(secret_relay.into()),
                 direct_addrs: vec![secret_addr.into()],
-                last_seen_ms: hot_ts,
+                last_seen_ms: truongchat_state_crdt::now_ms(),
             })
             .expect("upsert known peer");
 

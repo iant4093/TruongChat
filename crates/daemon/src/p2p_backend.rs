@@ -14,19 +14,20 @@ use truongchat_media_transport::{
 };
 use truongchat_net_p2p::{BlobStoreConfig, NetP2pError, P2pConfig, TruongP2pService};
 use truongchat_protocol::{
-    AppLockStatus, BlobHash, BlobTransferDirection, BlobTransferProgress, BlobTransferState,
-    ChannelId, ChannelKind, ConnectionHealth, DaemonEvent, DaemonRequest, DaemonResponse,
-    DaemonStatus, DeviceId, DevicePairingChallenge, DeviceRecord, GroupId, LocalIdentitySummary,
-    MAX_ATTACHMENTS_PER_MESSAGE, MAX_CHANNEL_NAME_LEN, MAX_CHANNELS_PER_GROUP, MAX_EMOTE_NAME_LEN,
-    MAX_EMOTES_PER_GROUP, MAX_GROUP_MEMBERS, MAX_GROUP_NAME_LEN, MAX_LINK_PREVIEW_THUMB_BYTES,
-    MAX_MESSAGE_BYTES, MAX_SOUNDBOARD_CLIPS_PER_GROUP, PROTOCOL_VERSION, PeerId, ScreenShareConfig,
-    SignatureHex, SoundboardClip, StorageQuotaConfig, StreamQualityRung, UserProfile, UserStatus,
-    VideoCodec, VoiceConfig, VoiceDatagramPacket, VoicePresenceSnapshot, VoiceRosterEntry,
+    AppLockStatus, AudioDeviceInfo, BlobHash, BlobTransferDirection, BlobTransferProgress,
+    BlobTransferState, ChannelId, ChannelKind, ConnectionHealth, DaemonEvent, DaemonRequest,
+    DaemonResponse, DaemonStatus, DeviceId, DevicePairingChallenge, DeviceRecord, GroupId,
+    LocalIdentitySummary, MAX_ATTACHMENTS_PER_MESSAGE, MAX_CHANNEL_NAME_LEN,
+    MAX_CHANNELS_PER_GROUP, MAX_EMOTE_NAME_LEN, MAX_EMOTES_PER_GROUP, MAX_GROUP_MEMBERS,
+    MAX_GROUP_NAME_LEN, MAX_LINK_PREVIEW_THUMB_BYTES, MAX_MESSAGE_BYTES,
+    MAX_SOUNDBOARD_CLIPS_PER_GROUP, PROTOCOL_VERSION, PeerId, ScreenShareConfig, SignatureHex,
+    SoundboardClip, StorageQuotaConfig, StreamQualityRung, UserProfile, UserStatus, VideoCodec,
+    VoiceConfig, VoiceDatagramPacket, VoicePresenceSnapshot, VoiceRosterEntry,
 };
 use truongchat_state_crdt::{
     AppVault, KeyringSecretStore, LocalIdentity, MemorySecretStore, SecretStore, StateCrdtError,
-    StateStore, StorageKey, VaultKdfParams, now_ms, verify_device_record, verify_peer_signature,
-    zeroize_bytes,
+    StateStore, StorageKey, VaultKdfParams, now_ms, sweep_orphan_temp_files, verify_device_record,
+    verify_peer_signature, zeroize_bytes,
 };
 
 use crate::backend::{BackendFuture, DaemonBackend};
@@ -244,6 +245,15 @@ impl P2pDaemonBackend {
     ) -> Result<Self, DaemonError> {
         if let Some(ref dir) = options.data_dir {
             std::fs::create_dir_all(dir)?;
+            let swept_root = sweep_orphan_temp_files(dir);
+            let swept_shards = sweep_orphan_temp_files(&dir.join("shards"));
+            if swept_root + swept_shards > 0 {
+                tracing::info!(
+                    swept_root,
+                    swept_shards,
+                    "cleaned up orphaned atomic-write temp files on startup"
+                );
+            }
         }
 
         let kdf_params = options.vault_kdf.unwrap_or_default();
@@ -349,6 +359,8 @@ impl P2pDaemonBackend {
         let voice = Arc::new(VoiceController::spawn(initial_voice_cfg, local_ssrc, 1));
         let (out_voice_tx, out_voice_rx) = tokio_mpsc::unbounded_channel::<VoiceDatagramPacket>();
         voice.set_outbound_datagram_sink(Some(out_voice_tx));
+        let (dev_chg_tx, dev_chg_rx) = tokio_mpsc::unbounded_channel::<Vec<AudioDeviceInfo>>();
+        voice.set_device_change_sink(Some(dev_chg_tx));
         let soundboard_clips = load_encrypted_json::<BTreeMap<GroupId, Vec<SoundboardClip>>>(
             self.data_dir.as_deref(),
             SOUNDBOARD_FILE,
@@ -512,6 +524,7 @@ impl P2pDaemonBackend {
                 transport,
                 media_rx,
                 out_voice_rx,
+                Some(dev_chg_rx),
                 pump_service,
                 pump_voice,
                 pump_video,
@@ -557,6 +570,7 @@ impl P2pDaemonBackend {
             let _ = transport.shutdown().await;
         }
         unlocked.voice.set_outbound_datagram_sink(None);
+        unlocked.voice.set_device_change_sink(None);
         unlocked.voice.stop_voice_session();
         unlocked.voice.shutdown();
 
@@ -2713,6 +2727,7 @@ impl DaemonBackend for P2pDaemonBackend {
             }
             if let Some(mut unlocked) = taken {
                 unlocked.voice.set_outbound_datagram_sink(None);
+                unlocked.voice.set_device_change_sink(None);
                 unlocked.voice.shutdown();
                 if let Some(handle) = unlocked.media_pump.take() {
                     handle.abort();
@@ -2778,6 +2793,7 @@ async fn run_media_pump(
     transport: Arc<IrohMediaTransport>,
     mut media_rx: Option<tokio_mpsc::UnboundedReceiver<ReceivedMediaEvent>>,
     mut out_voice_rx: tokio_mpsc::UnboundedReceiver<VoiceDatagramPacket>,
+    mut dev_chg_rx: Option<tokio_mpsc::UnboundedReceiver<Vec<AudioDeviceInfo>>>,
     service: Arc<TruongP2pService>,
     voice: Arc<VoiceController>,
     video: Arc<VideoSessionManager>,
@@ -2923,6 +2939,18 @@ async fn run_media_pump(
                     | ReceivedMediaEvent::VideoGopReset { .. }
                     | ReceivedMediaEvent::ScreenShareAudio { .. } => {}
                 }
+            }
+            changed_devices = async {
+                match dev_chg_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(devices) = changed_devices else {
+                    dev_chg_rx = None;
+                    continue;
+                };
+                let _ = events.send(DaemonEvent::AudioDeviceChanged(devices));
             }
             _ = levels_tick.tick() => {
                 let in_voice = runtime.lock().voice.is_some();

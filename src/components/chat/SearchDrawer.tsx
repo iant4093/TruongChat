@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { Hash, Search, X } from 'lucide-react';
 import { useChatStore } from '../../store/useChatStore';
+import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { formatRelativeTime } from '../../lib/format';
 import { parseSearchQuery, toggleSearchFilterToken } from '../../lib/searchFilters';
 
@@ -17,6 +18,26 @@ export const SearchDrawer: React.FC<{
   const setSearchQuery = useChatStore((s) => s.setSearchQuery);
   const runSearch = useChatStore((s) => s.runSearch);
   const closeSearch = useChatStore((s) => s.closeSearch);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    const token = pushEscapeLayer();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isTopEscapeLayer(token)) {
+        e.preventDefault();
+        e.stopPropagation();
+        setSearchQuery('');
+        closeSearch();
+        const input = document.querySelector<HTMLInputElement>('[data-chat-search-input="true"]');
+        input?.blur();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown, true);
+      popEscapeLayer(token);
+    };
+  }, [searchOpen, setSearchQuery, closeSearch]);
 
   if (!searchOpen) return null;
 
@@ -104,7 +125,7 @@ export const SearchDrawer: React.FC<{
         {searchLoading ? (
           <div className="muted chat-search-empty">Searching messages…</div>
         ) : searchResults.length === 0 ? (
-          <div className="muted chat-search-empty">No matching messages in this group.</div>
+          <div className="muted chat-search-empty">No messages matched your search.</div>
         ) : (
           searchResults.map((res) => {
             const ch = channels.find((c) => c.id === res.message.channel_id);

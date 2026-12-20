@@ -264,6 +264,15 @@ impl StateStore {
         fs::create_dir_all(data_dir)?;
         let shards_dir = data_dir.join("shards");
         fs::create_dir_all(&shards_dir)?;
+        let swept_root = sweep_orphan_temp_files(data_dir);
+        let swept_shards = sweep_orphan_temp_files(&shards_dir);
+        if swept_root + swept_shards > 0 {
+            tracing::info!(
+                swept_root,
+                swept_shards,
+                "swept orphaned atomic-write temp files during StateStore startup"
+            );
+        }
         let db = match storage_key.clone() {
             Some(key) => Arc::new(StateDb::open_encrypted(
                 &data_dir.join("truongchat.db"),
@@ -1556,4 +1565,127 @@ fn parse_shard_storage_key(storage_key: &str) -> Option<ShardKey> {
 
 fn group_snapshot_key(group_id: &GroupId) -> String {
     format!("group_{group_id}")
+}
+
+/// Removes orphaned atomic-write temp files (`*.tmp.<pid>` or `*.tmp.<pid>.<seq>`) left behind
+/// in `dir` after a crash or power loss.
+///
+/// Never deletes active files (`.db`, `.snap`, `.delta.log`, `.archive.gz`, `vault.json`,
+/// `ipc.token`), directories, symlinks, or temp files belonging to the current process PID.
+pub fn sweep_orphan_temp_files(dir: &Path) -> usize {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let self_pid = std::process::id();
+    let mut removed = 0usize;
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if is_orphan_temp_file_name(name_str, self_pid) && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn is_orphan_temp_file_name(name: &str, self_pid: u32) -> bool {
+    let Some((prefix, suffix)) = name.rsplit_once(".tmp.") else {
+        return false;
+    };
+    if prefix.is_empty() || suffix.is_empty() {
+        return false;
+    }
+    let mut parts = suffix.split('.');
+    let Some(pid_part) = parts.next() else {
+        return false;
+    };
+    if pid_part.is_empty() || !pid_part.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if pid_part.parse::<u32>().ok() == Some(self_pid) {
+        return false;
+    }
+    if let Some(seq_part) = parts.next() {
+        if seq_part.is_empty() || !seq_part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        if parts.next().is_some() {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_sweep_removes_only_orphan_temp_files() {
+        let dir =
+            std::env::temp_dir().join(format!("truongchat-orphan-sweep-{}", uuid::Uuid::now_v7()));
+        let shards = dir.join("shards");
+        fs::create_dir_all(&shards).unwrap();
+
+        let root_orphan = dir.join("orphan.tmp.99999");
+        let root_orphan_seq = dir.join("vault.json.tmp.99998.1");
+        let shard_orphan = shards.join("g1_c1_2026-12.snap.tmp.99997.4");
+        let keep_vault = dir.join("vault.json");
+        let keep_token = dir.join("ipc.token");
+        let keep_snap = shards.join("g1_c1_2026-12.snap");
+        let keep_delta = shards.join("g1_c1_2026-12.delta.log");
+        let keep_archive = shards.join("g1_c1_2026-01.archive.gz");
+        let keep_non_numeric = dir.join("notes.tmp.keep");
+
+        for p in [
+            &root_orphan,
+            &root_orphan_seq,
+            &shard_orphan,
+            &keep_vault,
+            &keep_token,
+            &keep_snap,
+            &keep_delta,
+            &keep_archive,
+            &keep_non_numeric,
+        ] {
+            fs::write(p, b"data").unwrap();
+        }
+
+        let store = StateStore::open(&dir, PeerId("peer-sweep".into())).unwrap();
+        assert!(dir.join("truongchat.db").exists());
+        assert!(!root_orphan.exists(), "root orphan.tmp.99999 must be swept");
+        assert!(
+            !root_orphan_seq.exists(),
+            "root vault.json.tmp.<pid>.<seq> must be swept"
+        );
+        assert!(
+            !shard_orphan.exists(),
+            "shard orphan temp file must be swept"
+        );
+        for p in [
+            &keep_vault,
+            &keep_token,
+            &keep_snap,
+            &keep_delta,
+            &keep_archive,
+            &keep_non_numeric,
+        ] {
+            assert!(
+                p.exists(),
+                "active file {} must NEVER be deleted",
+                p.display()
+            );
+        }
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

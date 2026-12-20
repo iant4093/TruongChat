@@ -120,6 +120,19 @@ export const Titlebar: React.FC<{
                   setSearchQuery(next);
                   if (!next.trim()) closeSearch();
                 }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    // When SearchDrawer is mounted, its escapeStack capture listener owns Escape.
+                    if (document.querySelector('[role="region"][aria-label="Search results"]')) {
+                      return;
+                    }
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSearchQuery('');
+                    closeSearch();
+                    searchInputRef.current?.blur();
+                  }
+                }}
               />
               {searchQuery && (
                 <button

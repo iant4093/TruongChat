@@ -1388,7 +1388,27 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       return;
     }
     if ('AudioDeviceChanged' in event) {
-      set({ audioDevices: event.AudioDeviceChanged });
+      const devices = event.AudioDeviceChanged;
+      const currentConfig = get().voiceConfig;
+      const inputMissing = Boolean(
+        currentConfig?.input_device_id &&
+          !devices.some((d) => d.is_input && d.id === currentConfig.input_device_id),
+      );
+      const outputMissing = Boolean(
+        currentConfig?.output_device_id &&
+          !devices.some((d) => !d.is_input && d.id === currentConfig.output_device_id),
+      );
+      if (currentConfig && (inputMissing || outputMissing)) {
+        const nextConfig: VoiceConfig = {
+          ...currentConfig,
+          input_device_id: inputMissing ? null : currentConfig.input_device_id,
+          output_device_id: outputMissing ? null : currentConfig.output_device_id,
+        };
+        set({ audioDevices: devices, voiceConfig: nextConfig });
+        toast.info('Audio device disconnected — switched to system default.');
+        return;
+      }
+      set({ audioDevices: devices });
       return;
     }
     if ('RelayTreeUpdated' in event) {
