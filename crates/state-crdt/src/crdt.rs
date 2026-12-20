@@ -300,6 +300,14 @@ impl GroupCrdtDoc {
                         max: MAX_GROUP_MEMBERS,
                     });
                 }
+                if let Some(prev) = &existing
+                    && prev.revoked
+                    && issuer.role != MemberRole::Owner
+                {
+                    return Err(StateCrdtError::Unauthorized(
+                        "only Owner can re-admit a revoked member".into(),
+                    ));
+                }
                 if member.role == MemberRole::Owner && issuer.role != MemberRole::Owner {
                     return Err(StateCrdtError::Unauthorized(
                         "only Owner can add another Owner".into(),

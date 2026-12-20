@@ -368,7 +368,7 @@ pub mod windows_loopback {
             let wave_format = WaveFormat::new(
                 32,
                 32,
-                &SampleType::Float,
+                SampleType::Float,
                 AUDIO_SAMPLE_RATE_HZ as usize,
                 2,
                 None,
@@ -378,7 +378,7 @@ pub mod windows_loopback {
                 buffer_duration_hns: 200_000, // 20 ms
             };
             client
-                .initialize_client(&wave_format, &Direction::Capture, &mode)
+                .initialize_client(&wave_format, Direction::Capture, mode, None)
                 .map_err(|e| {
                     AudioEngineError::Backend(format!(
                         "WASAPI process loopback initialize_client failed: {e}"

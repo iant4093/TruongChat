@@ -14,10 +14,14 @@ pub mod store;
 
 pub use crdt::{ChannelShardDoc, GroupCrdtDoc, year_month_from_timestamp_ms};
 pub use crypto::{
-    EpochKey, create_epoch_key_bundle, create_invite_ticket, decode_and_verify_invite_ticket,
-    decrypt_crdt_delta, decrypt_delta_frame, encrypt_crdt_delta, encrypt_delta_frame,
-    sign_capability, unwrap_epoch_key, verify_capability_signature, verify_epoch_key_bundle,
-    verify_invite_ticket, wrap_epoch_key_for_recipient,
+    BLOB_ENCRYPTED_HEADER_BYTES, BLOB_ENCRYPTED_MAGIC, EpochKey, GOSSIP_ENVELOPE_HEADER_BYTES,
+    GOSSIP_ENVELOPE_MAGIC, constant_time_eq, create_epoch_key_bundle, create_invite_ticket,
+    decode_and_verify_invite_ticket, decrypt_blob_bytes, decrypt_crdt_delta, decrypt_delta_frame,
+    decrypt_gossip_envelope, encrypt_blob_bytes, encrypt_crdt_delta, encrypt_delta_frame,
+    encrypt_gossip_envelope, invite_secret_digest, is_encrypted_blob, is_encrypted_gossip_envelope,
+    peek_blob_epoch, peek_gossip_envelope_epoch, sign_capability, unwrap_epoch_key,
+    verify_capability_signature, verify_epoch_key_bundle, verify_invite_ticket,
+    wrap_epoch_key_for_recipient, zeroize_bytes,
 };
 pub use db::{BlobCacheEntry, StateDb};
 pub use identity::{
@@ -28,7 +32,10 @@ pub use media_guard::{
     ImageDimensions, ImageFormat, MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS,
     validate_media_mime_and_bytes,
 };
-pub use store::StateStore;
+pub use store::{
+    DEFAULT_COMPACT_DELTA_BYTES, DEFAULT_COMPACT_DELTA_COUNT, DEFAULT_MAX_CACHED_SHARDS,
+    StateStore, StateStoreConfig, StoreWriteMetrics,
+};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;

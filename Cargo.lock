@@ -7550,6 +7550,7 @@ version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
+ "bytes",
  "parking_lot",
  "rand 0.10.5",
  "serde",
@@ -7612,9 +7613,11 @@ name = "truongchat-media-transport"
 version = "1.0.0"
 dependencies = [
  "bytes",
+ "chacha20poly1305",
  "iroh",
  "parking_lot",
  "postcard",
+ "rand 0.10.5",
  "serde",
  "thiserror 2.0.21",
  "tokio",
@@ -7628,6 +7631,7 @@ version = "1.0.0"
 dependencies = [
  "blake3",
  "bytes",
+ "flate2",
  "futures-lite",
  "iroh",
  "iroh-blobs",

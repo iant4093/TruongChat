@@ -14,6 +14,7 @@
 
 pub mod iroh_adapter;
 pub mod relay_tree;
+pub mod security;
 pub mod transport;
 
 pub use iroh_adapter::{
@@ -27,8 +28,13 @@ pub use relay_tree::{
     FAILOVER_STALL_THRESHOLD_MS, FailoverAction, MAX_BRANCH_FACTOR, MIN_RELAY_UPLOAD_MBPS,
     RelayTreeController, is_leaf_pinned, relay_score,
 };
+pub use security::{
+    MEDIA_ENVELOPE_HEADER_LEN, MEDIA_SSAUDIO_MAGIC, MEDIA_VIDEO_MAGIC, MEDIA_VOICE_MAGIC,
+    MediaEpochCipher, PeerAccessControl,
+};
 pub use transport::{
     DEFAULT_GOP_TTL, GopStreamHeader, MAX_GOP_TTL, MEDIA_ALPN, MIN_GOP_TTL, MediaControlMessage,
     MediaStreamKind, MediaTransport, MediaTransportError, RESET_CODE_GOP_TTL_EXPIRED,
-    RESET_CODE_TRACK_SUPERSEDED, ScreenShareAudioFrame, TransportFuture, priority,
+    RESET_CODE_TRACK_SUPERSEDED, RESET_CODE_UNAUTHORIZED, ScreenShareAudioFrame, TransportFuture,
+    priority,
 };

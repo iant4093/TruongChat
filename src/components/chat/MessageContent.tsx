@@ -71,7 +71,7 @@ function renderInline(
   });
 }
 
-export const LinkPreviewCard: React.FC<{ preview: LinkPreview }> = ({ preview }) => {
+export const LinkPreviewCard: React.FC<{ preview: LinkPreview }> = React.memo(({ preview }) => {
   if (!isSafeHttpUrl(preview.url)) return null;
   const open = () => {
     void openExternalUrl(preview.url).catch((err) =>
@@ -92,14 +92,18 @@ export const LinkPreviewCard: React.FC<{ preview: LinkPreview }> = ({ preview })
       </div>
     </button>
   );
-};
+});
+LinkPreviewCard.displayName = 'LinkPreviewCard';
+
+const MAX_HIGHLIGHT_LINES = 500;
+const MAX_HIGHLIGHT_LINE_LEN = 2000;
 
 export const MessageContent: React.FC<{
   content: string;
   customEmotes: CustomEmote[];
   linkPreview: LinkPreview | null;
-}> = ({ content, customEmotes, linkPreview }) => {
-  const blocks = parseMarkdown(content);
+}> = React.memo(({ content, customEmotes, linkPreview }) => {
+  const blocks = React.useMemo(() => parseMarkdown(content), [content]);
 
   return (
     <div className="chat-message-content selectable">
@@ -114,19 +118,27 @@ export const MessageContent: React.FC<{
               </div>
               <pre>
                 <code>
-                  {lines.map((line, lIdx) => (
-                    <div key={`${key}-l-${lIdx}`}>
-                      {highlightCodeLine(line, block.lang).map((span, sIdx) => (
-                        <span
-                          key={`${key}-s-${lIdx}-${sIdx}`}
-                          className={`tok-${span.kind}`}
-                        >
-                          {span.text}
-                        </span>
-                      ))}
-                      {line.length === 0 ? '\n' : null}
-                    </div>
-                  ))}
+                  {lines.map((line, lIdx) => {
+                    const shouldHighlight =
+                      lIdx < MAX_HIGHLIGHT_LINES && line.length <= MAX_HIGHLIGHT_LINE_LEN;
+                    return (
+                      <div key={`${key}-l-${lIdx}`}>
+                        {shouldHighlight ? (
+                          highlightCodeLine(line, block.lang).map((span, sIdx) => (
+                            <span
+                              key={`${key}-s-${lIdx}-${sIdx}`}
+                              className={`tok-${span.kind}`}
+                            >
+                              {span.text}
+                            </span>
+                          ))
+                        ) : (
+                          <span className="tok-plain">{line}</span>
+                        )}
+                        {line.length === 0 ? '\n' : null}
+                      </div>
+                    );
+                  })}
                 </code>
               </pre>
             </div>
@@ -160,4 +172,5 @@ export const MessageContent: React.FC<{
       {linkPreview && <LinkPreviewCard preview={linkPreview} />}
     </div>
   );
-};
+});
+MessageContent.displayName = 'MessageContent';

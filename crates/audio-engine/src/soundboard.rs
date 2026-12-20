@@ -121,7 +121,7 @@ impl SoundboardTrack {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            active: Vec::new(),
+            active: Vec::with_capacity(8),
             master_volume: 0.8,
         }
     }

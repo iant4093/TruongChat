@@ -121,6 +121,7 @@ export class VideoStageClient {
         type: 'module',
       });
       worker.onmessage = (event: MessageEvent<WorkerOutboundMessage>) => {
+        if (this.worker !== worker || !this.active) return;
         const msg = event.data;
         if (msg.type === 'stats') {
           this.callbacks.onStats?.(msg.stats);
@@ -129,6 +130,7 @@ export class VideoStageClient {
         }
       };
       worker.onerror = () => {
+        if (this.worker !== worker || !this.active) return;
         this.callbacks.onStatus?.('error', 'none', 'Video decoder worker encountered an error.');
       };
 
@@ -164,15 +166,18 @@ export class VideoStageClient {
   }
 
   stop(): void {
-    if (!this.worker) return;
+    const worker = this.worker;
+    if (!worker) return;
+    this.worker = null;
+    this.active = false;
+    worker.onmessage = null;
+    worker.onerror = null;
     try {
-      this.worker.postMessage({ type: 'stop' });
-      this.worker.terminate();
+      worker.postMessage({ type: 'stop' });
+      worker.terminate();
     } catch {
       // Ignore teardown race.
     }
-    this.worker = null;
-    this.active = false;
   }
 
   isRunning(): boolean {

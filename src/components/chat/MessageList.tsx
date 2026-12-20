@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   CornerUpLeft,
   Pencil,
@@ -6,7 +6,7 @@ import {
   Smile,
   Trash2,
 } from 'lucide-react';
-import type { ChatMessage } from '../../types/ipc';
+import type { AttachmentMeta, ChatMessage, CustomEmote, MemberRecord } from '../../types/ipc';
 import { useChatStore } from '../../store/useChatStore';
 import { formatRelativeTime } from '../../lib/format';
 import { Avatar } from './Avatar';
@@ -15,25 +15,379 @@ import { EmotePicker } from './EmotePicker';
 import { MessageContent } from './MessageContent';
 
 const ESTIMATED_ROW_HEIGHT = 86;
-const OVERSCAN_COUNT = 8;
+const OVERSCAN_COUNT = 6;
+const VIRTUALIZE_THRESHOLD = 40;
+const TOP_LOAD_THRESHOLD_PX = 160;
+const BOTTOM_STICK_THRESHOLD_PX = 120;
+const DEFAULT_VIEWPORT_HEIGHT = 640;
+
+const EMPTY_MESSAGES: ChatMessage[] = [];
+const EMPTY_MEMBERS: MemberRecord[] = [];
+const EMPTY_EMOTES: CustomEmote[] = [];
+
+function findFirstVisibleIndex(offsets: Float64Array, count: number, scrollTop: number): number {
+  let lo = 0;
+  let hi = count;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (offsets[mid + 1] <= scrollTop) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+function findLastVisibleIndex(offsets: Float64Array, count: number, bottomY: number): number {
+  let lo = 0;
+  let hi = count;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (offsets[mid] < bottomY) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+const AttachmentCardSlot: React.FC<{
+  attachment: AttachmentMeta;
+  onDownload: (blobHash: string, filename: string) => void;
+}> = React.memo(({ attachment, onDownload }) => {
+  const progress = useChatStore((s) => s.blobTransfers[attachment.blob_hash]);
+  return (
+    <AttachmentCard
+      attachment={attachment}
+      progress={progress}
+      onDownload={onDownload}
+    />
+  );
+});
+AttachmentCardSlot.displayName = 'AttachmentCardSlot';
+
+interface MessageRowProps {
+  msg: ChatMessage;
+  author: MemberRecord | undefined;
+  replyTarget: ChatMessage | undefined;
+  replyAuthorName: string | null;
+  customEmotes: CustomEmote[];
+  isOwn: boolean;
+  isHighlighted: boolean;
+  isEditing: boolean;
+  editDraft: string;
+  emoteOpen: boolean;
+  onMeasureHeight: (messageId: string, height: number) => void;
+  onJumpToMessage: (messageId: string) => void;
+  onToggleEmoteMenu: (messageId: string) => void;
+  onCloseEmoteMenu: () => void;
+  onReply: (msg: ChatMessage) => void;
+  onStartEdit: (msg: ChatMessage) => void;
+  onEditDraftChange: (value: string) => void;
+  onSubmitEdit: (messageId: string) => void;
+  onCancelEdit: () => void;
+  onDelete: (messageId: string) => void;
+  onTogglePin: (messageId: string, pinned: boolean) => void;
+  onToggleReaction: (messageId: string, emoji: string, emoteId?: string | null) => void;
+  onDownloadBlob: (blobHash: string, filename: string) => void;
+}
+
+const MessageRow: React.FC<MessageRowProps> = React.memo(
+  ({
+    msg,
+    author,
+    replyTarget,
+    replyAuthorName,
+    customEmotes,
+    isOwn,
+    isHighlighted,
+    isEditing,
+    editDraft,
+    emoteOpen,
+    onMeasureHeight,
+    onJumpToMessage,
+    onToggleEmoteMenu,
+    onCloseEmoteMenu,
+    onReply,
+    onStartEdit,
+    onEditDraftChange,
+    onSubmitEdit,
+    onCancelEdit,
+    onDelete,
+    onTogglePin,
+    onToggleReaction,
+    onDownloadBlob,
+  }) => {
+    const rowRef = useRef<HTMLElement | null>(null);
+    const authorName = author?.profile.display_name ?? msg.author_id.slice(0, 8);
+
+    useLayoutEffect(() => {
+      const el = rowRef.current;
+      if (!el) return;
+      const height = el.getBoundingClientRect().height;
+      if (height > 0) {
+        onMeasureHeight(msg.id, height);
+      }
+    });
+
+    return (
+      <article
+        ref={rowRef}
+        data-message-id={msg.id}
+        className={[
+          'chat-message-row',
+          msg.pinned ? 'is-pinned' : '',
+          isHighlighted ? 'is-highlighted' : '',
+        ]
+          .filter(Boolean)
+          .join(' ')}
+      >
+        <div className="chat-message-avatar-col">
+          <Avatar name={authorName} size="md" status={author?.profile.status} />
+        </div>
+
+        <div className="chat-message-body-col">
+          {replyTarget && (
+            <button
+              type="button"
+              className="chat-reply-quote"
+              onClick={() => onJumpToMessage(replyTarget.id)}
+            >
+              <CornerUpLeft size={11} />
+              <strong>{replyAuthorName}</strong>
+              <span className="chat-reply-snippet">
+                {replyTarget.deleted ? 'Message deleted' : replyTarget.content}
+              </span>
+            </button>
+          )}
+
+          <div className="chat-message-meta">
+            <span className="chat-message-author">{authorName}</span>
+            {author && author.role !== 'Member' && (
+              <span className={`chat-role-badge is-${author.role.toLowerCase()}`}>
+                {author.role}
+              </span>
+            )}
+            <span className="chat-message-time muted">
+              {formatRelativeTime(msg.timestamp_ms)}
+            </span>
+            {msg.edited_at_ms && <span className="muted chat-edited-tag">(edited)</span>}
+            {msg.pinned && (
+              <span className="chat-pinned-tag">
+                <Pin size={10} /> Pinned
+              </span>
+            )}
+          </div>
+
+          {msg.deleted ? (
+            <div className="chat-message-deleted muted">Message deleted</div>
+          ) : isEditing ? (
+            <form
+              className="chat-inline-edit-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                onSubmitEdit(msg.id);
+              }}
+            >
+              <textarea
+                className="text-input chat-inline-edit-input"
+                rows={2}
+                spellCheck={true}
+                value={editDraft}
+                onChange={(e) => onEditDraftChange(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    onCancelEdit();
+                  }
+                }}
+              />
+              <div className="row">
+                <button type="submit" className="button button-primary">
+                  Save
+                </button>
+                <button
+                  type="button"
+                  className="button button-quiet"
+                  onClick={onCancelEdit}
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          ) : (
+            <>
+              {msg.content && (
+                <MessageContent
+                  content={msg.content}
+                  customEmotes={customEmotes}
+                  linkPreview={msg.link_preview}
+                />
+              )}
+
+              {msg.attachments.length > 0 && (
+                <div className="chat-attachments-stack">
+                  {msg.attachments.map((att) => (
+                    <AttachmentCardSlot
+                      key={att.blob_hash}
+                      attachment={att}
+                      onDownload={onDownloadBlob}
+                    />
+                  ))}
+                </div>
+              )}
+
+              {msg.reactions.length > 0 && (
+                <div className="chat-reactions-row">
+                  {msg.reactions.map((r) => (
+                    <ReactionPill
+                      key={`${r.emoji}-${r.emote_id ?? 'u'}`}
+                      messageId={msg.id}
+                      emoji={r.emoji}
+                      emoteId={r.emote_id}
+                      reactors={r.reactors}
+                      onToggle={onToggleReaction}
+                    />
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        {!msg.deleted && !isEditing && (
+          <div className="chat-message-actions" role="toolbar" aria-label="Message actions">
+            <button
+              type="button"
+              className="icon-button"
+              aria-label="Add reaction"
+              title="Add reaction"
+              onClick={() => onToggleEmoteMenu(msg.id)}
+            >
+              <Smile size={14} />
+            </button>
+            <button
+              type="button"
+              className="icon-button"
+              aria-label="Reply"
+              title="Reply"
+              onClick={() => onReply(msg)}
+            >
+              <CornerUpLeft size={14} />
+            </button>
+            <button
+              type="button"
+              className="icon-button"
+              aria-label={msg.pinned ? 'Unpin message' : 'Pin message'}
+              title={msg.pinned ? 'Unpin' : 'Pin'}
+              onClick={() => onTogglePin(msg.id, !msg.pinned)}
+            >
+              <Pin size={14} />
+            </button>
+            {isOwn && (
+              <>
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label="Edit message"
+                  title="Edit"
+                  onClick={() => onStartEdit(msg)}
+                >
+                  <Pencil size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label="Delete message"
+                  title="Delete"
+                  onClick={() => onDelete(msg.id)}
+                >
+                  <Trash2 size={14} />
+                </button>
+              </>
+            )}
+
+            {emoteOpen && (
+              <div className="chat-message-emote-popover">
+                <EmotePicker
+                  customEmotes={customEmotes}
+                  onPick={(val, emoteId) => onToggleReaction(msg.id, val, emoteId)}
+                  onClose={onCloseEmoteMenu}
+                />
+              </div>
+            )}
+          </div>
+        )}
+      </article>
+    );
+  },
+);
+MessageRow.displayName = 'MessageRow';
+
+const ReactionPill: React.FC<{
+  messageId: string;
+  emoji: string;
+  emoteId: string | null;
+  reactors: string[];
+  onToggle: (messageId: string, emoji: string, emoteId?: string | null) => void;
+}> = React.memo(({ messageId, emoji, emoteId, reactors, onToggle }) => {
+  const peerId = useChatStore((s) => s.identity?.peer_id ?? null);
+  const reacted = peerId ? reactors.includes(peerId) : false;
+  return (
+    <button
+      type="button"
+      className={`chat-reaction-pill${reacted ? ' is-reacted' : ''}`}
+      aria-pressed={reacted}
+      onClick={() => onToggle(messageId, emoji, emoteId)}
+    >
+      <span>{emoji}</span>
+      <span className="tabular">{reactors.length}</span>
+    </button>
+  );
+});
+ReactionPill.displayName = 'ReactionPill';
 
 export const MessageList: React.FC<{
   highlightedMessageId?: string | null;
 }> = ({ highlightedMessageId }) => {
   const containerRef = useRef<HTMLDivElement>(null);
+  const measuredHeightsRef = useRef<Map<string, number>>(new Map());
+  const measureRafRef = useRef<number | null>(null);
+  const wasNearBottomRef = useRef(true);
+  const prevChannelIdRef = useRef<string | null>(null);
+  const prevFirstMsgIdRef = useRef<string | null>(null);
+  const prevLastMsgIdRef = useRef<string | null>(null);
+  const prevMsgCountRef = useRef(0);
+  const prevScrollHeightRef = useRef(0);
+
   const [scrollTop, setScrollTop] = useState(0);
-  const [viewportHeight, setViewportHeight] = useState(640);
+  const [viewportHeight, setViewportHeight] = useState(DEFAULT_VIEWPORT_HEIGHT);
+  const [measureVersion, setMeasureVersion] = useState(0);
   const [emoteForMessageId, setEmoteForMessageId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState('');
+  const editDraftRef = useRef('');
+  editDraftRef.current = editDraft;
 
   const activeGroupId = useChatStore((s) => s.activeGroupId);
   const activeChannelId = useChatStore((s) => s.activeChannelId);
-  const identity = useChatStore((s) => s.identity);
-  const messagesByChannel = useChatStore((s) => s.messagesByChannel);
-  const hasMoreByChannel = useChatStore((s) => s.hasMoreByChannel);
-  const membersByGroup = useChatStore((s) => s.membersByGroup);
-  const emotesByGroup = useChatStore((s) => s.emotesByGroup);
-  const blobTransfers = useChatStore((s) => s.blobTransfers);
+  const localPeerId = useChatStore((s) => s.identity?.peer_id ?? null);
+  const messages = useChatStore((s) =>
+    s.activeChannelId ? (s.messagesByChannel[s.activeChannelId] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES,
+  );
+  const hasMore = useChatStore((s) =>
+    s.activeChannelId ? (s.hasMoreByChannel[s.activeChannelId] ?? false) : false,
+  );
+  const loadingOlder = useChatStore((s) =>
+    s.activeChannelId ? (s.loadingOlderByChannel[s.activeChannelId] ?? false) : false,
+  );
+  const members = useChatStore((s) =>
+    s.activeGroupId ? (s.membersByGroup[s.activeGroupId] ?? EMPTY_MEMBERS) : EMPTY_MEMBERS,
+  );
+  const customEmotes = useChatStore((s) =>
+    s.activeGroupId ? (s.emotesByGroup[s.activeGroupId] ?? EMPTY_EMOTES) : EMPTY_EMOTES,
+  );
   const editingMessageId = useChatStore((s) => s.editingMessageId);
 
   const setReplyToMessage = useChatStore((s) => s.setReplyToMessage);
@@ -45,81 +399,272 @@ export const MessageList: React.FC<{
   const loadOlderMessages = useChatStore((s) => s.loadOlderMessages);
   const downloadBlob = useChatStore((s) => s.downloadBlob);
 
-  const messages = useMemo(
-    () => (activeChannelId ? (messagesByChannel[activeChannelId] ?? []) : []),
-    [activeChannelId, messagesByChannel],
-  );
-  const hasMore = activeChannelId ? (hasMoreByChannel[activeChannelId] ?? false) : false;
-  const members = useMemo(
-    () => (activeGroupId ? (membersByGroup[activeGroupId] ?? []) : []),
-    [activeGroupId, membersByGroup],
-  );
-  const customEmotes = useMemo(
-    () => (activeGroupId ? (emotesByGroup[activeGroupId] ?? []) : []),
-    [activeGroupId, emotesByGroup],
-  );
-
   const memberMap = useMemo(() => {
-    const map = new Map<string, (typeof members)[number]>();
+    const map = new Map<string, MemberRecord>();
     for (const m of members) map.set(m.peer_id, m);
     return map;
   }, [members]);
 
-  const messageMap = useMemo(() => {
+  const messageIndexAndMap = useMemo(() => {
     const map = new Map<string, ChatMessage>();
-    for (const m of messages) map.set(m.id, m);
-    return map;
+    const index = new Map<string, number>();
+    for (let i = 0; i < messages.length; i += 1) {
+      const m = messages[i];
+      map.set(m.id, m);
+      index.set(m.id, i);
+    }
+    return { map, index };
   }, [messages]);
 
-  // Windowing calculations (activates cleanly for long timelines, keeps small lists crisp)
-  const useWindowing = messages.length > 60;
-  const startIndex = useWindowing
-    ? Math.max(0, Math.floor(scrollTop / ESTIMATED_ROW_HEIGHT) - OVERSCAN_COUNT)
-    : 0;
-  const visibleCount = useWindowing
-    ? Math.ceil(viewportHeight / ESTIMATED_ROW_HEIGHT) + OVERSCAN_COUNT * 2
-    : messages.length;
-  const endIndex = useWindowing ? Math.min(messages.length, startIndex + visibleCount) : messages.length;
-  const topSpacer = useWindowing ? startIndex * ESTIMATED_ROW_HEIGHT : 0;
-  const bottomSpacer = useWindowing
-    ? Math.max(0, (messages.length - endIndex) * ESTIMATED_ROW_HEIGHT)
-    : 0;
+  const messageMap = messageIndexAndMap.map;
+  const messageIndex = messageIndexAndMap.index;
 
-  const visibleMessages = useWindowing ? messages.slice(startIndex, endIndex) : messages;
+  // Reset measured heights cache when switching channels.
+  useEffect(() => {
+    measuredHeightsRef.current.clear();
+    setEmoteForMessageId(null);
+    setMeasureVersion((v) => v + 1);
+  }, [activeChannelId]);
+
+  useEffect(
+    () => () => {
+      if (measureRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(measureRafRef.current);
+      }
+    },
+    [],
+  );
+
+  // Build cumulative offset prefix array using measured heights with estimated fallback.
+  const offsets = useMemo(() => {
+    void measureVersion;
+    const arr = new Float64Array(messages.length + 1);
+    const heights = measuredHeightsRef.current;
+    let total = 0;
+    for (let i = 0; i < messages.length; i += 1) {
+      arr[i] = total;
+      const h = heights.get(messages[i].id);
+      total += h !== undefined && h > 0 ? h : ESTIMATED_ROW_HEIGHT;
+    }
+    arr[messages.length] = total;
+    return arr;
+  }, [messages, measureVersion]);
+
+  const useWindowing = messages.length > VIRTUALIZE_THRESHOLD;
+  const { startIndex, endIndex, topSpacer, bottomSpacer } = useMemo(() => {
+    if (!useWindowing) {
+      return {
+        startIndex: 0,
+        endIndex: messages.length,
+        topSpacer: 0,
+        bottomSpacer: 0,
+      };
+    }
+    const rawStart = findFirstVisibleIndex(offsets, messages.length, scrollTop);
+    const rawEnd = findLastVisibleIndex(offsets, messages.length, scrollTop + viewportHeight);
+    const start = Math.max(0, rawStart - OVERSCAN_COUNT);
+    const end = Math.min(messages.length, Math.max(rawEnd, rawStart + 1) + OVERSCAN_COUNT);
+    const totalHeight = offsets[messages.length];
+    return {
+      startIndex: start,
+      endIndex: end,
+      topSpacer: offsets[start],
+      bottomSpacer: Math.max(0, totalHeight - offsets[end]),
+    };
+  }, [useWindowing, offsets, messages.length, scrollTop, viewportHeight]);
+
+  const visibleMessages = useMemo(
+    () => (useWindowing ? messages.slice(startIndex, endIndex) : messages),
+    [useWindowing, messages, startIndex, endIndex],
+  );
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    setViewportHeight(el.clientHeight || 640);
+    setViewportHeight(el.clientHeight || DEFAULT_VIEWPORT_HEIGHT);
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => {
-      setViewportHeight(el.clientHeight || 640);
+      setViewportHeight(el.clientHeight || DEFAULT_VIEWPORT_HEIGHT);
     });
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
 
-  useEffect(() => {
+  // Smart scroll management:
+  // - Channel switch: jump to bottom
+  // - Prepend (infinite scrollback): preserve viewport scroll position smoothly
+  // - Append: stick to bottom only if already near bottom or sent by local user
+  useLayoutEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    el.scrollTop = el.scrollHeight;
-  }, [activeChannelId, messages.length]);
 
-  const jumpToMessage = (id: string) => {
-    const el = containerRef.current?.querySelector(`[data-message-id="${id}"]`);
-    if (el instanceof HTMLElement) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    const channelChanged = prevChannelIdRef.current !== activeChannelId;
+    const firstId = messages[0]?.id ?? null;
+    const lastMsg = messages[messages.length - 1] ?? null;
+    const lastId = lastMsg?.id ?? null;
+    const prevFirstId = prevFirstMsgIdRef.current;
+    const prevLastId = prevLastMsgIdRef.current;
+    const prevCount = prevMsgCountRef.current;
+    const prevScrollHeight = prevScrollHeightRef.current;
+
+    if (channelChanged) {
+      el.scrollTop = el.scrollHeight;
+      setScrollTop(el.scrollTop);
+      wasNearBottomRef.current = true;
+    } else if (
+      messages.length > prevCount &&
+      prevFirstId !== null &&
+      firstId !== prevFirstId &&
+      messageIndex.has(prevFirstId)
+    ) {
+      // Older messages were prepended: preserve current visual offset.
+      const heightDelta = el.scrollHeight - prevScrollHeight;
+      const estimatedDelta = (messages.length - prevCount) * ESTIMATED_ROW_HEIGHT;
+      const nextScrollTop = el.scrollTop + (heightDelta > 0 ? heightDelta : estimatedDelta);
+      el.scrollTop = nextScrollTop;
+      setScrollTop(nextScrollTop);
+    } else if (
+      messages.length > prevCount &&
+      lastId !== prevLastId &&
+      (wasNearBottomRef.current || (localPeerId !== null && lastMsg?.author_id === localPeerId))
+    ) {
+      el.scrollTop = el.scrollHeight;
+      setScrollTop(el.scrollTop);
+      wasNearBottomRef.current = true;
     }
-  };
+
+    prevChannelIdRef.current = activeChannelId;
+    prevFirstMsgIdRef.current = firstId;
+    prevLastMsgIdRef.current = lastId;
+    prevMsgCountRef.current = messages.length;
+    prevScrollHeightRef.current = el.scrollHeight;
+  }, [activeChannelId, messages, messageIndex, localPeerId]);
+
+  const handleMeasureHeight = useCallback((messageId: string, height: number) => {
+    const prev = measuredHeightsRef.current.get(messageId);
+    if (prev !== undefined && Math.abs(prev - height) <= 1) return;
+    measuredHeightsRef.current.set(messageId, height);
+    if (measureRafRef.current !== null) return;
+    if (typeof requestAnimationFrame === 'function') {
+      measureRafRef.current = requestAnimationFrame(() => {
+        measureRafRef.current = null;
+        setMeasureVersion((v) => v + 1);
+      });
+    } else {
+      setMeasureVersion((v) => v + 1);
+    }
+  }, []);
+
+  const jumpToMessage = useCallback(
+    (id: string) => {
+      const container = containerRef.current;
+      if (!container) return;
+      const direct = container.querySelector(`[data-message-id="${id}"]`);
+      if (direct instanceof HTMLElement) {
+        direct.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        return;
+      }
+      const idx = messageIndex.get(id);
+      if (idx !== undefined) {
+        const targetTop = Math.max(0, offsets[idx] - viewportHeight / 2);
+        container.scrollTop = targetTop;
+        setScrollTop(targetTop);
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => {
+            const mounted = container.querySelector(`[data-message-id="${id}"]`);
+            if (mounted instanceof HTMLElement) {
+              mounted.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
+          });
+        }
+      }
+    },
+    [messageIndex, offsets, viewportHeight],
+  );
 
   useEffect(() => {
     if (highlightedMessageId) jumpToMessage(highlightedMessageId);
-  }, [highlightedMessageId]);
+  }, [highlightedMessageId, jumpToMessage]);
 
-  const startEdit = (msg: ChatMessage) => {
-    setEditDraft(msg.content);
-    setEditingMessageId(msg.id);
-  };
+  const handleScroll = useCallback(
+    (e: React.UIEvent<HTMLDivElement>) => {
+      const el = e.currentTarget;
+      const nextTop = el.scrollTop;
+      setScrollTop(nextTop);
+
+      const distFromBottom = el.scrollHeight - (nextTop + el.clientHeight);
+      wasNearBottomRef.current = distFromBottom <= BOTTOM_STICK_THRESHOLD_PX;
+      prevScrollHeightRef.current = el.scrollHeight;
+
+      if (
+        nextTop <= TOP_LOAD_THRESHOLD_PX &&
+        hasMore &&
+        !loadingOlder &&
+        activeGroupId &&
+        activeChannelId &&
+        messages.length > 0
+      ) {
+        void loadOlderMessages(activeGroupId, activeChannelId);
+      }
+    },
+    [hasMore, loadingOlder, activeGroupId, activeChannelId, messages.length, loadOlderMessages],
+  );
+
+  const handleStartEdit = useCallback(
+    (msg: ChatMessage) => {
+      setEditDraft(msg.content);
+      setEditingMessageId(msg.id);
+    },
+    [setEditingMessageId],
+  );
+
+  const handleSubmitEdit = useCallback(
+    (messageId: string) => {
+      const trimmed = editDraftRef.current.trim();
+      if (trimmed) void editMessage(messageId, trimmed);
+    },
+    [editMessage],
+  );
+
+  const handleCancelEdit = useCallback(() => {
+    setEditingMessageId(null);
+  }, [setEditingMessageId]);
+
+  const handleToggleEmoteMenu = useCallback((messageId: string) => {
+    setEmoteForMessageId((prev) => (prev === messageId ? null : messageId));
+  }, []);
+
+  const handleCloseEmoteMenu = useCallback(() => {
+    setEmoteForMessageId(null);
+  }, []);
+
+  const handleDelete = useCallback(
+    (messageId: string) => {
+      void deleteMessage(messageId);
+    },
+    [deleteMessage],
+  );
+
+  const handleTogglePin = useCallback(
+    (messageId: string, pinned: boolean) => {
+      void togglePin(messageId, pinned);
+    },
+    [togglePin],
+  );
+
+  const handleToggleReaction = useCallback(
+    (messageId: string, emoji: string, emoteId?: string | null) => {
+      void toggleReaction(messageId, emoji, emoteId);
+    },
+    [toggleReaction],
+  );
+
+  const handleDownloadBlob = useCallback(
+    (hash: string, name: string) => {
+      void downloadBlob(hash, name);
+    },
+    [downloadBlob],
+  );
 
   return (
     <div
@@ -127,19 +672,30 @@ export const MessageList: React.FC<{
       className="chat-message-list"
       role="log"
       aria-label="Message timeline"
-      onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+      onScroll={handleScroll}
     >
-      {hasMore && (
+      {hasMore ? (
         <div className="chat-load-older-wrap">
           <button
             type="button"
             className="button button-quiet"
-            onClick={() => void loadOlderMessages()}
+            disabled={loadingOlder}
+            onClick={() => {
+              if (activeGroupId && activeChannelId) {
+                void loadOlderMessages(activeGroupId, activeChannelId);
+              } else {
+                void loadOlderMessages();
+              }
+            }}
           >
-            Load earlier messages
+            {loadingOlder ? 'Loading older messages…' : 'Load older messages'}
           </button>
         </div>
-      )}
+      ) : messages.length > 0 ? (
+        <div className="chat-load-older-wrap">
+          <span className="muted">Beginning of channel history</span>
+        </div>
+      ) : null}
 
       {messages.length === 0 ? (
         <div className="chat-empty-timeline">
@@ -150,224 +706,51 @@ export const MessageList: React.FC<{
         </div>
       ) : (
         <>
-          {topSpacer > 0 && <div style={{ height: topSpacer }} aria-hidden="true" />}
+          {topSpacer > 0 && (
+            <div style={{ height: topSpacer, flexShrink: 0 }} aria-hidden="true" />
+          )}
 
           {visibleMessages.map((msg) => {
             const author = memberMap.get(msg.author_id);
-            const authorName = author?.profile.display_name ?? msg.author_id.slice(0, 8);
             const replyTarget = msg.reply_to ? messageMap.get(msg.reply_to) : undefined;
-            const replyAuthor = replyTarget
-              ? memberMap.get(replyTarget.author_id)?.profile.display_name ??
-                replyTarget.author_id.slice(0, 8)
+            const replyAuthorName = replyTarget
+              ? (memberMap.get(replyTarget.author_id)?.profile.display_name ??
+                replyTarget.author_id.slice(0, 8))
               : null;
-            const isOwn = msg.author_id === identity?.peer_id;
-            const isEditing = editingMessageId === msg.id;
 
             return (
-              <article
+              <MessageRow
                 key={msg.id}
-                data-message-id={msg.id}
-                className={[
-                  'chat-message-row',
-                  msg.pinned ? 'is-pinned' : '',
-                  highlightedMessageId === msg.id ? 'is-highlighted' : '',
-                ]
-                  .filter(Boolean)
-                  .join(' ')}
-              >
-                <div className="chat-message-avatar-col">
-                  <Avatar name={authorName} size="md" status={author?.profile.status} />
-                </div>
-
-                <div className="chat-message-body-col">
-                  {replyTarget && (
-                    <button
-                      type="button"
-                      className="chat-reply-quote"
-                      onClick={() => jumpToMessage(replyTarget.id)}
-                    >
-                      <CornerUpLeft size={11} />
-                      <strong>{replyAuthor}</strong>
-                      <span className="chat-reply-snippet">
-                        {replyTarget.deleted ? 'Message deleted' : replyTarget.content}
-                      </span>
-                    </button>
-                  )}
-
-                  <div className="chat-message-meta">
-                    <span className="chat-message-author">{authorName}</span>
-                    {author && author.role !== 'Member' && (
-                      <span className={`chat-role-badge is-${author.role.toLowerCase()}`}>
-                        {author.role}
-                      </span>
-                    )}
-                    <span className="chat-message-time muted">
-                      {formatRelativeTime(msg.timestamp_ms)}
-                    </span>
-                    {msg.edited_at_ms && <span className="muted chat-edited-tag">(edited)</span>}
-                    {msg.pinned && (
-                      <span className="chat-pinned-tag">
-                        <Pin size={10} /> Pinned
-                      </span>
-                    )}
-                  </div>
-
-                  {msg.deleted ? (
-                    <div className="chat-message-deleted muted">Message deleted</div>
-                  ) : isEditing ? (
-                    <form
-                      className="chat-inline-edit-form"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        if (editDraft.trim()) void editMessage(msg.id, editDraft.trim());
-                      }}
-                    >
-                      <textarea
-                        className="text-input chat-inline-edit-input"
-                        rows={2}
-                        spellCheck={true}
-                        value={editDraft}
-                        onChange={(e) => setEditDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Escape') {
-                            e.preventDefault();
-                            setEditingMessageId(null);
-                          }
-                        }}
-                      />
-                      <div className="row">
-                        <button type="submit" className="button button-primary">
-                          Save
-                        </button>
-                        <button
-                          type="button"
-                          className="button button-quiet"
-                          onClick={() => setEditingMessageId(null)}
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    </form>
-                  ) : (
-                    <>
-                      {msg.content && (
-                        <MessageContent
-                          content={msg.content}
-                          customEmotes={customEmotes}
-                          linkPreview={msg.link_preview}
-                        />
-                      )}
-
-                      {msg.attachments.length > 0 && (
-                        <div className="chat-attachments-stack">
-                          {msg.attachments.map((att) => (
-                            <AttachmentCard
-                              key={att.blob_hash}
-                              attachment={att}
-                              progress={blobTransfers[att.blob_hash]}
-                              onDownload={(hash, name) => void downloadBlob(hash, name)}
-                            />
-                          ))}
-                        </div>
-                      )}
-
-                      {msg.reactions.length > 0 && (
-                        <div className="chat-reactions-row">
-                          {msg.reactions.map((r) => {
-                            const reacted = identity
-                              ? r.reactors.includes(identity.peer_id)
-                              : false;
-                            return (
-                              <button
-                                key={`${r.emoji}-${r.emote_id ?? 'u'}`}
-                                type="button"
-                                className={`chat-reaction-pill${reacted ? ' is-reacted' : ''}`}
-                                aria-pressed={reacted}
-                                onClick={() =>
-                                  void toggleReaction(msg.id, r.emoji, r.emote_id)
-                                }
-                              >
-                                <span>{r.emoji}</span>
-                                <span className="tabular">{r.reactors.length}</span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </>
-                  )}
-                </div>
-
-                {!msg.deleted && !isEditing && (
-                  <div className="chat-message-actions" role="toolbar" aria-label="Message actions">
-                    <button
-                      type="button"
-                      className="icon-button"
-                      aria-label="Add reaction"
-                      title="Add reaction"
-                      onClick={() =>
-                        setEmoteForMessageId((prev) => (prev === msg.id ? null : msg.id))
-                      }
-                    >
-                      <Smile size={14} />
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-button"
-                      aria-label="Reply"
-                      title="Reply"
-                      onClick={() => setReplyToMessage(msg)}
-                    >
-                      <CornerUpLeft size={14} />
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-button"
-                      aria-label={msg.pinned ? 'Unpin message' : 'Pin message'}
-                      title={msg.pinned ? 'Unpin' : 'Pin'}
-                      onClick={() => void togglePin(msg.id, !msg.pinned)}
-                    >
-                      <Pin size={14} />
-                    </button>
-                    {isOwn && (
-                      <>
-                        <button
-                          type="button"
-                          className="icon-button"
-                          aria-label="Edit message"
-                          title="Edit"
-                          onClick={() => startEdit(msg)}
-                        >
-                          <Pencil size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          className="icon-button"
-                          aria-label="Delete message"
-                          title="Delete"
-                          onClick={() => void deleteMessage(msg.id)}
-                        >
-                          <Trash2 size={14} />
-                        </button>
-                      </>
-                    )}
-
-                    {emoteForMessageId === msg.id && (
-                      <div className="chat-message-emote-popover">
-                        <EmotePicker
-                          customEmotes={customEmotes}
-                          onPick={(val, emoteId) => void toggleReaction(msg.id, val, emoteId)}
-                          onClose={() => setEmoteForMessageId(null)}
-                        />
-                      </div>
-                    )}
-                  </div>
-                )}
-              </article>
+                msg={msg}
+                author={author}
+                replyTarget={replyTarget}
+                replyAuthorName={replyAuthorName}
+                customEmotes={customEmotes}
+                isOwn={localPeerId !== null && msg.author_id === localPeerId}
+                isHighlighted={highlightedMessageId === msg.id}
+                isEditing={editingMessageId === msg.id}
+                editDraft={editingMessageId === msg.id ? editDraft : ''}
+                emoteOpen={emoteForMessageId === msg.id}
+                onMeasureHeight={handleMeasureHeight}
+                onJumpToMessage={jumpToMessage}
+                onToggleEmoteMenu={handleToggleEmoteMenu}
+                onCloseEmoteMenu={handleCloseEmoteMenu}
+                onReply={setReplyToMessage}
+                onStartEdit={handleStartEdit}
+                onEditDraftChange={setEditDraft}
+                onSubmitEdit={handleSubmitEdit}
+                onCancelEdit={handleCancelEdit}
+                onDelete={handleDelete}
+                onTogglePin={handleTogglePin}
+                onToggleReaction={handleToggleReaction}
+                onDownloadBlob={handleDownloadBlob}
+              />
             );
           })}
 
-          {bottomSpacer > 0 && <div style={{ height: bottomSpacer }} aria-hidden="true" />}
+          {bottomSpacer > 0 && (
+            <div style={{ height: bottomSpacer, flexShrink: 0 }} aria-hidden="true" />
+          )}
         </>
       )}
     </div>

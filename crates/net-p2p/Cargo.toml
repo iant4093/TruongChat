@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 blake3.workspace = true
 bytes = "1.12"
+flate2.workspace = true
 futures-lite = "2.7"
 iroh.workspace = true
 iroh-blobs.workspace = true

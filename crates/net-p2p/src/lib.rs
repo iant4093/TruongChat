@@ -10,13 +10,19 @@ pub mod node;
 pub mod service;
 pub mod sync;
 
-pub use blobs::{BlobManager, BlobStoreConfig, BlobTransferCallback};
-pub use gossip::{EphemeralCache, GroupGossipHandle, group_topic_id};
-pub use node::{P2pConfig, P2pNode, peer_id_to_endpoint_id};
-pub use service::TruongP2pService;
+pub use blobs::{AuthorizedBlobsHandler, BlobManager, BlobStoreConfig, BlobTransferCallback};
+pub use gossip::{
+    EphemeralCache, GroupGossipHandle, group_topic_id, process_incoming_gossip_frame,
+};
+pub use node::{P2pConfig, P2pNode, endpoint_id_to_peer_id, peer_id_to_endpoint_id};
+pub use service::{
+    DEFAULT_BLOB_MAX_AGE_MS, DEFAULT_BLOB_QUOTA_BYTES_PER_GROUP, DEFAULT_GC_INTERVAL,
+    MaintenanceConfig, TruongP2pService,
+};
 pub use sync::{
-    SYNC_ALPN, SyncProtocolHandler, SyncRpcRequest, SyncRpcResponse, join_via_bootstrap_peer,
-    perform_version_handshake, sync_shard_with_peer,
+    SYNC_ALPN, SYNC_COMPRESS_THRESHOLD_BYTES, SyncProtocolHandler, SyncRpcRequest, SyncRpcResponse,
+    decode_sync_payload, encode_sync_payload, join_via_bootstrap_peer, perform_version_handshake,
+    sync_shard_with_peer,
 };
 
 use thiserror::Error;
@@ -46,6 +52,8 @@ pub enum NetP2pError {
     VersionSkew { remote: u32, local: u32 },
     #[error("peer `{0}` is revoked")]
     RevokedPeer(PeerId),
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
     #[error("invite rejected: {0}")]
     InviteRejected(String),
     #[error("not found: {0}")]

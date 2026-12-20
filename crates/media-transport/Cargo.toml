@@ -12,9 +12,11 @@ workspace = true
 
 [dependencies]
 bytes.workspace = true
+chacha20poly1305.workspace = true
 iroh.workspace = true
 parking_lot.workspace = true
 postcard.workspace = true
+rand.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

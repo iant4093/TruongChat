@@ -526,18 +526,20 @@ impl VoiceEngine {
     ) -> Result<bool, AudioEngineError> {
         for peer in self.peers.values_mut() {
             let decision = peer.jitter.pop();
-            let decoded = match decision {
-                JitterOutput::Buffering => false,
+            let decoded_samples = match decision {
+                JitterOutput::Buffering => 0,
                 JitterOutput::Packet(pkt) => {
                     if let Ok(n) = peer.decoder.decode(
                         &pkt.opus_payload,
                         AUDIO_FRAME_SAMPLES_20MS,
                         &mut peer.decode_scratch,
                     ) {
-                        peer.stereo_scratch[..n * 2].copy_from_slice(&peer.decode_scratch[..n * 2]);
-                        true
+                        let count = n.min(AUDIO_FRAME_SAMPLES_20MS);
+                        peer.stereo_scratch[..count * 2]
+                            .copy_from_slice(&peer.decode_scratch[..count * 2]);
+                        count
                     } else {
-                        false
+                        0
                     }
                 }
                 JitterOutput::RecoverWithFec { next_packet, .. } => {
@@ -546,10 +548,12 @@ impl VoiceEngine {
                         AUDIO_FRAME_SAMPLES_20MS,
                         &mut peer.decode_scratch,
                     ) {
-                        peer.stereo_scratch[..n * 2].copy_from_slice(&peer.decode_scratch[..n * 2]);
-                        true
+                        let count = n.min(AUDIO_FRAME_SAMPLES_20MS);
+                        peer.stereo_scratch[..count * 2]
+                            .copy_from_slice(&peer.decode_scratch[..count * 2]);
+                        count
                     } else {
-                        false
+                        0
                     }
                 }
                 JitterOutput::Plc { .. } => {
@@ -557,16 +561,18 @@ impl VoiceEngine {
                         .decoder
                         .decode_plc(AUDIO_FRAME_SAMPLES_20MS, &mut peer.decode_scratch)
                     {
-                        peer.stereo_scratch[..n * 2].copy_from_slice(&peer.decode_scratch[..n * 2]);
-                        true
+                        let count = n.min(AUDIO_FRAME_SAMPLES_20MS);
+                        peer.stereo_scratch[..count * 2]
+                            .copy_from_slice(&peer.decode_scratch[..count * 2]);
+                        count
                     } else {
-                        false
+                        0
                     }
                 }
             };
 
-            if decoded {
-                for &s in &peer.stereo_scratch {
+            if decoded_samples > 0 {
+                for &s in &peer.stereo_scratch[..decoded_samples * 2] {
                     if peer.producer.producer.push(s).is_err() {
                         break;
                     }

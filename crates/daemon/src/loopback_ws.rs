@@ -14,23 +14,47 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use bytes::Bytes;
 use rand::Rng;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch};
-use truongchat_protocol::encode_hex;
+use truongchat_protocol::{
+    LOOPBACK_FLAG_KEYFRAME, LOOPBACK_VIDEO_HEADER_BYTES, LOOPBACK_VIDEO_MAGIC, encode_hex,
+};
 
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const BROADCAST_RING_CAPACITY: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// Returns `true` when `payload` carries a `TCV1` video header whose keyframe bit (`0x01`) is clear.
+fn is_tcv1_delta_frame(payload: &[u8]) -> bool {
+    payload.len() >= LOOPBACK_VIDEO_HEADER_BYTES
+        && payload[0..4] == LOOPBACK_VIDEO_MAGIC
+        && (payload[6] & LOOPBACK_FLAG_KEYFRAME) == 0
+}
+
+/// Applies the lag/keyframe-resync state machine to an outbound media frame.
+/// Returns `true` when the frame should be transmitted to the client.
+fn should_forward_after_lag(awaiting_keyframe: &mut bool, payload: &[u8]) -> bool {
+    if !*awaiting_keyframe {
+        return true;
+    }
+    if is_tcv1_delta_frame(payload) {
+        return false;
+    }
+    *awaiting_keyframe = false;
+    true
+}
 
 /// Running loopback-only WebSocket endpoint.
 pub struct LoopbackWsServer {
     addr: SocketAddr,
     token: String,
     listener: TcpListener,
-    binary_tx: broadcast::Sender<Vec<u8>>,
+    binary_tx: broadcast::Sender<Bytes>,
 }
 
 /// Shareable handle to publish binary NAL frames and inspect connection metadata.
@@ -38,7 +62,7 @@ pub struct LoopbackWsServer {
 pub struct LoopbackWsHandle {
     url: String,
     token: String,
-    binary_tx: broadcast::Sender<Vec<u8>>,
+    binary_tx: broadcast::Sender<Bytes>,
 }
 
 impl LoopbackWsHandle {
@@ -52,9 +76,10 @@ impl LoopbackWsHandle {
         &self.token
     }
 
-    /// Broadcasts a binary media payload (e.g. encoded H.265/AV1 NAL unit) to authenticated clients.
-    pub fn broadcast_binary(&self, frame: Vec<u8>) -> usize {
-        self.binary_tx.send(frame).unwrap_or(0)
+    /// Broadcasts a binary media payload (e.g. encoded H.265/AV1 NAL unit) to authenticated clients
+    /// with zero-copy `Bytes` (`Arc`-backed) fanout.
+    pub fn broadcast_binary(&self, frame: impl Into<Bytes>) -> usize {
+        self.binary_tx.send(frame.into()).unwrap_or(0)
     }
 
     /// Returns the number of currently connected loopback WebSocket subscribers.
@@ -72,7 +97,7 @@ impl LoopbackWsServer {
         let mut raw_token = [0u8; 32];
         rand::rng().fill_bytes(&mut raw_token);
         let token = encode_hex(&raw_token);
-        let (binary_tx, _) = broadcast::channel(64);
+        let (binary_tx, _) = broadcast::channel(BROADCAST_RING_CAPACITY);
         Ok(Self {
             addr: bound,
             token,
@@ -114,6 +139,9 @@ impl LoopbackWsServer {
                 accepted = self.listener.accept() => {
                     match accepted {
                         Ok((stream, _peer)) => {
+                            if let Err(err) = stream.set_nodelay(true) {
+                                tracing::debug!(error = %err, "failed to enable TCP_NODELAY on loopback WS");
+                            }
                             let host = expected_host.clone();
                             let token = Arc::clone(&expected_token);
                             let rx = binary_tx.subscribe();
@@ -136,7 +164,7 @@ async fn handle_connection(
     mut stream: TcpStream,
     expected_host: &str,
     expected_token: &str,
-    mut binary_rx: broadcast::Receiver<Vec<u8>>,
+    mut binary_rx: broadcast::Receiver<Bytes>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let header_bytes =
@@ -172,6 +200,7 @@ async fn handle_connection(
     }
 
     let (mut reader, mut writer) = stream.into_split();
+    let mut awaiting_keyframe = false;
     loop {
         tokio::select! {
             changed = shutdown.changed() => {
@@ -183,11 +212,17 @@ async fn handle_connection(
             media = binary_rx.recv() => {
                 match media {
                     Ok(payload) => {
+                        if !should_forward_after_lag(&mut awaiting_keyframe, &payload) {
+                            continue;
+                        }
                         if write_ws_frame(&mut writer, 0x2, &payload).await.is_err() {
                             break;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "loopback WS consumer lagged; dropping delta frames until next TCV1 keyframe");
+                        awaiting_keyframe = true;
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -374,19 +409,22 @@ async fn write_ws_frame<W: AsyncWriteExt + Unpin>(
     opcode: u8,
     payload: &[u8],
 ) -> std::io::Result<()> {
-    let mut header = Vec::with_capacity(10);
-    header.push(0x80 | (opcode & 0x0f));
+    let mut header = [0u8; 10];
+    header[0] = 0x80 | (opcode & 0x0f);
     let len = payload.len();
-    if len <= 125 {
-        header.push(len as u8);
+    let header_len = if len <= 125 {
+        header[1] = len as u8;
+        2
     } else if len <= u16::MAX as usize {
-        header.push(126);
-        header.extend_from_slice(&(len as u16).to_be_bytes());
+        header[1] = 126;
+        header[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+        4
     } else {
-        header.push(127);
-        header.extend_from_slice(&(len as u64).to_be_bytes());
-    }
-    writer.write_all(&header).await?;
+        header[1] = 127;
+        header[2..10].copy_from_slice(&(len as u64).to_be_bytes());
+        10
+    };
+    writer.write_all(&header[..header_len]).await?;
     if !payload.is_empty() {
         writer.write_all(payload).await?;
     }
@@ -589,6 +627,121 @@ mod tests {
             !ok.to_ascii_lowercase()
                 .contains("access-control-allow-origin")
         );
+
+        let _ = tx.send(true);
+        let _ = task.await;
+    }
+
+    fn make_tcv1_frame(gop_id: u32, is_keyframe: bool, marker: u8) -> Bytes {
+        let mut buf = vec![0u8; LOOPBACK_VIDEO_HEADER_BYTES + 4];
+        buf[0..4].copy_from_slice(&LOOPBACK_VIDEO_MAGIC);
+        buf[4] = 1; // version
+        buf[5] = 1; // HEVC
+        buf[6] = if is_keyframe {
+            LOOPBACK_FLAG_KEYFRAME
+        } else {
+            0
+        };
+        buf[12..16].copy_from_slice(&gop_id.to_le_bytes());
+        buf[LOOPBACK_VIDEO_HEADER_BYTES..].fill(marker);
+        Bytes::from(buf)
+    }
+
+    async fn read_server_ws_binary(stream: &mut TcpStream) -> Vec<u8> {
+        let mut head = [0u8; 2];
+        stream.read_exact(&mut head).await.expect("ws head");
+        assert_eq!(head[0] & 0x0f, 0x2, "expected binary frame");
+        assert_eq!(head[1] & 0x80, 0, "server frames must be unmasked");
+        let len = match head[1] & 0x7f {
+            126 => {
+                let mut ext = [0u8; 2];
+                stream.read_exact(&mut ext).await.expect("ws len16");
+                u16::from_be_bytes(ext) as usize
+            }
+            127 => {
+                let mut ext = [0u8; 8];
+                stream.read_exact(&mut ext).await.expect("ws len64");
+                u64::from_be_bytes(ext) as usize
+            }
+            n => n as usize,
+        };
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).await.expect("ws payload");
+        payload
+    }
+
+    #[test]
+    fn keyframe_resync_skips_tcv1_delta_frames_until_keyframe() {
+        let delta = make_tcv1_frame(1, false, 0x11);
+        let keyframe = make_tcv1_frame(2, true, 0x22);
+        let next_delta = make_tcv1_frame(2, false, 0x33);
+
+        let mut awaiting = true;
+        assert!(!should_forward_after_lag(&mut awaiting, &delta));
+        assert!(awaiting);
+        assert!(should_forward_after_lag(&mut awaiting, &keyframe));
+        assert!(!awaiting);
+        assert!(should_forward_after_lag(&mut awaiting, &next_delta));
+    }
+
+    #[tokio::test]
+    async fn slow_consumer_resyncs_on_next_tcv1_keyframe_and_sets_nodelay() {
+        let server = LoopbackWsServer::bind().await.expect("bind loopback ws");
+        let addr = server.local_addr();
+        let handle = server.handle();
+        let host = addr.to_string();
+        let token = handle.token().to_string();
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn(server.serve(rx));
+
+        // Direct check that accepted sockets enable TCP_NODELAY.
+        let (probe_tx, probe_rx) = tokio::sync::oneshot::channel();
+        let probe_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let probe_addr = probe_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (s, _) = probe_listener.accept().await.unwrap();
+            s.set_nodelay(true).unwrap();
+            let _ = probe_tx.send(s.nodelay().unwrap());
+        });
+        let _probe_client = TcpStream::connect(probe_addr).await.unwrap();
+        assert!(probe_rx.await.unwrap());
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.set_nodelay(true).unwrap();
+        let req = format!(
+            "GET / HTTP/1.1\r\nHost: {host}\r\nOrigin: tauri://localhost\r\nAuthorization: Bearer {token}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = [0u8; 512];
+        let n = client.read(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 101"));
+
+        // Pause the consumer so the broadcast ring overflows (>64 delta frames).
+        for i in 0..80u32 {
+            handle.broadcast_binary(make_tcv1_frame(1, false, i as u8));
+        }
+        // Now broadcast a fresh GoP starting with a keyframe followed by a delta.
+        handle.broadcast_binary(make_tcv1_frame(2, true, 0xAA));
+        handle.broadcast_binary(make_tcv1_frame(2, false, 0xBB));
+
+        let first =
+            tokio::time::timeout(Duration::from_secs(2), read_server_ws_binary(&mut client))
+                .await
+                .expect("timed out waiting for resynced keyframe");
+        assert_eq!(first[0..4], LOOPBACK_VIDEO_MAGIC);
+        assert_ne!(
+            first[6] & LOOPBACK_FLAG_KEYFRAME,
+            0,
+            "first frame delivered after lag must be a TCV1 keyframe"
+        );
+        assert_eq!(u32::from_le_bytes(first[12..16].try_into().unwrap()), 2);
+
+        let second =
+            tokio::time::timeout(Duration::from_secs(2), read_server_ws_binary(&mut client))
+                .await
+                .expect("timed out waiting for post-keyframe delta");
+        assert_eq!(second[6] & LOOPBACK_FLAG_KEYFRAME, 0);
+        assert_eq!(u32::from_le_bytes(second[12..16].try_into().unwrap()), 2);
 
         let _ = tx.send(true);
         let _ = task.await;

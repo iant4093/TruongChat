@@ -81,6 +81,151 @@ export interface StoragePrefs {
 
 const DEFAULT_QUOTA_MB = 2048;
 
+export const MAX_INACTIVE_CHANNEL_MESSAGES = 150;
+export const MAX_TOTAL_CACHED_MESSAGES = 1500;
+export const MESSAGE_PAGE_LIMIT = 50;
+export const EVENT_COALESCE_INTERVAL_MS = 50;
+
+interface TrimResult {
+  messagesByChannel: Record<ChannelId, ChatMessage[]>;
+  hasMoreByChannel: Record<ChannelId, boolean>;
+  trimmed: boolean;
+}
+
+function touchChannelAccessOrder(order: ChannelId[], channelId: ChannelId): ChannelId[] {
+  if (order[order.length - 1] === channelId) return order;
+  const next = order.filter((id) => id !== channelId);
+  next.push(channelId);
+  return next;
+}
+
+function trimChannelCache(
+  messagesByChannel: Record<ChannelId, ChatMessage[]>,
+  hasMoreByChannel: Record<ChannelId, boolean>,
+  activeChannelId: ChannelId | null,
+  channelAccessOrder: ChannelId[],
+): TrimResult {
+  let nextMessages = messagesByChannel;
+  let nextHasMore = hasMoreByChannel;
+  let trimmed = false;
+
+  const ensureCopies = () => {
+    if (!trimmed) {
+      nextMessages = { ...messagesByChannel };
+      nextHasMore = { ...hasMoreByChannel };
+      trimmed = true;
+    }
+  };
+
+  let total = 0;
+  for (const [cid, list] of Object.entries(messagesByChannel)) {
+    if (cid !== activeChannelId && list.length > MAX_INACTIVE_CHANNEL_MESSAGES) {
+      ensureCopies();
+      nextMessages[cid] = list.slice(-MAX_INACTIVE_CHANNEL_MESSAGES);
+      nextHasMore[cid] = true;
+      total += MAX_INACTIVE_CHANNEL_MESSAGES;
+    } else {
+      total += list.length;
+    }
+  }
+
+  if (total > MAX_TOTAL_CACHED_MESSAGES) {
+    const knownKeys = Object.keys(nextMessages);
+    const seen = new Set<ChannelId>();
+    const lruOrder: ChannelId[] = [];
+    for (const cid of knownKeys) {
+      if (!channelAccessOrder.includes(cid)) {
+        seen.add(cid);
+        lruOrder.push(cid);
+      }
+    }
+    for (const cid of channelAccessOrder) {
+      if (!seen.has(cid) && cid in nextMessages) {
+        seen.add(cid);
+        lruOrder.push(cid);
+      }
+    }
+
+    for (const cid of lruOrder) {
+      if (total <= MAX_TOTAL_CACHED_MESSAGES) break;
+      if (cid === activeChannelId) continue;
+      const list = nextMessages[cid];
+      if (!list || list.length === 0) continue;
+      const excess = total - MAX_TOTAL_CACHED_MESSAGES;
+      const dropCount = Math.min(list.length, excess);
+      if (dropCount <= 0) continue;
+      ensureCopies();
+      nextMessages[cid] = dropCount >= list.length ? [] : list.slice(dropCount);
+      nextHasMore[cid] = true;
+      total -= dropCount;
+    }
+  }
+
+  return {
+    messagesByChannel: nextMessages,
+    hasMoreByChannel: nextHasMore,
+    trimmed,
+  };
+}
+
+function mergeUniqueMessagesChronological(
+  older: ChatMessage[],
+  existing: ChatMessage[],
+): ChatMessage[] {
+  if (older.length === 0) return existing;
+  const existingIds = new Set(existing.map((m) => m.id));
+  const seenOlder = new Set<string>();
+  const uniqueOlder: ChatMessage[] = [];
+  for (const msg of older) {
+    if (existingIds.has(msg.id) || seenOlder.has(msg.id)) continue;
+    seenOlder.add(msg.id);
+    uniqueOlder.push(msg);
+  }
+  if (uniqueOlder.length === 0) return existing;
+  uniqueOlder.sort((a, b) => a.timestamp_ms - b.timestamp_ms);
+  return [...uniqueOlder, ...existing];
+}
+
+// High-frequency daemon event coalescing buffers (module-scoped, reset in dispose()).
+let pendingAudioLevels: Map<PeerId, PeerAudioLevel> = new Map();
+let pendingStreamStats: StreamStatsSnapshot | null = null;
+let hasPendingStreamStats = false;
+let pendingBlobProgress: Map<string, BlobTransferProgress> = new Map();
+let pendingMessagesByChannel: Map<ChannelId, ChatMessage[]> = new Map();
+let coalesceTimerId: ReturnType<typeof setTimeout> | null = null;
+let coalesceRafId: number | null = null;
+const inflightOlderFetches = new Set<ChannelId>();
+
+function cancelScheduledFlush(): void {
+  if (coalesceTimerId !== null) {
+    clearTimeout(coalesceTimerId);
+    coalesceTimerId = null;
+  }
+  if (coalesceRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(coalesceRafId);
+    coalesceRafId = null;
+  }
+}
+
+function resetCoalesceBuffers(): void {
+  cancelScheduledFlush();
+  pendingAudioLevels = new Map();
+  pendingStreamStats = null;
+  hasPendingStreamStats = false;
+  pendingBlobProgress = new Map();
+  pendingMessagesByChannel = new Map();
+  inflightOlderFetches.clear();
+}
+
+function hasPendingCoalescedEvents(): boolean {
+  return (
+    pendingAudioLevels.size > 0 ||
+    hasPendingStreamStats ||
+    pendingBlobProgress.size > 0 ||
+    pendingMessagesByChannel.size > 0
+  );
+}
+
 interface ChatStore {
   initialized: boolean;
   status: DaemonStatus | null;
@@ -91,6 +236,8 @@ interface ChatStore {
   emotesByGroup: Record<GroupId, CustomEmote[]>;
   messagesByChannel: Record<ChannelId, ChatMessage[]>;
   hasMoreByChannel: Record<ChannelId, boolean>;
+  loadingOlderByChannel: Record<ChannelId, boolean>;
+  channelAccessOrder: ChannelId[];
   voiceByGroup: Record<GroupId, VoicePresenceSnapshot[]>;
   metricsByGroup: Record<GroupId, PeerNetworkMetrics[]>;
   blobTransfers: Record<string, BlobTransferProgress>;
@@ -211,7 +358,8 @@ interface ChatStore {
   deleteMessage: (messageId: MessageId) => Promise<void>;
   toggleReaction: (messageId: MessageId, emoji: string, emoteId?: string | null) => Promise<void>;
   togglePin: (messageId: MessageId, pinned: boolean) => Promise<void>;
-  loadOlderMessages: () => Promise<void>;
+  loadOlderMessages: (groupId?: GroupId, channelId?: ChannelId) => Promise<void>;
+  flushPendingEvents: () => void;
   setReplyToMessage: (msg: ChatMessage | null) => void;
   setEditingMessageId: (id: MessageId | null) => void;
   stageAttachmentPaths: (paths: string[]) => Promise<void>;
@@ -258,6 +406,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   emotesByGroup: {},
   messagesByChannel: {},
   hasMoreByChannel: {},
+  loadingOlderByChannel: {},
+  channelAccessOrder: [],
   voiceByGroup: {},
   metricsByGroup: DEMO_PEER_METRICS,
   blobTransfers: DEMO_BLOB_TRANSFERS,
@@ -359,12 +509,174 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   },
 
   dispose: () => {
+    resetCoalesceBuffers();
     const fn = get().unlistenEvents;
     if (fn) fn();
-    set({ unlistenEvents: null, initialized: false });
+    set({ unlistenEvents: null, initialized: false, loadingOlderByChannel: {} });
+  },
+
+  flushPendingEvents: () => {
+    cancelScheduledFlush();
+    if (!hasPendingCoalescedEvents()) return;
+
+    const audioBatch = pendingAudioLevels;
+    const statsNext = pendingStreamStats;
+    const applyStats = hasPendingStreamStats;
+    const blobBatch = pendingBlobProgress;
+    const msgBatch = pendingMessagesByChannel;
+
+    pendingAudioLevels = new Map();
+    pendingStreamStats = null;
+    hasPendingStreamStats = false;
+    pendingBlobProgress = new Map();
+    pendingMessagesByChannel = new Map();
+
+    set((s) => {
+      const patch: Partial<ChatStore> = {};
+
+      if (applyStats) {
+        patch.streamStats = statsNext;
+      }
+
+      if (blobBatch.size > 0) {
+        let nextBlobs = s.blobTransfers;
+        let changed = false;
+        for (const [hash, progress] of blobBatch) {
+          const prev = nextBlobs[hash];
+          if (
+            !prev ||
+            prev.bytes_transferred !== progress.bytes_transferred ||
+            prev.total_bytes !== progress.total_bytes ||
+            prev.state !== progress.state ||
+            prev.seeder_count !== progress.seeder_count
+          ) {
+            if (!changed) {
+              nextBlobs = { ...s.blobTransfers };
+              changed = true;
+            }
+            nextBlobs[hash] = progress;
+          }
+        }
+        if (changed) {
+          patch.blobTransfers = nextBlobs;
+        }
+      }
+
+      if (msgBatch.size > 0) {
+        let nextMessages = s.messagesByChannel;
+        let msgChanged = false;
+        for (const [cid, incoming] of msgBatch) {
+          const current = nextMessages[cid] ?? [];
+          const existingIds = new Set(current.map((m) => m.id));
+          const additions: ChatMessage[] = [];
+          for (const msg of incoming) {
+            if (!existingIds.has(msg.id)) {
+              existingIds.add(msg.id);
+              additions.push(msg);
+            }
+          }
+          if (additions.length > 0) {
+            if (!msgChanged) {
+              nextMessages = { ...s.messagesByChannel };
+              msgChanged = true;
+            }
+            nextMessages[cid] = [...current, ...additions];
+          }
+        }
+        if (msgChanged) {
+          const trimmed = trimChannelCache(
+            nextMessages,
+            s.hasMoreByChannel,
+            s.activeChannelId,
+            s.channelAccessOrder,
+          );
+          patch.messagesByChannel = trimmed.messagesByChannel;
+          if (trimmed.trimmed) {
+            patch.hasMoreByChannel = trimmed.hasMoreByChannel;
+          }
+        }
+      }
+
+      if (audioBatch.size > 0) {
+        let nextLevels = s.audioLevelsByPeer;
+        let levelsChanged = false;
+        const speakingMap = new Map<PeerId, boolean>();
+        for (const [peerId, lvl] of audioBatch) {
+          speakingMap.set(peerId, lvl.is_speaking);
+          const prev = nextLevels[peerId];
+          if (
+            !prev ||
+            prev.is_speaking !== lvl.is_speaking ||
+            Math.abs(prev.rms_db - lvl.rms_db) >= 0.25
+          ) {
+            if (!levelsChanged) {
+              nextLevels = { ...s.audioLevelsByPeer };
+              levelsChanged = true;
+            }
+            nextLevels[peerId] = lvl;
+          }
+        }
+        if (levelsChanged) {
+          patch.audioLevelsByPeer = nextLevels;
+        }
+
+        const nextVoiceByGroup: Record<GroupId, VoicePresenceSnapshot[]> = {};
+        let voiceChanged = false;
+        for (const [gid, snaps] of Object.entries(s.voiceByGroup)) {
+          let groupChanged = false;
+          const mappedSnaps = snaps.map((snap) => {
+            let snapChanged = false;
+            const mappedParticipants = snap.participants.map((p) => {
+              const speaking = speakingMap.get(p.peer_id);
+              if (speaking !== undefined && speaking !== p.speaking) {
+                snapChanged = true;
+                return { ...p, speaking };
+              }
+              return p;
+            });
+            if (snapChanged) {
+              groupChanged = true;
+              return { ...snap, participants: mappedParticipants };
+            }
+            return snap;
+          });
+          if (groupChanged) {
+            voiceChanged = true;
+            nextVoiceByGroup[gid] = mappedSnaps;
+          } else {
+            nextVoiceByGroup[gid] = snaps;
+          }
+        }
+        if (voiceChanged) {
+          patch.voiceByGroup = nextVoiceByGroup;
+        }
+      }
+
+      return Object.keys(patch).length > 0 ? patch : s;
+    });
   },
 
   handleDaemonEvent: (event) => {
+    const scheduleFlush = () => {
+      if (coalesceTimerId !== null || coalesceRafId !== null) return;
+      const runFlush = () => {
+        coalesceTimerId = null;
+        coalesceRafId = null;
+        get().flushPendingEvents();
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        coalesceTimerId = setTimeout(() => {
+          coalesceTimerId = null;
+          if (typeof requestAnimationFrame === 'function') {
+            coalesceRafId = requestAnimationFrame(runFlush);
+          } else {
+            runFlush();
+          }
+        }, EVENT_COALESCE_INTERVAL_MS);
+      } else {
+        coalesceTimerId = setTimeout(runFlush, EVENT_COALESCE_INTERVAL_MS);
+      }
+    };
     if ('StatusChanged' in event) {
       set({ status: event.StatusChanged });
       return;
@@ -432,19 +744,19 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     }
     if ('MessageReceived' in event) {
       const msg = event.MessageReceived;
-      set((s) => {
-        const list = s.messagesByChannel[msg.channel_id] ?? [];
-        if (list.some((m) => m.id === msg.id)) return s;
-        return {
-          messagesByChannel: {
-            ...s.messagesByChannel,
-            [msg.channel_id]: [...list, msg],
-          },
-        };
-      });
+      const bucket = pendingMessagesByChannel.get(msg.channel_id);
+      if (bucket) {
+        if (!bucket.some((m) => m.id === msg.id)) {
+          bucket.push(msg);
+        }
+      } else {
+        pendingMessagesByChannel.set(msg.channel_id, [msg]);
+      }
+      scheduleFlush();
       return;
     }
     if ('MessageEdited' in event) {
+      if (pendingMessagesByChannel.size > 0) get().flushPendingEvents();
       const msg = event.MessageEdited;
       set((s) => ({
         messagesByChannel: {
@@ -457,6 +769,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       return;
     }
     if ('MessageDeleted' in event) {
+      if (pendingMessagesByChannel.size > 0) get().flushPendingEvents();
       const { channel_id, message_id } = event.MessageDeleted;
       set((s) => ({
         messagesByChannel: {
@@ -469,6 +782,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       return;
     }
     if ('ReactionChanged' in event) {
+      if (pendingMessagesByChannel.size > 0) get().flushPendingEvents();
       const r = event.ReactionChanged;
       set((s) => ({
         messagesByChannel: {
@@ -549,12 +863,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     }
     if ('BlobProgress' in event) {
       const p = event.BlobProgress;
-      set((s) => ({
-        blobTransfers: {
-          ...s.blobTransfers,
-          [p.blob_hash]: p,
-        },
-      }));
+      pendingBlobProgress.set(p.blob_hash, p);
+      scheduleFlush();
       return;
     }
     if ('EpochRotated' in event) {
@@ -565,33 +875,10 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       return;
     }
     if ('AudioLevels' in event) {
-      const levels = event.AudioLevels;
-      set((s) => {
-        const nextLevels: Record<PeerId, PeerAudioLevel> = { ...s.audioLevelsByPeer };
-        const speakingMap = new Map<PeerId, boolean>();
-        for (const lvl of levels) {
-          nextLevels[lvl.peer_id] = lvl;
-          speakingMap.set(lvl.peer_id, lvl.is_speaking);
-        }
-        const nextVoiceByGroup: Record<GroupId, VoicePresenceSnapshot[]> = {};
-        let voiceChanged = false;
-        for (const [gid, snaps] of Object.entries(s.voiceByGroup)) {
-          nextVoiceByGroup[gid] = snaps.map((snap) => ({
-            ...snap,
-            participants: snap.participants.map((p) => {
-              const speaking = speakingMap.get(p.peer_id);
-              if (speaking !== undefined && speaking !== p.speaking) {
-                voiceChanged = true;
-                return { ...p, speaking };
-              }
-              return p;
-            }),
-          }));
-        }
-        return voiceChanged
-          ? { audioLevelsByPeer: nextLevels, voiceByGroup: nextVoiceByGroup }
-          : { audioLevelsByPeer: nextLevels };
-      });
+      for (const lvl of event.AudioLevels) {
+        pendingAudioLevels.set(lvl.peer_id, lvl);
+      }
+      scheduleFlush();
       return;
     }
     if ('AudioDeviceChanged' in event) {
@@ -603,7 +890,9 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       return;
     }
     if ('StreamStatsUpdated' in event) {
-      set({ streamStats: event.StreamStatsUpdated });
+      pendingStreamStats = event.StreamStatsUpdated;
+      hasPendingStreamStats = true;
+      scheduleFlush();
       return;
     }
     if ('SoundboardPlayed' in event) {
@@ -658,12 +947,26 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   selectChannel: async (channelId) => {
     const groupId = get().activeGroupId;
     if (!groupId) return;
+    if (pendingMessagesByChannel.size > 0) get().flushPendingEvents();
+
     const ch = (get().channelsByGroup[groupId] ?? []).find((c) => c.id === channelId);
-    set({
-      activeChannelId: channelId,
-      replyToMessage: null,
-      editingMessageId: null,
-      stageMode: ch?.kind === 'Voice' ? 'voice' : 'text',
+    set((s) => {
+      const nextOrder = touchChannelAccessOrder(s.channelAccessOrder, channelId);
+      const trimmed = trimChannelCache(
+        s.messagesByChannel,
+        s.hasMoreByChannel,
+        channelId,
+        nextOrder,
+      );
+      return {
+        activeChannelId: channelId,
+        channelAccessOrder: nextOrder,
+        messagesByChannel: trimmed.messagesByChannel,
+        hasMoreByChannel: trimmed.hasMoreByChannel,
+        replyToMessage: null,
+        editingMessageId: null,
+        stageMode: ch?.kind === 'Voice' ? 'voice' : 'text',
+      };
     });
 
     if (ch?.kind === 'Voice') {
@@ -675,21 +978,41 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         group_id: groupId,
         channel_id: channelId,
         before_timestamp_ms: null,
-        limit: 50,
+        limit: MESSAGE_PAGE_LIMIT,
       },
     }).catch(() => null);
 
     if (hasVariant(res, 'Messages')) {
-      set((s) => ({
-        messagesByChannel: {
+      set((s) => {
+        const nextOrder = touchChannelAccessOrder(s.channelAccessOrder, channelId);
+        const existing = s.messagesByChannel[channelId] ?? [];
+        const nextList =
+          existing.length > res.Messages.messages.length
+            ? mergeUniqueMessagesChronological(existing, res.Messages.messages)
+            : res.Messages.messages;
+        const mergedMessages = {
           ...s.messagesByChannel,
-          [channelId]: res.Messages.messages,
-        },
-        hasMoreByChannel: {
+          [channelId]: nextList,
+        };
+        const mergedHasMore = {
           ...s.hasMoreByChannel,
-          [channelId]: res.Messages.has_more,
-        },
-      }));
+          [channelId]:
+            existing.length > res.Messages.messages.length
+              ? Boolean(s.hasMoreByChannel[channelId] || res.Messages.has_more)
+              : res.Messages.has_more,
+        };
+        const trimmed = trimChannelCache(
+          mergedMessages,
+          mergedHasMore,
+          s.activeChannelId,
+          nextOrder,
+        );
+        return {
+          channelAccessOrder: nextOrder,
+          messagesByChannel: trimmed.messagesByChannel,
+          hasMoreByChannel: trimmed.hasMoreByChannel,
+        };
+      });
     }
   },
 
@@ -1105,31 +1428,63 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     });
   },
 
-  loadOlderMessages: async () => {
-    const { activeGroupId, activeChannelId, messagesByChannel } = get();
-    if (!activeGroupId || !activeChannelId) return;
-    const current = messagesByChannel[activeChannelId] ?? [];
+  loadOlderMessages: async (groupIdArg, channelIdArg) => {
+    if (pendingMessagesByChannel.size > 0) get().flushPendingEvents();
+    const state = get();
+    const targetGroupId = groupIdArg ?? state.activeGroupId;
+    const targetChannelId = channelIdArg ?? state.activeChannelId;
+    if (!targetGroupId || !targetChannelId) return;
+    if (inflightOlderFetches.has(targetChannelId)) return;
+
+    const current = state.messagesByChannel[targetChannelId] ?? [];
     const oldest = current[0]?.timestamp_ms ?? null;
-    if (!oldest) return;
-    const res = await daemonRequest({
-      GetMessages: {
-        group_id: activeGroupId,
-        channel_id: activeChannelId,
-        before_timestamp_ms: oldest,
-        limit: 50,
+    if (oldest === null) return;
+
+    inflightOlderFetches.add(targetChannelId);
+    set((s) => ({
+      loadingOlderByChannel: {
+        ...s.loadingOlderByChannel,
+        [targetChannelId]: true,
       },
-    }).catch(() => null);
-    if (hasVariant(res, 'Messages')) {
-      set((s) => ({
-        messagesByChannel: {
-          ...s.messagesByChannel,
-          [activeChannelId]: [...res.Messages.messages, ...current],
+    }));
+
+    try {
+      const res = await daemonRequest({
+        GetMessages: {
+          group_id: targetGroupId,
+          channel_id: targetChannelId,
+          before_timestamp_ms: oldest,
+          limit: MESSAGE_PAGE_LIMIT,
         },
-        hasMoreByChannel: {
-          ...s.hasMoreByChannel,
-          [activeChannelId]: res.Messages.has_more,
-        },
-      }));
+      }).catch(() => null);
+
+      if (hasVariant(res, 'Messages')) {
+        set((s) => {
+          const latestCurrent = s.messagesByChannel[targetChannelId] ?? [];
+          const merged = mergeUniqueMessagesChronological(res.Messages.messages, latestCurrent);
+          return {
+            messagesByChannel: {
+              ...s.messagesByChannel,
+              [targetChannelId]: merged,
+            },
+            hasMoreByChannel: {
+              ...s.hasMoreByChannel,
+              [targetChannelId]: res.Messages.has_more,
+            },
+          };
+        });
+      }
+    } finally {
+      inflightOlderFetches.delete(targetChannelId);
+      set((s) => {
+        if (!s.loadingOlderByChannel[targetChannelId]) return s;
+        return {
+          loadingOlderByChannel: {
+            ...s.loadingOlderByChannel,
+            [targetChannelId]: false,
+          },
+        };
+      });
     }
   },
 

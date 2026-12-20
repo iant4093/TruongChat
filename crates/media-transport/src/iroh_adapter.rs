@@ -11,17 +11,24 @@ use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
 use parking_lot::{Mutex, RwLock};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use truongchat_protocol::{
     EncodedVideoFrame, PeerId, RelayTelemetry, RelayTreeSnapshot, StreamQualityRung,
     StreamStatsSnapshot, VideoCodec, VoiceDatagramPacket,
 };
 
+use crate::security::{
+    MEDIA_SSAUDIO_MAGIC, MEDIA_VIDEO_MAGIC, MEDIA_VOICE_MAGIC, MediaEpochCipher, PeerAccessControl,
+};
 use crate::transport::{
     DEFAULT_GOP_TTL, GopStreamHeader, MEDIA_ALPN, MediaControlMessage, MediaStreamKind,
     MediaTransport, MediaTransportError, RESET_CODE_GOP_TTL_EXPIRED, RESET_CODE_TRACK_SUPERSEDED,
-    ScreenShareAudioFrame, TransportFuture, priority,
+    RESET_CODE_UNAUTHORIZED, ScreenShareAudioFrame, TransportFuture, priority,
 };
+
+/// Maximum number of concurrent incoming unidirectional streams processed per peer connection.
+/// Prevents stalled receivers or GoP floods from spawning unbounded Tokio tasks.
+const MAX_CONCURRENT_UNI_STREAMS_PER_PEER: usize = 64;
 
 /// Configuration for [`IrohMediaTransport`].
 #[derive(Debug, Clone)]
@@ -196,16 +203,33 @@ async fn read_lp_bytes(stream: &mut RecvStream) -> Result<Option<Vec<u8>>, Media
 pub struct IrohMediaProtocol {
     events: mpsc::UnboundedSender<ReceivedMediaEvent>,
     peers: Arc<RwLock<HashMap<PeerId, Connection>>>,
+    access: Arc<PeerAccessControl>,
+    cipher: Arc<MediaEpochCipher>,
 }
 
 impl ProtocolHandler for IrohMediaProtocol {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         let peer_id = endpoint_id_to_peer_id(&connection.remote_id());
+        if !self.access.is_allowed(&peer_id) {
+            tracing::warn!(peer = %peer_id, "rejecting unauthorized peer on /truongchat/media/1");
+            connection.close(VarInt::from_u32(RESET_CODE_UNAUTHORIZED), b"unauthorized");
+            return Err(AcceptError::from_err(
+                MediaTransportError::UnauthorizedPeer(peer_id),
+            ));
+        }
+
         self.peers
             .write()
             .insert(peer_id.clone(), connection.clone());
 
-        spawn_connection_readers(peer_id, connection, self.events.clone());
+        spawn_connection_readers(
+            peer_id,
+            connection,
+            self.peers.clone(),
+            self.access.clone(),
+            self.cipher.clone(),
+            self.events.clone(),
+        );
         Ok(())
     }
 }
@@ -213,38 +237,91 @@ impl ProtocolHandler for IrohMediaProtocol {
 fn spawn_connection_readers(
     peer_id: PeerId,
     connection: Connection,
+    peers: Arc<RwLock<HashMap<PeerId, Connection>>>,
+    access: Arc<PeerAccessControl>,
+    cipher: Arc<MediaEpochCipher>,
     events: mpsc::UnboundedSender<ReceivedMediaEvent>,
 ) {
+    let conn_id = connection.stable_id();
+
     // Priority 0: unreliable QUIC voice datagrams.
     let dg_conn = connection.clone();
     let dg_peer = peer_id.clone();
     let dg_tx = events.clone();
+    let dg_peers = peers.clone();
+    let dg_access = access.clone();
+    let dg_cipher = cipher.clone();
     tokio::spawn(async move {
         while let Ok(bytes) = dg_conn.read_datagram().await {
-            if let Ok(packet) = VoiceDatagramPacket::decode_datagram(&bytes) {
+            if !dg_access.is_allowed(&dg_peer) {
+                dg_conn.close(VarInt::from_u32(RESET_CODE_UNAUTHORIZED), b"revoked");
+                break;
+            }
+            if let Ok(mut packet) = VoiceDatagramPacket::decode_datagram(&bytes) {
+                if dg_cipher.require_encryption()
+                    || MediaEpochCipher::is_envelope(&packet.opus_payload, MEDIA_VOICE_MAGIC)
+                {
+                    match dg_cipher.decrypt_voice_payload(
+                        &dg_peer,
+                        packet.sequence,
+                        &packet.opus_payload,
+                    ) {
+                        Ok((epoch_id, plaintext)) => {
+                            packet.epoch_id = epoch_id;
+                            packet.opus_payload = plaintext;
+                        }
+                        Err(err) => {
+                            tracing::warn!(peer = %dg_peer, error = %err, "dropping unauthenticated voice datagram");
+                            continue;
+                        }
+                    }
+                }
                 let _ = dg_tx.send(ReceivedMediaEvent::VoiceDatagram {
                     from: dg_peer.clone(),
                     packet,
                 });
             }
         }
+        evict_peer_if_matching(&dg_peers, &dg_peer, conn_id);
     });
 
     // Priorities 1-4: unidirectional streams demultiplexed by leading `MediaStreamKind` byte.
     let uni_conn = connection;
     let uni_peer = peer_id;
     let uni_tx = events;
+    let uni_peers = peers;
+    let stream_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_UNI_STREAMS_PER_PEER));
     tokio::spawn(async move {
         while let Ok(mut recv) = uni_conn.accept_uni().await {
+            if !access.is_allowed(&uni_peer) {
+                let _ = recv.stop(VarInt::from_u32(RESET_CODE_UNAUTHORIZED));
+                uni_conn.close(VarInt::from_u32(RESET_CODE_UNAUTHORIZED), b"revoked");
+                break;
+            }
+            let Ok(permit) = Arc::clone(&stream_permits).try_acquire_owned() else {
+                tracing::warn!(
+                    peer = %uni_peer,
+                    max_streams = MAX_CONCURRENT_UNI_STREAMS_PER_PEER,
+                    "per-peer uni-stream concurrency cap reached; resetting excess stream"
+                );
+                let _ = recv.stop(VarInt::from_u32(RESET_CODE_GOP_TTL_EXPIRED));
+                continue;
+            };
             let from = uni_peer.clone();
             let tx = uni_tx.clone();
+            let s_access = access.clone();
+            let s_cipher = cipher.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 let mut tag = [0u8; 1];
                 if recv.read_exact(&mut tag).await.is_err() {
                     return;
                 }
                 match MediaStreamKind::from_u8(tag[0]) {
                     Some(MediaStreamKind::Control) => {
+                        if !s_access.is_allowed(&from) {
+                            return;
+                        }
                         if let Ok(Some(bytes)) = read_lp_bytes(&mut recv).await
                             && let Ok(message) = postcard::from_bytes::<MediaControlMessage>(&bytes)
                         {
@@ -253,8 +330,32 @@ fn spawn_connection_readers(
                     }
                     Some(MediaStreamKind::ScreenShareAudio) => {
                         if let Ok(Some(bytes)) = read_lp_bytes(&mut recv).await
-                            && let Ok(frame) = postcard::from_bytes::<ScreenShareAudioFrame>(&bytes)
+                            && let Ok(mut frame) =
+                                postcard::from_bytes::<ScreenShareAudioFrame>(&bytes)
                         {
+                            if !s_access.is_allowed(&from) {
+                                return;
+                            }
+                            if s_cipher.require_encryption()
+                                || MediaEpochCipher::is_envelope(
+                                    &frame.opus_stereo_payload,
+                                    MEDIA_SSAUDIO_MAGIC,
+                                )
+                            {
+                                match s_cipher.decrypt_ssaudio_payload(
+                                    &from,
+                                    frame.sequence,
+                                    &frame.opus_stereo_payload,
+                                ) {
+                                    Ok((_epoch, plaintext)) => {
+                                        frame.opus_stereo_payload = plaintext;
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(peer = %from, error = %err, "dropping unauthenticated screen-share audio frame");
+                                        return;
+                                    }
+                                }
+                            }
                             let _ = tx.send(ReceivedMediaEvent::ScreenShareAudio { from, frame });
                         }
                     }
@@ -274,9 +375,33 @@ fn spawn_connection_readers(
                         loop {
                             match read_lp_bytes(&mut recv).await {
                                 Ok(Some(frame_bytes)) => {
-                                    if let Ok(frame) =
+                                    if !s_access.is_allowed(&from) {
+                                        break;
+                                    }
+                                    if let Ok(mut frame) =
                                         postcard::from_bytes::<EncodedVideoFrame>(&frame_bytes)
                                     {
+                                        if s_cipher.require_encryption()
+                                            || MediaEpochCipher::is_envelope(
+                                                &frame.data,
+                                                MEDIA_VIDEO_MAGIC,
+                                            )
+                                        {
+                                            match s_cipher.decrypt_video_payload(
+                                                &from,
+                                                frame.gop_id,
+                                                frame.frame_index,
+                                                &frame.data,
+                                            ) {
+                                                Ok((_epoch, plaintext)) => {
+                                                    frame.data = plaintext;
+                                                }
+                                                Err(err) => {
+                                                    tracing::warn!(peer = %from, error = %err, "dropping unauthenticated video GoP frame");
+                                                    continue;
+                                                }
+                                            }
+                                        }
                                         let _ = tx.send(ReceivedMediaEvent::VideoFrame {
                                             from: from.clone(),
                                             frame,
@@ -302,7 +427,22 @@ fn spawn_connection_readers(
                 }
             });
         }
+        evict_peer_if_matching(&uni_peers, &uni_peer, conn_id);
     });
+}
+
+fn evict_peer_if_matching(
+    peers: &RwLock<HashMap<PeerId, Connection>>,
+    peer_id: &PeerId,
+    stable_id: usize,
+) {
+    let mut map = peers.write();
+    if map
+        .get(peer_id)
+        .is_some_and(|c| c.stable_id() == stable_id && c.close_reason().is_some())
+    {
+        map.remove(peer_id);
+    }
 }
 
 /// Concrete [`MediaTransport`] backed by `iroh 1.7.0` / `noq 1.7.0` over `/truongchat/media/1`.
@@ -311,6 +451,8 @@ pub struct IrohMediaTransport {
     memory_lookup: MemoryLookup,
     router: Router,
     peers: Arc<RwLock<HashMap<PeerId, Connection>>>,
+    access: Arc<PeerAccessControl>,
+    cipher: Arc<MediaEpochCipher>,
     active_gops: Arc<tokio::sync::Mutex<HashMap<GopKey, ActiveGopStream>>>,
     relay_tree: Arc<RwLock<Option<RelayTreeSnapshot>>>,
     events_tx: mpsc::UnboundedSender<ReceivedMediaEvent>,
@@ -347,9 +489,13 @@ impl IrohMediaTransport {
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let peers = Arc::new(RwLock::new(HashMap::new()));
+        let access = Arc::new(PeerAccessControl::open());
+        let cipher = Arc::new(MediaEpochCipher::default());
         let protocol = IrohMediaProtocol {
             events: events_tx.clone(),
             peers: peers.clone(),
+            access: access.clone(),
+            cipher: cipher.clone(),
         };
         let router = Router::builder(endpoint.clone())
             .accept(MEDIA_ALPN, protocol)
@@ -360,6 +506,8 @@ impl IrohMediaTransport {
             memory_lookup,
             router,
             peers,
+            access,
+            cipher,
             active_gops: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             relay_tree: Arc::new(RwLock::new(None)),
             events_tx,
@@ -407,10 +555,82 @@ impl IrohMediaTransport {
         *self.relay_tree.write() = Some(snapshot);
     }
 
+    /// Returns the peer allowlist controller gating incoming `/truongchat/media/1` sessions.
+    #[must_use]
+    pub fn access_control(&self) -> &Arc<PeerAccessControl> {
+        &self.access
+    }
+
+    /// Returns the application-layer `ChaCha20-Poly1305` epoch media cipher.
+    #[must_use]
+    pub fn media_cipher(&self) -> &Arc<MediaEpochCipher> {
+        &self.cipher
+    }
+
+    /// Enables strict fail-closed allowlist enforcement on `/truongchat/media/1`.
+    pub fn enable_strict_allowlist(&self) {
+        self.access.set_enforced(true);
+    }
+
+    /// Authorizes `peer_id` on the `/truongchat/media/1` allowlist.
+    pub fn allow_peer(&self, peer_id: PeerId) {
+        self.access.allow_peer(peer_id);
+    }
+
+    /// Revokes `peer_id`, immediately closing and evicting any cached QUIC connection and
+    /// resetting any active outbound GoP stream for that peer.
+    pub async fn revoke_peer(&self, peer_id: &PeerId) {
+        self.access.revoke_peer(peer_id);
+        if let Some(conn) = self.peers.write().remove(peer_id) {
+            conn.close(VarInt::from_u32(RESET_CODE_UNAUTHORIZED), b"peer revoked");
+        }
+        let mut gops = self.active_gops.lock().await;
+        gops.retain(|(p, _), active| {
+            if p == peer_id {
+                cancel_gop_stream(&mut active.stream, RESET_CODE_UNAUTHORIZED);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    /// Installs a group epoch key for application-layer `ChaCha20-Poly1305` media encryption.
+    pub fn set_epoch_key(&self, epoch_id: u32, key: [u8; 32]) {
+        self.cipher.set_epoch_key(epoch_id, key);
+    }
+
+    /// Rotates strictly to `new_epoch_id`, zeroizing prior keys so kicked peers are locked out.
+    pub fn rotate_epoch_key(&self, new_epoch_id: u32, key: [u8; 32]) {
+        self.cipher.rotate_to_epoch(new_epoch_id, key);
+    }
+
+    /// Enables or disables mandatory inbound media payload AEAD encryption.
+    pub fn set_require_encryption(&self, required: bool) {
+        self.cipher.set_require_encryption(required);
+    }
+
+    /// Returns the number of cached (possibly not yet evicted) peer QUIC connections.
+    #[must_use]
+    pub fn cached_peer_count(&self) -> usize {
+        self.peers.read().len()
+    }
+
     /// Connects directly to a peer over `/truongchat/media/1` and registers the connection.
+    ///
+    /// Reuses an existing open cached connection for the peer (avoiding a redundant QUIC
+    /// handshake) and automatically evicts closed connections before reconnecting.
     pub async fn connect_peer(&self, addr: EndpointAddr) -> Result<PeerId, MediaTransportError> {
         let peer_id = endpoint_id_to_peer_id(&addr.id);
         self.memory_lookup.add_endpoint_info(addr.clone());
+
+        if let Some(existing) = self.peers.read().get(&peer_id).cloned() {
+            if existing.close_reason().is_none() {
+                return Ok(peer_id);
+            }
+            evict_peer_if_matching(&self.peers, &peer_id, existing.stable_id());
+        }
+
         let connection = self
             .endpoint
             .connect(addr, MEDIA_ALPN)
@@ -420,7 +640,14 @@ impl IrohMediaTransport {
         self.peers
             .write()
             .insert(peer_id.clone(), connection.clone());
-        spawn_connection_readers(peer_id.clone(), connection, self.events_tx.clone());
+        spawn_connection_readers(
+            peer_id.clone(),
+            connection,
+            self.peers.clone(),
+            self.access.clone(),
+            self.cipher.clone(),
+            self.events_tx.clone(),
+        );
         Ok(peer_id)
     }
 
@@ -490,7 +717,24 @@ impl IrohMediaTransport {
         }
 
         let remaining = active.ttl.saturating_sub(elapsed);
-        match tokio::time::timeout(remaining, write_lp_postcard(&mut active.stream, frame)).await {
+        let outbound_frame = if self.cipher.has_active_key() {
+            let mut sealed_frame = frame.clone();
+            sealed_frame.data = self.cipher.encrypt_video_payload(
+                &self.peer_id(),
+                frame.gop_id,
+                frame.frame_index,
+                &frame.data,
+            )?;
+            std::borrow::Cow::Owned(sealed_frame)
+        } else {
+            std::borrow::Cow::Borrowed(frame)
+        };
+        match tokio::time::timeout(
+            remaining,
+            write_lp_postcard(&mut active.stream, outbound_frame.as_ref()),
+        )
+        .await
+        {
             Ok(Ok(())) => Ok(()),
             Ok(Err(err)) => {
                 cancel_gop_stream(&mut active.stream, RESET_CODE_GOP_TTL_EXPIRED);
@@ -518,11 +762,15 @@ impl IrohMediaTransport {
     }
 
     fn peer_connection(&self, peer_id: &PeerId) -> Result<Connection, MediaTransportError> {
-        self.peers
-            .read()
-            .get(peer_id)
-            .cloned()
-            .ok_or_else(|| MediaTransportError::PeerNotConnected(peer_id.clone()))
+        let maybe_conn = self.peers.read().get(peer_id).cloned();
+        match maybe_conn {
+            Some(conn) if conn.close_reason().is_none() => Ok(conn),
+            Some(closed) => {
+                evict_peer_if_matching(&self.peers, peer_id, closed.stable_id());
+                Err(MediaTransportError::PeerNotConnected(peer_id.clone()))
+            }
+            None => Err(MediaTransportError::PeerNotConnected(peer_id.clone())),
+        }
     }
 }
 
@@ -536,7 +784,19 @@ impl MediaTransport for IrohMediaTransport {
         let packet = packet.clone();
         Box::pin(async move {
             let conn = self.peer_connection(&peer_id)?;
-            send_iroh_voice_datagram(&conn, &packet)
+            if self.cipher.has_active_key() {
+                let mut sealed_pkt = packet;
+                let (epoch_id, sealed) = self.cipher.encrypt_voice_payload(
+                    &self.peer_id(),
+                    sealed_pkt.sequence,
+                    &sealed_pkt.opus_payload,
+                )?;
+                sealed_pkt.epoch_id = epoch_id;
+                sealed_pkt.opus_payload = sealed;
+                send_iroh_voice_datagram(&conn, &sealed_pkt)
+            } else {
+                send_iroh_voice_datagram(&conn, &packet)
+            }
         })
     }
 
@@ -586,7 +846,18 @@ impl MediaTransport for IrohMediaTransport {
                 .write_all(&[MediaStreamKind::ScreenShareAudio as u8])
                 .await
                 .map_err(|e| MediaTransportError::Stream(e.to_string()))?;
-            write_lp_postcard(&mut stream, &frame).await?;
+            let outbound_frame = if self.cipher.has_active_key() {
+                let mut sealed = frame;
+                sealed.opus_stereo_payload = self.cipher.encrypt_ssaudio_payload(
+                    &self.peer_id(),
+                    sealed.sequence,
+                    &sealed.opus_stereo_payload,
+                )?;
+                sealed
+            } else {
+                frame
+            };
+            write_lp_postcard(&mut stream, &outbound_frame).await?;
             let _ = stream.finish();
             Ok(())
         })
@@ -627,7 +898,11 @@ impl MediaTransport for IrohMediaTransport {
 
     fn publish_relay_telemetry(&self, telemetry: RelayTelemetry) -> TransportFuture<'_, ()> {
         Box::pin(async move {
-            let peer_ids: Vec<PeerId> = self.peers.read().keys().cloned().collect();
+            let peer_ids: Vec<PeerId> = {
+                let mut peers = self.peers.write();
+                peers.retain(|_, conn| conn.close_reason().is_none());
+                peers.keys().cloned().collect()
+            };
             let msg = MediaControlMessage::TelemetryHeartbeat(telemetry);
             for peer_id in peer_ids {
                 let _ = self.send_control_message(&peer_id, &msg).await;
@@ -656,5 +931,226 @@ impl MediaTransport for IrohMediaTransport {
             active_rung: *self.last_rung.read(),
             decoder_backend: "iroh-1.7/noq-1.7".to_owned(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn connect_peer_reuses_open_connection_and_evicts_closed_connection() {
+        let cfg = IrohMediaConfig {
+            use_relays: false,
+            gop_ttl: DEFAULT_GOP_TTL,
+        };
+        let a = IrohMediaTransport::start(rand_secret(), cfg.clone())
+            .await
+            .expect("start transport a");
+        let b = IrohMediaTransport::start(rand_secret(), cfg)
+            .await
+            .expect("start transport b");
+
+        let b_peer = a
+            .connect_peer(b.endpoint_addr())
+            .await
+            .expect("initial connect");
+        let first_id = a
+            .peer_connection(&b_peer)
+            .expect("cached open conn")
+            .stable_id();
+        assert_eq!(a.cached_peer_count(), 1);
+
+        // Second connect_peer must reuse the existing QUIC connection (same stable_id).
+        let b_peer_2 = a
+            .connect_peer(b.endpoint_addr())
+            .await
+            .expect("reused connect");
+        assert_eq!(b_peer, b_peer_2);
+        let second_id = a.peer_connection(&b_peer).expect("reused conn").stable_id();
+        assert_eq!(first_id, second_id, "must reuse existing QUIC connection");
+
+        // Closing the peer connection triggers automatic eviction on lookup.
+        let conn = a.peer_connection(&b_peer).unwrap();
+        conn.close(VarInt::from_u32(0), b"test close");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(matches!(
+            a.peer_connection(&b_peer),
+            Err(MediaTransportError::PeerNotConnected(_))
+        ));
+        assert_eq!(a.cached_peer_count(), 0);
+
+        let _ = a.shutdown().await;
+        let _ = b.shutdown().await;
+    }
+
+    fn rand_secret() -> iroh::SecretKey {
+        use std::sync::atomic::AtomicU64;
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&n.to_le_bytes());
+        bytes[8..12].copy_from_slice(&std::process::id().to_le_bytes());
+        SecretKey::from_bytes(&bytes)
+    }
+
+    #[tokio::test]
+    async fn unauthorized_and_revoked_peers_are_rejected_on_media_alpn() {
+        let cfg = IrohMediaConfig {
+            use_relays: false,
+            gop_ttl: DEFAULT_GOP_TTL,
+        };
+        let host = IrohMediaTransport::start(rand_secret(), cfg.clone())
+            .await
+            .expect("host");
+        host.enable_strict_allowlist();
+        let mut host_events = host.take_event_rx().unwrap();
+
+        let stranger = IrohMediaTransport::start(rand_secret(), cfg.clone())
+            .await
+            .expect("stranger");
+        let member = IrohMediaTransport::start(rand_secret(), cfg)
+            .await
+            .expect("member");
+
+        // Stranger is NOT in allowlist -> rejected on connect/accept, zero events delivered.
+        if let Ok(host_pid) = stranger.connect_peer(host.endpoint_addr()).await {
+            let _ = stranger
+                .send_control_message(
+                    &host_pid,
+                    &MediaControlMessage::UnsubscribeTrack {
+                        rung: StreamQualityRung::Primary4k60,
+                    },
+                )
+                .await;
+        }
+        let stranger_evt =
+            tokio::time::timeout(Duration::from_millis(200), host_events.recv()).await;
+        assert!(
+            stranger_evt.is_err(),
+            "unauthorized stranger must never deliver media events"
+        );
+        assert_eq!(host.cached_peer_count(), 0);
+
+        // Explicitly allow member -> connection succeeds and delivers event.
+        host.allow_peer(member.peer_id());
+        let host_pid = member
+            .connect_peer(host.endpoint_addr())
+            .await
+            .expect("allowed member connects");
+        member
+            .send_control_message(
+                &host_pid,
+                &MediaControlMessage::UnsubscribeTrack {
+                    rung: StreamQualityRung::Fallback1080p60,
+                },
+            )
+            .await
+            .expect("allowed member control");
+        let allowed_evt = tokio::time::timeout(Duration::from_secs(2), host_events.recv())
+            .await
+            .expect("allowed member event received")
+            .unwrap();
+        assert!(matches!(
+            allowed_evt,
+            ReceivedMediaEvent::ControlMessage { ref from, .. } if from == &member.peer_id()
+        ));
+
+        // Revoke member mid-session -> connection evicted & subsequent frames rejected.
+        host.revoke_peer(&member.peer_id()).await;
+        assert_eq!(host.cached_peer_count(), 0);
+        let _ = member
+            .send_control_message(
+                &host_pid,
+                &MediaControlMessage::UnsubscribeTrack {
+                    rung: StreamQualityRung::Primary4k60,
+                },
+            )
+            .await;
+        let revoked_evt =
+            tokio::time::timeout(Duration::from_millis(200), host_events.recv()).await;
+        assert!(
+            revoked_evt.is_err(),
+            "revoked member must not deliver events after revoke_peer"
+        );
+
+        let _ = host.shutdown().await;
+        let _ = stranger.shutdown().await;
+        let _ = member.shutdown().await;
+    }
+
+    #[test]
+    fn media_aead_rejects_tampering_wrong_aad_and_revoked_epochs() {
+        let sender = PeerId("peer-alice".into());
+        let other = PeerId("peer-mallory".into());
+        let key_e1 = [0x11u8; 32];
+        let key_e2 = [0x22u8; 32];
+
+        let tx_cipher = MediaEpochCipher::new(true);
+        tx_cipher.set_epoch_key(1, key_e1);
+        let rx_cipher = MediaEpochCipher::new(true);
+        rx_cipher.set_epoch_key(1, key_e1);
+
+        // Voice round-trip + tamper / wrong sender / wrong seq rejections.
+        let plaintext = b"secret-opus-frame-48khz";
+        let (ep, mut sealed_voice) = tx_cipher
+            .encrypt_voice_payload(&sender, 7, plaintext)
+            .expect("encrypt voice");
+        assert_eq!(ep, 1);
+        assert_ne!(&sealed_voice[..], plaintext);
+        assert_eq!(
+            rx_cipher
+                .decrypt_voice_payload(&sender, 7, &sealed_voice)
+                .unwrap(),
+            (1, plaintext.to_vec())
+        );
+        // Wrong sender AAD
+        assert!(
+            rx_cipher
+                .decrypt_voice_payload(&other, 7, &sealed_voice)
+                .is_err()
+        );
+        // Wrong sequence AAD
+        assert!(
+            rx_cipher
+                .decrypt_voice_payload(&sender, 8, &sealed_voice)
+                .is_err()
+        );
+        // Flip last byte (tag tamper)
+        *sealed_voice.last_mut().unwrap() ^= 0x01;
+        assert!(
+            rx_cipher
+                .decrypt_voice_payload(&sender, 7, &sealed_voice)
+                .is_err()
+        );
+
+        // Video GoP round-trip + wrong epoch after rotation (kicked peer lockout).
+        let video_plain = b"annex-b-idr-slice-4k60";
+        let sealed_video = tx_cipher
+            .encrypt_video_payload(&sender, 42, 0, video_plain)
+            .expect("encrypt video");
+        assert_eq!(
+            rx_cipher
+                .decrypt_video_payload(&sender, 42, 0, &sealed_video)
+                .unwrap(),
+            (1, video_plain.to_vec())
+        );
+
+        // Rotate both peers to epoch 2 -> epoch 1 ciphertext MUST fail on receiver.
+        rx_cipher.rotate_to_epoch(2, key_e2);
+        assert!(
+            rx_cipher
+                .decrypt_video_payload(&sender, 42, 0, &sealed_video)
+                .is_err()
+        );
+        // Plaintext without envelope is rejected when required.
+        assert!(
+            rx_cipher
+                .decrypt_video_payload(&sender, 42, 0, video_plain)
+                .is_err()
+        );
+        // Debug impl never leaks raw key bytes.
+        let dbg = format!("{rx_cipher:?}");
+        assert!(!dbg.contains("34, 34"));
     }
 }

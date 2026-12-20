@@ -21,6 +21,9 @@ pub const RESET_CODE_GOP_TTL_EXPIRED: u32 = 0x10;
 /// QUIC `RESET_STREAM` application error code sent when a viewer switches rung or unsubscribes.
 pub const RESET_CODE_TRACK_SUPERSEDED: u32 = 0x11;
 
+/// QUIC connection close / reset error code sent when an unauthorized or revoked peer connects.
+pub const RESET_CODE_UNAUTHORIZED: u32 = 0x12;
+
 /// Default maximum time a video GoP stream may remain in-flight before `RESET_STREAM` cancellation.
 pub const DEFAULT_GOP_TTL: Duration = Duration::from_millis(350);
 
@@ -115,6 +118,10 @@ pub struct GopStreamHeader {
 pub enum MediaTransportError {
     #[error("peer not connected: {0}")]
     PeerNotConnected(PeerId),
+    #[error("peer unauthorized or revoked: {0}")]
+    UnauthorizedPeer(PeerId),
+    #[error("media encryption error: {0}")]
+    Encryption(String),
     #[error("QUIC datagram send failed: {0}")]
     Datagram(String),
     #[error("QUIC stream error: {0}")]

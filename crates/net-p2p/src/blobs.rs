@@ -7,7 +7,10 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures_lite::StreamExt;
+use iroh::endpoint::Connection;
+use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointId};
+use iroh_blobs::BlobsProtocol;
 use iroh_blobs::api::Store;
 use iroh_blobs::api::downloader::{DownloadProgressItem, Downloader, Shuffled};
 use iroh_blobs::store::fs::FsStore;
@@ -16,12 +19,53 @@ use iroh_blobs::{BlobFormat, Hash};
 use parking_lot::Mutex;
 use truongchat_protocol::{
     AttachmentMeta, BlobHash, BlobTransferDirection, BlobTransferProgress, BlobTransferState,
-    GroupId, PeerId,
+    EpochId, GroupId, PeerId,
 };
-use truongchat_state_crdt::{StateDb, now_ms, validate_media_mime_and_bytes};
+use truongchat_state_crdt::{
+    EpochKey, StateDb, StateStore, decrypt_blob_bytes, encrypt_blob_bytes, is_encrypted_blob,
+    now_ms, peek_blob_epoch, validate_media_mime_and_bytes,
+};
 
 use crate::NetP2pError;
-use crate::node::peer_id_to_endpoint_id;
+use crate::node::{endpoint_id_to_peer_id, peer_id_to_endpoint_id};
+
+/// Access-controlled wrapper around `iroh_blobs::BlobsProtocol` that rejects unknown outsiders
+/// and globally revoked peers at the QUIC ALPN boundary before serving any blob bytes.
+#[derive(Clone)]
+pub struct AuthorizedBlobsHandler {
+    inner: BlobsProtocol,
+    state: Arc<StateStore>,
+}
+
+impl std::fmt::Debug for AuthorizedBlobsHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthorizedBlobsHandler").finish()
+    }
+}
+
+impl AuthorizedBlobsHandler {
+    pub fn new(inner: BlobsProtocol, state: Arc<StateStore>) -> Self {
+        Self { inner, state }
+    }
+}
+
+impl ProtocolHandler for AuthorizedBlobsHandler {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let remote_peer = endpoint_id_to_peer_id(&connection.remote_id());
+        let authorized = self
+            .state
+            .is_active_member_of_any_group(&remote_peer)
+            .unwrap_or(false);
+        if !authorized {
+            tracing::debug!(peer = %remote_peer, "rejected unauthorized iroh-blobs connection");
+            return Err(AcceptError::from_err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "unauthorized blob peer",
+            )));
+        }
+        self.inner.accept(connection).await
+    }
+}
 
 /// Optional callback invoked on blob transfer progress transitions.
 pub type BlobTransferCallback = Arc<dyn Fn(BlobTransferProgress) + Send + Sync>;
@@ -209,6 +253,138 @@ impl BlobManager {
             .has(hash)
             .await
             .map_err(|e| NetP2pError::Blob(format!("has check failed: {e}")))
+    }
+
+    /// Validates a local file's MIME/header against SVG and decompression bombs on plaintext,
+    /// encrypts it client-side with `TCEB` ChaCha20-Poly1305 AEAD bound to `(group_id, epoch_id)`,
+    /// stores ONLY the opaque ciphertext in `iroh-blobs`, and records cache metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_encrypted_file(
+        &self,
+        file_path: &Path,
+        group_id: &GroupId,
+        epoch_id: EpochId,
+        epoch_key: &EpochKey,
+        mime_type: &str,
+        pinned: bool,
+        local_peer: &PeerId,
+        state_db: &StateDb,
+    ) -> Result<AttachmentMeta, NetP2pError> {
+        let plaintext = std::fs::read(file_path)?;
+        let plaintext_size = plaintext.len() as u64;
+        let header_len = plaintext.len().min(64 * 1024);
+        let dims = validate_media_mime_and_bytes(mime_type, &plaintext[..header_len])?;
+
+        let ciphertext = encrypt_blob_bytes(epoch_key, group_id, epoch_id, &plaintext)?;
+        let stored_size = ciphertext.len() as u64;
+
+        let temp_tag = self
+            .store()
+            .blobs()
+            .add_bytes(Bytes::from(ciphertext))
+            .temp_tag()
+            .await
+            .map_err(|e| NetP2pError::Blob(format!("add encrypted blob failed: {e}")))?;
+        let haf = temp_tag.hash_and_format();
+        let blob_hash = BlobHash::from_bytes(*haf.hash.as_bytes());
+        self.store()
+            .tags()
+            .set(blob_tag_name(&blob_hash), haf)
+            .await
+            .map_err(|e| NetP2pError::Blob(format!("set tag failed: {e}")))?;
+        drop(temp_tag);
+
+        self.register_seeder(&blob_hash, local_peer.clone());
+        state_db.record_blob_access(&blob_hash, group_id, stored_size, now_ms(), pinned)?;
+
+        let filename = file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("attachment")
+            .to_owned();
+
+        Ok(AttachmentMeta {
+            blob_hash,
+            filename,
+            mime_type: mime_type.to_owned(),
+            size_bytes: plaintext_size,
+            width: dims.map(|d| d.width),
+            height: dims.map(|d| d.height),
+            blurhash: None,
+            thumb_blob_hash: None,
+            seeder_count: 1,
+        })
+    }
+
+    /// Validates raw plaintext bytes, encrypts them with `TCEB` ChaCha20-Poly1305 AEAD bound to
+    /// `(group_id, epoch_id)`, inserts ONLY the ciphertext into `iroh-blobs`, and returns
+    /// `(ciphertext_blob_hash, ciphertext_size_bytes)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_encrypted_bytes(
+        &self,
+        data: impl Into<Bytes>,
+        group_id: &GroupId,
+        epoch_id: EpochId,
+        epoch_key: &EpochKey,
+        mime_type: &str,
+        pinned: bool,
+        local_peer: &PeerId,
+        state_db: &StateDb,
+    ) -> Result<(BlobHash, u64), NetP2pError> {
+        let plaintext: Bytes = data.into();
+        let _ = validate_media_mime_and_bytes(mime_type, &plaintext)?;
+        let ciphertext = encrypt_blob_bytes(epoch_key, group_id, epoch_id, &plaintext)?;
+        let stored_size = ciphertext.len() as u64;
+
+        let temp_tag = self
+            .store()
+            .blobs()
+            .add_bytes(Bytes::from(ciphertext))
+            .temp_tag()
+            .await
+            .map_err(|e| NetP2pError::Blob(format!("add encrypted bytes failed: {e}")))?;
+        let haf = temp_tag.hash_and_format();
+        let blob_hash = BlobHash::from_bytes(*haf.hash.as_bytes());
+        self.store()
+            .tags()
+            .set(blob_tag_name(&blob_hash), haf)
+            .await
+            .map_err(|e| NetP2pError::Blob(format!("set tag failed: {e}")))?;
+        drop(temp_tag);
+
+        self.register_seeder(&blob_hash, local_peer.clone());
+        state_db.record_blob_access(&blob_hash, group_id, stored_size, now_ms(), pinned)?;
+        Ok((blob_hash, stored_size))
+    }
+
+    /// Reads and decrypts a `TCEB` encrypted blob using the group's stored epoch key.
+    /// Rejects unencrypted blobs, missing epoch keys, wrong group AAD, and tampered ciphertext.
+    pub async fn read_decrypted_blob_bytes(
+        &self,
+        blob_hash: &BlobHash,
+        group_id: &GroupId,
+        state: &StateStore,
+    ) -> Result<Vec<u8>, NetP2pError> {
+        let raw = self.read_blob_bytes(blob_hash).await?;
+        if !is_encrypted_blob(&raw) {
+            return Err(NetP2pError::Unauthorized(
+                "blob is not TCEB-encrypted".into(),
+            ));
+        }
+        let epoch_id = peek_blob_epoch(&raw)
+            .ok_or_else(|| NetP2pError::Blob("corrupt TCEB blob header".into()))?;
+        let epoch_key = state.epoch_key(group_id, epoch_id)?.ok_or_else(|| {
+            NetP2pError::Unauthorized(format!(
+                "missing epoch key for group {group_id} epoch {epoch_id}"
+            ))
+        })?;
+        let (_, plaintext) = decrypt_blob_bytes(&epoch_key, group_id, &raw)?;
+        Ok(plaintext)
+    }
+
+    /// Removes a blob's named retention tag (used to drop unauthorized/corrupt downloads).
+    pub async fn remove_blob_tag(&self, blob_hash: &BlobHash) {
+        let _ = self.store().tags().delete(blob_tag_name(blob_hash)).await;
     }
 
     /// Reads the complete verified bytes of a local blob.

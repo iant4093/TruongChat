@@ -50,7 +50,7 @@
       "open": "https://github\\.com/iant4093/TruongChat(?:/[A-Za-z0-9\\-._~/%#?=&]*)?"
     },
     "updater": {
-      "pubkey": "",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDAyMTYwNDc1QUY0QzIxQUQKUldTdElVeXZkUVFXQXY1eFJTZ0x2TzRvQ2lRTzJxQklKMzMxT21ad3FtQm9DQTVXbmI5bjZEUDEK",
       "endpoints": [
         "https://github.com/iant4093/TruongChat/releases/latest/download/latest.json"
       ],

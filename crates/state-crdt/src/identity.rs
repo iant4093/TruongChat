@@ -29,6 +29,16 @@ pub const DEFAULT_ARGON2_M_COST_KIB: u32 = 64 * 1024;
 pub const DEFAULT_ARGON2_T_COST: u32 = 3;
 pub const DEFAULT_ARGON2_P_COST: u32 = 1;
 
+/// Safe Argon2id parameter bounds enforced on recovery bundle export/import to prevent DoS/OOM.
+pub const MIN_ARGON2_M_COST_KIB: u32 = 1024;
+pub const MAX_ARGON2_M_COST_KIB: u32 = 256 * 1024;
+pub const MIN_ARGON2_T_COST: u32 = 1;
+pub const MAX_ARGON2_T_COST: u32 = 16;
+pub const MIN_ARGON2_P_COST: u32 = 1;
+pub const MAX_ARGON2_P_COST: u32 = 8;
+pub const MIN_ARGON2_SALT_LEN: usize = 16;
+pub const MAX_ARGON2_SALT_LEN: usize = 64;
+
 /// Domain separation label for deriving the static X25519 secret from the Ed25519 seed.
 const X25519_DERIVE_CONTEXT: &str = "truongchat-x25519-static-v1";
 
@@ -297,11 +307,12 @@ impl LocalIdentity {
         rand::rng().fill_bytes(&mut kdf_salt);
         rand::rng().fill_bytes(&mut nonce);
 
-        let key_bytes = derive_recovery_key(passphrase, &kdf_salt, m_cost_kib, t_cost, p_cost)?;
+        let mut key_bytes = derive_recovery_key(passphrase, &kdf_salt, m_cost_kib, t_cost, p_cost)?;
         let peer_id = self.peer_id();
         let aad = recovery_aad(PROTOCOL_VERSION, &peer_id);
         let cipher = ChaCha20Poly1305::new(&Key::from(key_bytes));
-        let seed = self.ed25519_seed();
+        crate::crypto::zeroize_bytes(&mut key_bytes);
+        let mut seed = self.ed25519_seed();
         let ciphertext = cipher
             .encrypt(
                 &Nonce::from(nonce),
@@ -311,6 +322,7 @@ impl LocalIdentity {
                 },
             )
             .map_err(|e| StateCrdtError::Crypto(format!("encrypt recovery bundle: {e}")))?;
+        crate::crypto::zeroize_bytes(&mut seed);
 
         Ok(IdentityRecoveryBundle {
             version: PROTOCOL_VERSION,
@@ -337,7 +349,7 @@ impl LocalIdentity {
                 bundle.version
             )));
         }
-        let key_bytes = derive_recovery_key(
+        let mut key_bytes = derive_recovery_key(
             passphrase,
             &bundle.kdf_salt,
             bundle.kdf_m_cost_kib,
@@ -346,6 +358,7 @@ impl LocalIdentity {
         )?;
         let aad = recovery_aad(bundle.version, &bundle.peer_id);
         let cipher = ChaCha20Poly1305::new(&Key::from(key_bytes));
+        crate::crypto::zeroize_bytes(&mut key_bytes);
         let plaintext = cipher
             .decrypt(
                 &Nonce::from(bundle.nonce),
@@ -360,10 +373,11 @@ impl LocalIdentity {
                 )
             })?;
 
-        let seed: [u8; 32] = plaintext.try_into().map_err(|_| {
+        let mut seed: [u8; 32] = plaintext.try_into().map_err(|_| {
             StateCrdtError::Crypto("decrypted recovery seed has invalid length".into())
         })?;
         let identity = Self::from_seed(seed, device_id);
+        crate::crypto::zeroize_bytes(&mut seed);
         if identity.peer_id() != bundle.peer_id {
             return Err(StateCrdtError::Crypto(
                 "recovered Ed25519 key does not match bundle peer_id".into(),
@@ -434,6 +448,27 @@ fn derive_recovery_key(
     t_cost: u32,
     p_cost: u32,
 ) -> Result<[u8; 32], StateCrdtError> {
+    if !(MIN_ARGON2_SALT_LEN..=MAX_ARGON2_SALT_LEN).contains(&salt.len()) {
+        return Err(StateCrdtError::Crypto(format!(
+            "invalid Argon2id salt length {} (expected {MIN_ARGON2_SALT_LEN}..={MAX_ARGON2_SALT_LEN})",
+            salt.len()
+        )));
+    }
+    if !(MIN_ARGON2_M_COST_KIB..=MAX_ARGON2_M_COST_KIB).contains(&m_cost_kib) {
+        return Err(StateCrdtError::Crypto(format!(
+            "Argon2id memory cost {m_cost_kib} KiB out of safe bounds ({MIN_ARGON2_M_COST_KIB}..={MAX_ARGON2_M_COST_KIB})"
+        )));
+    }
+    if !(MIN_ARGON2_T_COST..=MAX_ARGON2_T_COST).contains(&t_cost) {
+        return Err(StateCrdtError::Crypto(format!(
+            "Argon2id iteration cost {t_cost} out of safe bounds ({MIN_ARGON2_T_COST}..={MAX_ARGON2_T_COST})"
+        )));
+    }
+    if !(MIN_ARGON2_P_COST..=MAX_ARGON2_P_COST).contains(&p_cost) {
+        return Err(StateCrdtError::Crypto(format!(
+            "Argon2id parallelism {p_cost} out of safe bounds ({MIN_ARGON2_P_COST}..={MAX_ARGON2_P_COST})"
+        )));
+    }
     let params = Params::new(m_cost_kib, t_cost, p_cost, Some(32))
         .map_err(|e| StateCrdtError::Crypto(format!("invalid Argon2id params: {e}")))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);

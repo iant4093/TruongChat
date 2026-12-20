@@ -15,7 +15,7 @@ use truongchat_protocol::{BootstrapPeer, DaemonEvent, PeerId};
 use truongchat_state_crdt::{LocalIdentity, StateStore};
 
 use crate::NetP2pError;
-use crate::blobs::{BlobManager, BlobStoreConfig};
+use crate::blobs::{AuthorizedBlobsHandler, BlobManager, BlobStoreConfig};
 use crate::sync::{SYNC_ALPN, SyncProtocolHandler};
 
 /// Configuration for starting a [`P2pNode`].
@@ -91,7 +91,10 @@ impl P2pNode {
 
         let gossip = Gossip::builder().spawn(endpoint.clone());
         let blobs = BlobManager::open(config.blob_store, &endpoint).await?;
-        let blobs_proto = BlobsProtocol::new(blobs.store(), None);
+        let blobs_proto = AuthorizedBlobsHandler::new(
+            BlobsProtocol::new(blobs.store(), None),
+            Arc::clone(&state_store),
+        );
         let sync_handler = SyncProtocolHandler::new(
             identity.clone(),
             state_store,

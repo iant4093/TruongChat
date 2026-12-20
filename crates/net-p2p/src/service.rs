@@ -4,11 +4,12 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use iroh::EndpointAddr;
 use parking_lot::Mutex;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
+use tokio::task::JoinHandle;
 use truongchat_protocol::{
     AttachmentMeta, BlobHash, CapabilityMutation, ChannelId, ChannelKind, ChannelMeta, ChatMessage,
     ConnectionHealth, CustomEmote, DaemonEvent, DaemonStatus, GossipFrame, GroupId, GroupSummary,
@@ -17,7 +18,8 @@ use truongchat_protocol::{
 };
 use truongchat_state_crdt::{
     EpochKey, LocalIdentity, StateStore, create_epoch_key_bundle, create_invite_ticket,
-    decode_and_verify_invite_ticket, encrypt_delta_frame, now_ms, sign_capability,
+    decode_and_verify_invite_ticket, decrypt_blob_bytes, encrypt_delta_frame,
+    encrypt_gossip_envelope, is_encrypted_blob, now_ms, peek_blob_epoch, sign_capability,
 };
 
 use crate::NetP2pError;
@@ -25,6 +27,37 @@ use crate::blobs::BlobTransferCallback;
 use crate::gossip::{EphemeralCache, GroupGossipHandle, join_group_topic};
 use crate::node::{P2pConfig, P2pNode, peer_id_to_endpoint_id};
 use crate::sync::{join_via_bootstrap_peer, perform_version_handshake};
+
+/// Default interval between background LRU blob quota GC and SQLite maintenance checkpoints.
+pub const DEFAULT_GC_INTERVAL: Duration = Duration::from_secs(300);
+/// Default per-group unpinned blob cache quota (512 MiB).
+pub const DEFAULT_BLOB_QUOTA_BYTES_PER_GROUP: u64 = 512 * 1024 * 1024;
+/// Default maximum age for unpinned cached blobs before GC eviction (30 days).
+pub const DEFAULT_BLOB_MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+/// Configuration for automatic periodic LRU blob quota GC and SQLite WAL/FTS5 maintenance.
+#[derive(Debug, Clone)]
+pub struct MaintenanceConfig {
+    /// Enable the background periodic GC and checkpoint task.
+    pub enabled: bool,
+    /// Interval between background maintenance sweeps.
+    pub gc_interval: Duration,
+    /// Maximum unpinned cached blob bytes allowed per group.
+    pub max_blob_bytes_per_group: u64,
+    /// Optional maximum age in milliseconds for unpinned cached blobs.
+    pub max_blob_age_ms: Option<u64>,
+}
+
+impl Default for MaintenanceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            gc_interval: DEFAULT_GC_INTERVAL,
+            max_blob_bytes_per_group: DEFAULT_BLOB_QUOTA_BYTES_PER_GROUP,
+            max_blob_age_ms: Some(DEFAULT_BLOB_MAX_AGE_MS),
+        }
+    }
+}
 
 /// Unified P2P + CRDT + SQLite WAL/FTS5 service facade ready to plug into `truongchat-daemon`.
 pub struct TruongP2pService {
@@ -36,18 +69,62 @@ pub struct TruongP2pService {
     topics: Mutex<BTreeMap<GroupId, GroupGossipHandle>>,
     events: broadcast::Sender<DaemonEvent>,
     started_at: Instant,
+    maintenance: MaintenanceConfig,
+    gc_shutdown: watch::Sender<bool>,
+    gc_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for TruongP2pService {
+    fn drop(&mut self) {
+        let _ = self.gc_shutdown.send(true);
+        if let Some(handle) = self.gc_task.lock().take() {
+            handle.abort();
+        }
+    }
 }
 
 impl TruongP2pService {
-    /// Starts a persistent `TruongP2pService` backed by SQLite WAL/FTS5 and `iroh`.
+    /// Starts a persistent `TruongP2pService` backed by SQLite WAL/FTS5 and `iroh`,
+    /// using default background blob GC and WAL/FTS5 maintenance settings.
     pub async fn start(
         identity: LocalIdentity,
         profile: UserProfile,
         state: Arc<StateStore>,
         config: P2pConfig,
     ) -> Result<Self, NetP2pError> {
+        Self::start_with_maintenance(
+            identity,
+            profile,
+            state,
+            config,
+            MaintenanceConfig::default(),
+        )
+        .await
+    }
+
+    /// Starts a persistent `TruongP2pService` with custom periodic blob GC and checkpoint settings.
+    pub async fn start_with_maintenance(
+        identity: LocalIdentity,
+        profile: UserProfile,
+        state: Arc<StateStore>,
+        config: P2pConfig,
+        maintenance: MaintenanceConfig,
+    ) -> Result<Self, NetP2pError> {
         let (events, _) = broadcast::channel(512);
         let node = P2pNode::start(&identity, config, Arc::clone(&state), events.clone()).await?;
+        let (gc_shutdown, gc_rx) = watch::channel(false);
+
+        let gc_task = if maintenance.enabled && !maintenance.gc_interval.is_zero() {
+            let task_state = Arc::clone(&state);
+            let task_blobs = node.blobs().clone();
+            let task_cfg = maintenance.clone();
+            Some(spawn_maintenance_task(
+                task_state, task_blobs, task_cfg, gc_rx,
+            ))
+        } else {
+            None
+        };
+
         let svc = Self {
             identity,
             profile: Mutex::new(profile),
@@ -57,6 +134,9 @@ impl TruongP2pService {
             topics: Mutex::new(BTreeMap::new()),
             events,
             started_at: Instant::now(),
+            maintenance,
+            gc_shutdown,
+            gc_task: Mutex::new(gc_task),
         };
 
         // Re-subscribe to previously known groups on restart.
@@ -66,6 +146,12 @@ impl TruongP2pService {
             }
         }
         Ok(svc)
+    }
+
+    /// Executes one per-group LRU blob quota GC sweep followed by a SQLite WAL/FTS5 maintenance
+    /// checkpoint. Returns the total number of evicted blobs.
+    pub async fn run_maintenance_cycle(&self) -> Result<usize, NetP2pError> {
+        run_maintenance_sweep(&self.state, self.node.blobs(), &self.maintenance).await
     }
 
     pub fn node(&self) -> &P2pNode {
@@ -170,6 +256,8 @@ impl TruongP2pService {
             expires_at_ms,
             vec![self.node.local_bootstrap_peer()],
         )?;
+        self.state
+            .register_invite_secret(group_id, &ticket.invite_secret, expires_at_ms)?;
         Ok((ticket.encode_ticket()?, expires_at_ms))
     }
 
@@ -217,6 +305,21 @@ impl TruongP2pService {
         })?;
 
         let summary = self.state.import_group_delta(&group_id, &group_snapshot)?;
+        if group_id != ticket.group_id {
+            return Err(NetP2pError::InviteRejected(
+                "imported snapshot group_id does not match invite ticket".into(),
+            ));
+        }
+        if let Some(doc) = self.state.group_doc(&group_id)? {
+            let inviter_ok = doc
+                .get_member(&ticket.inviter_peer_id)
+                .is_some_and(|m| !m.revoked && m.role.can_create_invite());
+            if !inviter_ok {
+                return Err(NetP2pError::InviteRejected(
+                    "invite signer is not an active Owner or Admin in group state".into(),
+                ));
+            }
+        }
         self.state
             .accept_epoch_key_bundle(&self.identity, &epoch_bundle)?;
         let bootstrap_ids = addrs.iter().map(|a| a.id).collect();
@@ -386,6 +489,8 @@ impl TruongP2pService {
         )?;
         self.state.apply_capability(&cap)?;
 
+        let prev_epoch_key = self.state.epoch_key(group_id, current_epoch)?;
+
         let new_key = EpochKey::generate();
         let recipients: Vec<_> = doc
             .list_active_members()
@@ -402,13 +507,33 @@ impl TruongP2pService {
         )?;
         self.state.store_epoch_key(group_id, next_epoch, &new_key)?;
 
-        self.broadcast_frame(
-            group_id,
-            &GossipFrame::CapabilityBroadcast { capability: cap },
-        )
-        .await;
-        self.broadcast_frame(group_id, &GossipFrame::EpochRotation { bundle })
+        // Wrap both the KickAndRevoke capability and EpochRotation bundle inside `current_epoch`'s
+        // TCGE envelope so outsiders see zero metadata while remaining members transition cleanly
+        // to `next_epoch` (and the kicked peer cannot unwrap `bundle` because they are excluded).
+        if let Some(prev_key) = &prev_epoch_key {
+            self.broadcast_frame_in_epoch(
+                group_id,
+                current_epoch,
+                prev_key,
+                &GossipFrame::CapabilityBroadcast { capability: cap },
+            )
             .await;
+            self.broadcast_frame_in_epoch(
+                group_id,
+                current_epoch,
+                prev_key,
+                &GossipFrame::EpochRotation { bundle },
+            )
+            .await;
+        } else {
+            self.broadcast_frame(
+                group_id,
+                &GossipFrame::CapabilityBroadcast { capability: cap },
+            )
+            .await;
+            self.broadcast_frame(group_id, &GossipFrame::EpochRotation { bundle })
+                .await;
+        }
 
         let _ = self.events.send(DaemonEvent::EpochRotated {
             group_id: group_id.clone(),
@@ -617,11 +742,62 @@ impl TruongP2pService {
         file_path: &Path,
         mime_type: &str,
     ) -> Result<AttachmentMeta, NetP2pError> {
+        if let Some((epoch_id, epoch_key)) = self.state.current_epoch_key(group_id)? {
+            return self
+                .node
+                .blobs()
+                .add_encrypted_file(
+                    file_path,
+                    group_id,
+                    epoch_id,
+                    &epoch_key,
+                    mime_type,
+                    false,
+                    &self.identity.peer_id(),
+                    self.state.db(),
+                )
+                .await;
+        }
+        // Preserve compatibility with daemon IPC uploads that pass synthetic `group_id = "local"`
+        // before/without group context; every real group MUST have an epoch key and encrypt blobs.
+        if group_id.as_str() == "local" && self.state.group_doc(group_id)?.is_none() {
+            return self
+                .node
+                .blobs()
+                .add_file(
+                    file_path,
+                    group_id,
+                    mime_type,
+                    false,
+                    &self.identity.peer_id(),
+                    self.state.db(),
+                )
+                .await;
+        }
+        Err(NetP2pError::NotFound(format!(
+            "no epoch key for group {group_id}"
+        )))
+    }
+
+    /// Encrypts raw bytes with the group's active epoch key (`TCEB` ChaCha20-Poly1305 AEAD)
+    /// and stores ONLY opaque ciphertext in `iroh-blobs`.
+    pub async fn upload_blob_bytes(
+        &self,
+        group_id: &GroupId,
+        data: impl Into<bytes::Bytes>,
+        mime_type: &str,
+    ) -> Result<(BlobHash, u64), NetP2pError> {
+        let (epoch_id, epoch_key) = self
+            .state
+            .current_epoch_key(group_id)?
+            .ok_or_else(|| NetP2pError::NotFound(format!("no epoch key for group {group_id}")))?;
         self.node
             .blobs()
-            .add_file(
-                file_path,
+            .add_encrypted_bytes(
+                data,
                 group_id,
+                epoch_id,
+                &epoch_key,
                 mime_type,
                 false,
                 &self.identity.peer_id(),
@@ -648,7 +824,10 @@ impl TruongP2pService {
                 user_cb(progress);
             }
         });
-        self.node
+        // Always download raw bytes into the local store first so `TCEB` ciphertext is NEVER
+        // exported directly to `destination_path`.
+        let raw_size = self
+            .node
             .blobs()
             .download_blob(
                 blob_hash,
@@ -656,12 +835,49 @@ impl TruongP2pService {
                 group_id,
                 seeders,
                 total_bytes_hint,
-                destination_path,
+                None,
                 false,
                 self.state.db(),
                 Some(cb),
             )
-            .await
+            .await?;
+
+        let raw = self.node.blobs().read_blob_bytes(blob_hash).await?;
+        if is_encrypted_blob(&raw) {
+            let epoch_id = peek_blob_epoch(&raw)
+                .ok_or_else(|| NetP2pError::Blob("corrupt TCEB blob header".into()))?;
+            let epoch_key = match self.state.epoch_key(group_id, epoch_id)? {
+                Some(key) => key,
+                None => {
+                    self.node.blobs().remove_blob_tag(blob_hash).await;
+                    return Err(NetP2pError::Unauthorized(format!(
+                        "missing epoch key for group {group_id} epoch {epoch_id}"
+                    )));
+                }
+            };
+            let (_, plaintext) = match decrypt_blob_bytes(&epoch_key, group_id, &raw) {
+                Ok(res) => res,
+                Err(err) => {
+                    self.node.blobs().remove_blob_tag(blob_hash).await;
+                    return Err(err.into());
+                }
+            };
+            if let Some(dest) = destination_path {
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(dest, &plaintext)?;
+            }
+            return Ok(plaintext.len() as u64);
+        }
+
+        if let Some(dest) = destination_path {
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(dest, &raw)?;
+        }
+        Ok(raw_size)
     }
 
     pub fn list_custom_emotes(&self, group_id: &GroupId) -> Result<Vec<CustomEmote>, NetP2pError> {
@@ -765,34 +981,111 @@ impl TruongP2pService {
             self.identity.peer_id(),
             delta,
         )?;
-        self.broadcast_frame(group_id, &frame).await;
+        self.broadcast_frame_in_epoch(group_id, epoch_id, &epoch_key, &frame)
+            .await;
         Ok(())
     }
 
     async fn broadcast_frame(&self, group_id: &GroupId, frame: &GossipFrame) {
+        let epoch_info = match self.state.current_epoch_key(group_id) {
+            Ok(Some(info)) => info,
+            Ok(None) => {
+                tracing::debug!(group = %group_id, "gossip broadcast skipped: no epoch key");
+                return;
+            }
+            Err(err) => {
+                tracing::debug!(group = %group_id, error = %err, "gossip epoch key lookup failed");
+                return;
+            }
+        };
+        self.broadcast_frame_in_epoch(group_id, epoch_info.0, &epoch_info.1, frame)
+            .await;
+    }
+
+    async fn broadcast_frame_in_epoch(
+        &self,
+        group_id: &GroupId,
+        epoch_id: truongchat_protocol::EpochId,
+        epoch_key: &EpochKey,
+        frame: &GossipFrame,
+    ) {
         let tx = {
             let guard = self.topics.lock();
             guard.get(group_id).map(GroupGossipHandle::sender_clone)
         };
         if let Some(tx) = tx {
-            match postcard::to_allocvec(frame) {
+            match encrypt_gossip_envelope(&self.identity, epoch_key, group_id, epoch_id, frame) {
                 Ok(bytes) => {
                     if let Err(err) = tx.broadcast(bytes::Bytes::from(bytes)).await {
                         tracing::debug!(group = %group_id, error = %err, "gossip broadcast skipped");
                     }
                 }
                 Err(err) => {
-                    tracing::debug!(group = %group_id, error = %err, "gossip encode failed");
+                    tracing::debug!(group = %group_id, error = %err, "gossip envelope encrypt failed");
                 }
             }
         }
     }
 
     pub async fn shutdown(&self) -> Result<(), NetP2pError> {
+        let _ = self.gc_shutdown.send(true);
+        let gc_task = self.gc_task.lock().take();
+        if let Some(handle) = gc_task {
+            let _ = handle.await;
+        }
         let handles = std::mem::take(&mut *self.topics.lock());
         for (_, h) in handles {
             h.leave();
         }
         self.node.shutdown().await
     }
+}
+
+fn spawn_maintenance_task(
+    state: Arc<StateStore>,
+    blobs: crate::blobs::BlobManager,
+    config: MaintenanceConfig,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(config.gc_interval);
+        // Skip the immediate first tick so startup remains instant.
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    if let Err(err) = run_maintenance_sweep(&state, &blobs, &config).await {
+                        tracing::warn!(error = %err, "periodic blob GC / WAL checkpoint failed");
+                    }
+                }
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+}
+
+async fn run_maintenance_sweep(
+    state: &StateStore,
+    blobs: &crate::blobs::BlobManager,
+    config: &MaintenanceConfig,
+) -> Result<usize, NetP2pError> {
+    let mut evicted_total = 0usize;
+    let groups = state.list_groups()?;
+    for group in groups {
+        let evicted = blobs
+            .evict_lru_blobs(
+                Some(&group.id),
+                config.max_blob_bytes_per_group,
+                config.max_blob_age_ms,
+                state.db(),
+            )
+            .await?;
+        evicted_total += evicted.len();
+    }
+    state.maintenance_checkpoint()?;
+    Ok(evicted_total)
 }

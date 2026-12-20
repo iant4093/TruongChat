@@ -234,3 +234,96 @@ async fn handle_client<F, Fut>(
     event_task.abort();
     let _ = writer_task.await;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::IpcClient;
+    use std::time::Duration;
+    use truongchat_protocol::{DaemonEvent, DaemonResponse, GroupId, PeerId, UserStatus};
+
+    #[tokio::test]
+    async fn event_flood_lag_does_not_disconnect_ipc_client() {
+        let dir = std::env::temp_dir().join(format!(
+            "tc-ipc-lag-{}-{}",
+            std::process::id(),
+            EVENT_BROADCAST_CAPACITY
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let endpoint = IpcEndpoint::for_dir(&dir);
+        let server = IpcServer::bind(endpoint.clone()).expect("bind ipc server");
+        let events = server.event_sender();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let server_task = tokio::spawn(server.serve(
+            |req| async move {
+                match req {
+                    DaemonRequest::Ping => DaemonResponse::Pong {
+                        protocol_version: 1,
+                        timestamp_ms: 0,
+                    },
+                    _ => DaemonResponse::Ack,
+                }
+            },
+            shutdown_rx,
+        ));
+
+        let client = IpcClient::connect(endpoint)
+            .await
+            .expect("connect ipc client");
+        let mut evt_rx = client.subscribe_events();
+
+        let group_id = GroupId("grp-lag-test".into());
+        // Overflow the broadcast ring (> 512 events) to force RecvError::Lagged on the server task.
+        for i in 0..(EVENT_BROADCAST_CAPACITY + 200) {
+            let _ = events.send(DaemonEvent::PresenceChanged {
+                group_id: group_id.clone(),
+                peer_id: PeerId(format!("peer-{i}")),
+                status: UserStatus::Online,
+                status_text: None,
+            });
+        }
+
+        // Wait briefly for lag to be logged and skipped.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Session must remain healthy: RPC still succeeds and post-flood events still arrive.
+        let resp = client
+            .request(DaemonRequest::Ping)
+            .await
+            .expect("RPC must succeed after event flood lag");
+        assert!(matches!(resp, DaemonResponse::Pong { .. }));
+
+        let marker_peer = PeerId("post-flood-marker".into());
+        let _ = events.send(DaemonEvent::PresenceChanged {
+            group_id,
+            peer_id: marker_peer.clone(),
+            status: UserStatus::Offline,
+            status_text: None,
+        });
+
+        let saw_marker = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(evt) = evt_rx.recv().await {
+                if matches!(
+                    evt,
+                    DaemonEvent::PresenceChanged {
+                        ref peer_id,
+                        status: UserStatus::Offline,
+                        ..
+                    } if peer_id == &marker_peer
+                ) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("timed out waiting for post-flood IPC event");
+        assert!(saw_marker);
+
+        client.close();
+        let _ = shutdown_tx.send(true);
+        let _ = server_task.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

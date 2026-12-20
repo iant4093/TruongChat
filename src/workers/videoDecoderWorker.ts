@@ -107,7 +107,19 @@ const CODEC_STRING_MAP: Record<VideoCodec, string> = {
 
 const SYNC_TOLERANCE_US = 25_000n; // ±25 ms pacing window
 const MAX_QUEUED_FRAMES = 8;
+const MAX_DECODE_QUEUE_SIZE = 3;
 const STATS_INTERVAL_MS = 500;
+const RECONNECT_BASE_DELAY_MS = 250;
+const RECONNECT_MAX_DELAY_MS = 2000;
+const MAX_RECONNECT_ATTEMPTS = 5;
+
+function safeCloseFrame(frame: VideoFrame): void {
+  try {
+    frame.close();
+  } catch {
+    // Ignore double-close or detached frame errors.
+  }
+}
 
 const WGSL_SHADER = /* wgsl */ `
 struct VertexOutput {
@@ -217,7 +229,7 @@ function createWebGpuRenderer(
         pass.end();
         device.queue.submit([encoder.finish()]);
       } finally {
-        frame.close();
+        safeCloseFrame(frame);
       }
     },
     resize(width: number, height: number) {
@@ -286,7 +298,7 @@ function createWebGl2Renderer(canvas: OffscreenCanvas, gl: WebGL2RenderingContex
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
       } finally {
-        frame.close();
+        safeCloseFrame(frame);
       }
     },
     resize(width: number, height: number) {
@@ -312,7 +324,7 @@ function create2dRenderer(
       try {
         ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
       } finally {
-        frame.close();
+        safeCloseFrame(frame);
       }
     },
     resize(width: number, height: number) {
@@ -407,6 +419,10 @@ let decoder: VideoDecoder | null = null;
 let socket: WebSocket | null = null;
 let statsTimer: ReturnType<typeof setInterval> | null = null;
 let paceTimer: ReturnType<typeof setTimeout> | null = null;
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let currentAuthWsUrl: string | null = null;
+let reconnectAttempts = 0;
+let stoppedByClient = false;
 
 let activeCodec: VideoCodec = 'H264';
 let currentWidth = 0;
@@ -476,7 +492,7 @@ function emitStats(): void {
 function flushFrameQueue(): void {
   while (frameQueue.length > 0) {
     const item = frameQueue.shift();
-    item?.frame.close();
+    if (item) safeCloseFrame(item.frame);
   }
   if (paceTimer !== null) {
     clearTimeout(paceTimer);
@@ -507,7 +523,7 @@ function drainPacedFrames(): void {
     if (deltaUs < -SYNC_TOLERANCE_US) {
       // Late by >25 ms: drop frame cleanly to stay real-time.
       const late = frameQueue.shift()!;
-      late.frame.close();
+      safeCloseFrame(late.frame);
       droppedFrames += 1;
       continue;
     }
@@ -522,19 +538,24 @@ function drainPacedFrames(): void {
     frameQueue.shift();
     currentWidth = next.frame.displayWidth || currentWidth;
     currentHeight = next.frame.displayHeight || currentHeight;
-    renderer.render(next.frame);
-    renderedSinceStats += 1;
+    try {
+      renderer.render(next.frame);
+      renderedSinceStats += 1;
+    } catch {
+      safeCloseFrame(next.frame);
+      droppedFrames += 1;
+    }
   }
 }
 
 function enqueueDecodedFrame(frame: VideoFrame): void {
   if (!renderer) {
-    frame.close();
+    safeCloseFrame(frame);
     return;
   }
   while (frameQueue.length >= MAX_QUEUED_FRAMES) {
     const oldest = frameQueue.shift();
-    oldest?.frame.close();
+    if (oldest) safeCloseFrame(oldest.frame);
     droppedFrames += 1;
   }
   frameQueue.push({ frame, targetPtsUs: BigInt(Math.max(0, frame.timestamp)) });
@@ -629,6 +650,19 @@ function handleBinaryPacket(buffer: ArrayBuffer): void {
     awaitingKeyframe = false;
   }
 
+  // Explicit decoder queue backpressure: drop delta frames when GPU/decode falls behind
+  // and wait for the next keyframe so transient spikes never cause multi-second drift.
+  if (
+    decoder &&
+    decoder.state !== 'closed' &&
+    decoder.decodeQueueSize > MAX_DECODE_QUEUE_SIZE &&
+    !pkt.is_keyframe
+  ) {
+    droppedFrames += 1;
+    awaitingKeyframe = true;
+    return;
+  }
+
   lastGopId = pkt.gop_id;
   try {
     decoder!.decode(
@@ -644,24 +678,101 @@ function handleBinaryPacket(buffer: ArrayBuffer): void {
   }
 }
 
+function clearReconnectTimer(): void {
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+function closeSocket(): void {
+  if (!socket) return;
+  socket.onopen = null;
+  socket.onmessage = null;
+  socket.onerror = null;
+  socket.onclose = null;
+  try {
+    socket.close();
+  } catch {
+    // Ignore close errors.
+  }
+  socket = null;
+  wsConnected = false;
+}
+
+function scheduleReconnect(): void {
+  if (stoppedByClient || !currentAuthWsUrl) return;
+  if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+    emitStatus('error', `Loopback video reconnect failed after ${MAX_RECONNECT_ATTEMPTS} attempts.`);
+    return;
+  }
+  clearReconnectTimer();
+  const delayMs = Math.min(
+    RECONNECT_MAX_DELAY_MS,
+    RECONNECT_BASE_DELAY_MS * Math.pow(2, reconnectAttempts),
+  );
+  reconnectAttempts += 1;
+  emitStatus('connecting', `Reconnecting video stream (${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})…`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (stoppedByClient || !currentAuthWsUrl) return;
+    openSocket();
+  }, delayMs);
+}
+
+function openSocket(): void {
+  if (!currentAuthWsUrl || stoppedByClient) return;
+  closeSocket();
+  const ws = new WebSocket(currentAuthWsUrl);
+  ws.binaryType = 'arraybuffer';
+  socket = ws;
+
+  ws.onopen = () => {
+    if (socket !== ws || stoppedByClient) return;
+    wsConnected = true;
+    reconnectAttempts = 0;
+    awaitingKeyframe = true;
+    lastGopId = null;
+    baseMediaPtsUs = null;
+    basePerfUs = null;
+    emitStatus('connected');
+  };
+
+  ws.onmessage = (event) => {
+    if (socket !== ws || stoppedByClient) return;
+    if (event.data instanceof ArrayBuffer) {
+      handleBinaryPacket(event.data);
+    }
+  };
+
+  ws.onerror = () => {
+    if (socket !== ws || stoppedByClient) return;
+    wsConnected = false;
+    emitStatus('error', 'Loopback video WebSocket error.');
+  };
+
+  ws.onclose = () => {
+    if (socket !== ws) return;
+    socket = null;
+    wsConnected = false;
+    if (stoppedByClient) {
+      emitStatus('disconnected');
+      return;
+    }
+    scheduleReconnect();
+  };
+}
+
 function teardown(): void {
+  stoppedByClient = true;
+  clearReconnectTimer();
+  currentAuthWsUrl = null;
+  reconnectAttempts = 0;
   if (statsTimer !== null) {
     clearInterval(statsTimer);
     statsTimer = null;
   }
-  if (socket) {
-    socket.onopen = null;
-    socket.onmessage = null;
-    socket.onerror = null;
-    socket.onclose = null;
-    try {
-      socket.close();
-    } catch {
-      // Ignore close errors.
-    }
-    socket = null;
-  }
-  wsConnected = false;
+  closeSocket();
   closeDecoder();
   flushFrameQueue();
   renderer?.dispose();
@@ -674,6 +785,7 @@ function teardown(): void {
 
 async function start(msg: Extract<WorkerInboundMessage, { type: 'init' }>): Promise<void> {
   teardown();
+  stoppedByClient = false;
   droppedFrames = 0;
   droppedGops = 0;
   renderedSinceStats = 0;
@@ -684,7 +796,12 @@ async function start(msg: Extract<WorkerInboundMessage, { type: 'init' }>): Prom
   if (msg.width) currentWidth = msg.width;
   if (msg.height) currentHeight = msg.height;
 
-  renderer = await initRenderer(msg.canvas);
+  const initializedRenderer = await initRenderer(msg.canvas);
+  if (stoppedByClient) {
+    initializedRenderer?.dispose();
+    return;
+  }
+  renderer = initializedRenderer;
   if (!renderer) {
     emitStatus('error', 'No OffscreenCanvas rendering backend (WebGPU/WebGL2/2D) available.');
     return;
@@ -696,31 +813,8 @@ async function start(msg: Extract<WorkerInboundMessage, { type: 'init' }>): Prom
   }
 
   emitStatus('connecting');
-  const authUrl = buildAuthenticatedWsUrl(msg.wsUrl, msg.token);
-  const ws = new WebSocket(authUrl);
-  ws.binaryType = 'arraybuffer';
-  socket = ws;
-
-  ws.onopen = () => {
-    wsConnected = true;
-    emitStatus('connected');
-  };
-
-  ws.onmessage = (event) => {
-    if (event.data instanceof ArrayBuffer) {
-      handleBinaryPacket(event.data);
-    }
-  };
-
-  ws.onerror = () => {
-    wsConnected = false;
-    emitStatus('error', 'Loopback video WebSocket error.');
-  };
-
-  ws.onclose = () => {
-    wsConnected = false;
-    emitStatus('disconnected');
-  };
+  currentAuthWsUrl = buildAuthenticatedWsUrl(msg.wsUrl, msg.token);
+  openSocket();
 
   statsTimer = setInterval(emitStats, STATS_INTERVAL_MS);
 }

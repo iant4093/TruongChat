@@ -17,7 +17,7 @@ export const AttachmentCard: React.FC<{
   attachment: AttachmentMeta;
   progress?: BlobTransferProgress;
   onDownload: (blobHash: string, filename: string) => void;
-}> = ({ attachment, progress, onDownload }) => {
+}> = React.memo(({ attachment, progress, onDownload }) => {
   const seeders = progress?.seeder_count ?? attachment.seeder_count;
   const totalBytes = progress?.total_bytes ?? attachment.size_bytes;
   const transferred = progress?.bytes_transferred ?? 0;
@@ -76,4 +76,5 @@ export const AttachmentCard: React.FC<{
       </button>
     </div>
   );
-};
+});
+AttachmentCard.displayName = 'AttachmentCard';

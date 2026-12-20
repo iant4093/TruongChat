@@ -4,27 +4,104 @@
 //! - Multi-peer `InviteTicket` onboarding (dialing any online bootstrap peer)
 //! - Full group CRDT snapshot fetch
 
+use std::io::{Read, Write};
 use std::sync::Arc;
+use std::time::Duration;
 
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use truongchat_protocol::{
-    CapabilityMutation, DaemonEvent, DeviceId, EpochId, EpochKeyBundle, GroupId,
+    CapabilityMutation, DaemonEvent, DeviceId, EpochId, EpochKeyBundle, GroupId, MAX_GROUP_MEMBERS,
     MAX_IPC_FRAME_BYTES, MemberRecord, MemberRole, PROTOCOL_VERSION, PeerId, ShardKey,
     SignedCapability, UserProfile, X25519PublicKey,
 };
 use truongchat_state_crdt::{
     LocalIdentity, StateStore, create_epoch_key_bundle, decode_and_verify_invite_ticket,
-    encrypt_crdt_delta, now_ms, sign_capability,
+    encrypt_crdt_delta, now_ms, sign_capability, verify_capability_signature,
+    verify_epoch_key_bundle,
 };
 
 use crate::NetP2pError;
+use crate::node::endpoint_id_to_peer_id;
+
+/// Maximum time to wait for a peer to open and send a `/truongchat/sync/1` request frame.
+const SYNC_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// ALPN identifier for TruongChat direct sync, version handshake, and invite onboarding streams.
 pub const SYNC_ALPN: &[u8] = b"/truongchat/sync/1";
+
+/// Payload size threshold above which `/truongchat/sync/1` frames are gzip-compressed.
+pub const SYNC_COMPRESS_THRESHOLD_BYTES: usize = 4 * 1024;
+
+/// 4-byte wire magic prefix marking a gzip-compressed `/truongchat/sync/1` frame payload.
+/// Uncompressed `postcard` enum frames start with a small discriminant byte and never match this.
+const COMPRESSED_FRAME_MAGIC: &[u8; 4] = b"TCGZ";
+
+/// Encodes a serialized sync payload, transparently gzip-compressing payloads larger than
+/// [`SYNC_COMPRESS_THRESHOLD_BYTES`] when compression reduces wire size.
+pub fn encode_sync_payload(payload: &[u8]) -> Result<Vec<u8>, NetP2pError> {
+    if payload.len() <= SYNC_COMPRESS_THRESHOLD_BYTES {
+        return Ok(payload.to_vec());
+    }
+    let mut encoder = GzEncoder::new(Vec::with_capacity(payload.len() / 3), Compression::fast());
+    encoder.write_all(payload)?;
+    let compressed = encoder.finish()?;
+    if compressed
+        .len()
+        .saturating_add(COMPRESSED_FRAME_MAGIC.len())
+        < payload.len()
+    {
+        let mut out = Vec::with_capacity(COMPRESSED_FRAME_MAGIC.len() + compressed.len());
+        out.extend_from_slice(COMPRESSED_FRAME_MAGIC);
+        out.extend_from_slice(&compressed);
+        Ok(out)
+    } else {
+        Ok(payload.to_vec())
+    }
+}
+
+/// Decodes a `/truongchat/sync/1` frame payload, transparently decompressing frames prefixed
+/// with [`COMPRESSED_FRAME_MAGIC`] while strictly capping decompressed output to
+/// [`MAX_IPC_FRAME_BYTES`] to prevent zip-bomb OOM attacks. Backward-compatible with raw frames.
+pub fn decode_sync_payload(raw: &[u8]) -> Result<Vec<u8>, NetP2pError> {
+    if let Some(body) = raw.strip_prefix(COMPRESSED_FRAME_MAGIC) {
+        if raw.len() > MAX_IPC_FRAME_BYTES {
+            return Err(NetP2pError::FrameTooLarge {
+                size: raw.len(),
+                max: MAX_IPC_FRAME_BYTES,
+            });
+        }
+        if body.is_empty() {
+            return Err(NetP2pError::Codec("empty compressed sync frame".into()));
+        }
+        let mut decoder = GzDecoder::new(body).take((MAX_IPC_FRAME_BYTES as u64) + 1);
+        let mut out = Vec::new();
+        decoder
+            .read_to_end(&mut out)
+            .map_err(|e| NetP2pError::Codec(format!("decompress sync frame: {e}")))?;
+        if out.len() > MAX_IPC_FRAME_BYTES {
+            return Err(NetP2pError::FrameTooLarge {
+                size: out.len(),
+                max: MAX_IPC_FRAME_BYTES,
+            });
+        }
+        Ok(out)
+    } else {
+        if raw.len() > MAX_IPC_FRAME_BYTES {
+            return Err(NetP2pError::FrameTooLarge {
+                size: raw.len(),
+                max: MAX_IPC_FRAME_BYTES,
+            });
+        }
+        Ok(raw.to_vec())
+    }
+}
 
 /// Request envelope sent over a single bidirectional `/truongchat/sync/1` QUIC stream.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,67 +192,122 @@ impl SyncProtocolHandler {
         }
     }
 
-    async fn handle_request(&self, req: SyncRpcRequest) -> SyncRpcResponse {
+    async fn handle_request(&self, req: SyncRpcRequest, remote_peer: &PeerId) -> SyncRpcResponse {
         match req {
             SyncRpcRequest::VersionHandshake {
-                protocol_version, ..
-            } => SyncRpcResponse::HandshakeAck {
-                protocol_version: PROTOCOL_VERSION,
-                peer_id: self.identity.peer_id(),
-                device_id: self.identity.device_id().clone(),
-                compatible: protocol_version == PROTOCOL_VERSION,
-            },
+                protocol_version,
+                peer_id,
+                ..
+            } => {
+                if &peer_id != remote_peer {
+                    return SyncRpcResponse::Error {
+                        message: "unauthorized: handshake peer_id does not match authenticated remote peer".into(),
+                    };
+                }
+                SyncRpcResponse::HandshakeAck {
+                    protocol_version: PROTOCOL_VERSION,
+                    peer_id: self.identity.peer_id(),
+                    device_id: self.identity.device_id().clone(),
+                    compatible: protocol_version == PROTOCOL_VERSION,
+                }
+            }
             SyncRpcRequest::DeltaSync {
                 group_id,
                 shard,
                 requester_id,
                 remote_version_vector,
-            } => match self.handle_delta_sync(group_id, shard, requester_id, remote_version_vector)
-            {
-                Ok(resp) => resp,
-                Err(e) => SyncRpcResponse::Error {
-                    message: e.to_string(),
-                },
-            },
+            } => {
+                if &requester_id != remote_peer {
+                    return SyncRpcResponse::Error {
+                        message:
+                            "unauthorized: requester_id does not match authenticated remote peer"
+                                .into(),
+                    };
+                }
+                match self.handle_delta_sync(group_id, shard, remote_peer, remote_version_vector) {
+                    Ok(resp) => resp,
+                    Err(e) => SyncRpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
             SyncRpcRequest::GroupSnapshotSync {
                 group_id,
                 requester_id,
-            } => match self.handle_group_snapshot(group_id, requester_id) {
-                Ok(resp) => resp,
-                Err(e) => SyncRpcResponse::Error {
-                    message: e.to_string(),
-                },
-            },
+            } => {
+                if &requester_id != remote_peer {
+                    return SyncRpcResponse::Error {
+                        message:
+                            "unauthorized: requester_id does not match authenticated remote peer"
+                                .into(),
+                    };
+                }
+                match self.handle_group_snapshot(group_id, remote_peer) {
+                    Ok(resp) => resp,
+                    Err(e) => SyncRpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
             SyncRpcRequest::InviteJoin {
                 ticket_encoded,
                 joiner_peer_id,
                 joiner_x25519_pubkey,
                 profile,
-            } => match self.handle_invite_join(
-                &ticket_encoded,
-                joiner_peer_id,
-                joiner_x25519_pubkey,
-                profile,
-            ) {
-                Ok(resp) => resp,
-                Err(e) => SyncRpcResponse::Error {
-                    message: e.to_string(),
-                },
-            },
+            } => {
+                if &joiner_peer_id != remote_peer {
+                    return SyncRpcResponse::Error {
+                        message:
+                            "unauthorized: joiner_peer_id does not match authenticated remote peer"
+                                .into(),
+                    };
+                }
+                match self.handle_invite_join(
+                    &ticket_encoded,
+                    remote_peer.clone(),
+                    joiner_x25519_pubkey,
+                    profile,
+                ) {
+                    Ok(resp) => resp,
+                    Err(e) => SyncRpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
         }
+    }
+
+    fn require_active_member(
+        &self,
+        group_id: &GroupId,
+        remote_peer: &PeerId,
+    ) -> Result<(), NetP2pError> {
+        let doc = self
+            .state
+            .group_doc(group_id)?
+            .ok_or_else(|| NetP2pError::Unauthorized("access denied".into()))?;
+        let Some(member) = doc.get_member(remote_peer) else {
+            return Err(NetP2pError::Unauthorized(
+                "peer is not a group member".into(),
+            ));
+        };
+        if member.revoked {
+            return Err(NetP2pError::RevokedPeer(remote_peer.clone()));
+        }
+        Ok(())
     }
 
     fn handle_delta_sync(
         &self,
         group_id: GroupId,
         shard: ShardKey,
-        requester_id: PeerId,
+        remote_peer: &PeerId,
         remote_vv: Vec<u8>,
     ) -> Result<SyncRpcResponse, NetP2pError> {
-        let revoked = self.state.revoked_peers(&group_id)?;
-        if revoked.contains(&requester_id) {
-            return Err(NetP2pError::RevokedPeer(requester_id));
+        if shard.group_id != group_id {
+            return Err(NetP2pError::Unauthorized("shard group_id mismatch".into()));
         }
+        self.require_active_member(&group_id, remote_peer)?;
         let (epoch_id, epoch_key) = self
             .state
             .current_epoch_key(&group_id)?
@@ -195,16 +327,13 @@ impl SyncProtocolHandler {
     fn handle_group_snapshot(
         &self,
         group_id: GroupId,
-        requester_id: PeerId,
+        remote_peer: &PeerId,
     ) -> Result<SyncRpcResponse, NetP2pError> {
-        let revoked = self.state.revoked_peers(&group_id)?;
-        if revoked.contains(&requester_id) {
-            return Err(NetP2pError::RevokedPeer(requester_id));
-        }
+        self.require_active_member(&group_id, remote_peer)?;
         let doc = self
             .state
             .group_doc(&group_id)?
-            .ok_or_else(|| NetP2pError::NotFound(format!("group {group_id}")))?;
+            .ok_or_else(|| NetP2pError::Unauthorized("access denied".into()))?;
         Ok(SyncRpcResponse::GroupSnapshotReply {
             snapshot: doc.export_snapshot()?,
         })
@@ -222,12 +351,84 @@ impl SyncProtocolHandler {
         let doc = self
             .state
             .group_doc(&ticket.group_id)?
-            .ok_or_else(|| NetP2pError::NotFound(format!("group {}", ticket.group_id)))?;
+            .ok_or_else(|| NetP2pError::Unauthorized("invite rejected: unknown group".into()))?;
+
+        // Verify the ticket signer is an active, non-revoked Owner or Admin of this group.
+        let Some(inviter) = doc.get_member(&ticket.inviter_peer_id) else {
+            return Err(NetP2pError::InviteRejected(
+                "inviter is not a member of this group".into(),
+            ));
+        };
+        if inviter.revoked {
+            return Err(NetP2pError::InviteRejected(
+                "inviter has been revoked".into(),
+            ));
+        }
+        if !inviter.role.can_create_invite() {
+            return Err(NetP2pError::InviteRejected(
+                "inviter role is not authorized to invite members".into(),
+            ));
+        }
+
+        // Verify the local responder is also authorized to admit members.
+        let my_peer = self.identity.peer_id();
+        let Some(responder) = doc.get_member(&my_peer) else {
+            return Err(NetP2pError::InviteRejected(
+                "responder is not a member of this group".into(),
+            ));
+        };
+        if responder.revoked || !responder.role.can_create_invite() {
+            return Err(NetP2pError::InviteRejected(
+                "responder is not authorized to admit members".into(),
+            ));
+        }
+
+        // Constant-time verification of the presented invite secret against issued ticket digests.
+        if !self
+            .state
+            .verify_invite_secret(&ticket.group_id, &ticket.invite_secret, ts)?
+        {
+            return Err(NetP2pError::InviteRejected(
+                "invalid or unknown invite secret".into(),
+            ));
+        }
+
+        // Explicitly reject previously kicked/revoked members attempting to reuse a ticket.
+        if doc.is_revoked(&joiner_peer_id) {
+            return Err(NetP2pError::RevokedPeer(joiner_peer_id));
+        }
+
+        // Enforce MAX_GROUP_MEMBERS before signing the AddMember capability.
+        let already_active = doc.get_member(&joiner_peer_id).is_some_and(|m| !m.revoked);
+        if !already_active && doc.active_member_count() >= MAX_GROUP_MEMBERS {
+            return Err(NetP2pError::InviteRejected(format!(
+                "group member limit reached (max {MAX_GROUP_MEMBERS})"
+            )));
+        }
+
         let epoch_id = doc.current_epoch();
         let (_, epoch_key) = self
             .state
             .current_epoch_key(&ticket.group_id)?
             .ok_or_else(|| NetP2pError::NotFound("group epoch key".into()))?;
+
+        // Validate joiner's X25519 key and build the bundle before mutating CRDT state.
+        let mut recipients: Vec<_> = doc
+            .list_active_members()
+            .into_iter()
+            .map(|m| (m.peer_id, m.x25519_pubkey))
+            .collect();
+        if !already_active {
+            recipients.push((joiner_peer_id.clone(), joiner_x25519_pubkey.clone()));
+        }
+        let epoch_bundle = create_epoch_key_bundle(
+            &self.identity,
+            &ticket.group_id,
+            epoch_id,
+            &epoch_key,
+            &recipients,
+            ts,
+        )?;
 
         let member = MemberRecord {
             peer_id: joiner_peer_id.clone(),
@@ -252,19 +453,6 @@ impl SyncProtocolHandler {
         )?;
         self.state.apply_capability(&cap)?;
 
-        let recipients: Vec<_> = doc
-            .list_active_members()
-            .into_iter()
-            .map(|m| (m.peer_id, m.x25519_pubkey))
-            .collect();
-        let epoch_bundle = create_epoch_key_bundle(
-            &self.identity,
-            &ticket.group_id,
-            epoch_id,
-            &epoch_key,
-            &recipients,
-            ts,
-        )?;
         let group_snapshot = doc.export_snapshot()?;
 
         let _ = self.events.send(DaemonEvent::MemberUpdated {
@@ -286,13 +474,27 @@ impl SyncProtocolHandler {
 
 impl ProtocolHandler for SyncProtocolHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        let (mut send, mut recv) = connection.accept_bi().await?;
-        let raw = read_frame(&mut recv)
+        let remote_peer = endpoint_id_to_peer_id(&connection.remote_id());
+        let (mut send, mut recv) = tokio::time::timeout(SYNC_READ_TIMEOUT, connection.accept_bi())
             .await
+            .map_err(|_| {
+                AcceptError::from_err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "accept_bi timeout",
+                ))
+            })??;
+        let raw = tokio::time::timeout(SYNC_READ_TIMEOUT, read_frame(&mut recv))
+            .await
+            .map_err(|_| {
+                AcceptError::from_err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "read_frame timeout",
+                ))
+            })?
             .map_err(|e| AcceptError::from_err(std::io::Error::other(e.to_string())))?;
         let req: SyncRpcRequest = postcard::from_bytes(&raw)
             .map_err(|e| AcceptError::from_err(std::io::Error::other(e.to_string())))?;
-        let resp = self.handle_request(req).await;
+        let resp = self.handle_request(req, &remote_peer).await;
         let out = postcard::to_allocvec(&resp)
             .map_err(|e| AcceptError::from_err(std::io::Error::other(e.to_string())))?;
         write_frame(&mut send, &out)
@@ -317,6 +519,7 @@ pub async fn perform_version_handshake(
         device_id: local_identity.device_id().clone(),
         app_version: app_version.to_owned(),
     };
+    let expected_remote_peer = endpoint_id_to_peer_id(&remote_addr.id);
     match rpc_call(endpoint, remote_addr, &req).await? {
         SyncRpcResponse::HandshakeAck {
             protocol_version,
@@ -329,6 +532,11 @@ pub async fn perform_version_handshake(
                     remote: protocol_version,
                     local: PROTOCOL_VERSION,
                 });
+            }
+            if peer_id != expected_remote_peer {
+                return Err(NetP2pError::Unauthorized(
+                    "handshake response peer_id does not match authenticated remote peer".into(),
+                ));
             }
             Ok((peer_id, device_id))
         }
@@ -354,6 +562,7 @@ pub async fn sync_shard_with_peer(
         requester_id: local_identity.peer_id(),
         remote_version_vector: remote_vv,
     };
+    let expected_remote_peer = endpoint_id_to_peer_id(&remote_addr.id);
     match rpc_call(endpoint, remote_addr, &req).await? {
         SyncRpcResponse::DeltaSyncReply {
             epoch_id,
@@ -361,6 +570,18 @@ pub async fn sync_shard_with_peer(
             nonce,
             encrypted_delta,
         } => {
+            if sender_id != expected_remote_peer {
+                return Err(NetP2pError::Unauthorized(
+                    "delta sync sender_id does not match authenticated remote peer".into(),
+                ));
+            }
+            if let Some(doc) = state.group_doc(&shard.group_id)?
+                && epoch_id < doc.current_epoch()
+            {
+                return Err(NetP2pError::Unauthorized(format!(
+                    "rejected delta from outdated epoch {epoch_id}"
+                )));
+            }
             let epoch_key = state
                 .epoch_key(&shard.group_id, epoch_id)?
                 .ok_or_else(|| NetP2pError::NotFound(format!("epoch key {epoch_id}")))?;
@@ -398,18 +619,35 @@ pub async fn join_via_bootstrap_peer(
         joiner_x25519_pubkey: local_identity.x25519_pubkey(),
         profile,
     };
+    let expected_bootstrap_peer = endpoint_id_to_peer_id(&bootstrap_addr.id);
     match rpc_call(endpoint, bootstrap_addr, &req).await? {
         SyncRpcResponse::InviteAccepted {
             group_id,
             group_snapshot,
             epoch_bundle,
             add_member_capability,
-        } => Ok((
-            group_id,
-            group_snapshot,
-            epoch_bundle,
-            *add_member_capability,
-        )),
+        } => {
+            if epoch_bundle.group_id != group_id || add_member_capability.group_id != group_id {
+                return Err(NetP2pError::InviteRejected(
+                    "invite response group_id mismatch".into(),
+                ));
+            }
+            if epoch_bundle.issuer_peer_id != expected_bootstrap_peer
+                || add_member_capability.issuer_peer_id != expected_bootstrap_peer
+            {
+                return Err(NetP2pError::InviteRejected(
+                    "invite response issuer does not match authenticated bootstrap peer".into(),
+                ));
+            }
+            verify_epoch_key_bundle(&epoch_bundle)?;
+            verify_capability_signature(&add_member_capability)?;
+            Ok((
+                group_id,
+                group_snapshot,
+                epoch_bundle,
+                *add_member_capability,
+            ))
+        }
         SyncRpcResponse::Error { message } => Err(NetP2pError::InviteRejected(message)),
         other => Err(NetP2pError::Transport(format!(
             "unexpected invite reply: {other:?}"
@@ -448,11 +686,18 @@ async fn write_frame(send: &mut SendStream, payload: &[u8]) -> Result<(), NetP2p
             max: MAX_IPC_FRAME_BYTES,
         });
     }
-    let len = (payload.len() as u32).to_be_bytes();
+    let wire = encode_sync_payload(payload)?;
+    if wire.len() > MAX_IPC_FRAME_BYTES {
+        return Err(NetP2pError::FrameTooLarge {
+            size: wire.len(),
+            max: MAX_IPC_FRAME_BYTES,
+        });
+    }
+    let len = (wire.len() as u32).to_be_bytes();
     send.write_all(&len)
         .await
         .map_err(|e| NetP2pError::Transport(format!("write len: {e}")))?;
-    send.write_all(payload)
+    send.write_all(&wire)
         .await
         .map_err(|e| NetP2pError::Transport(format!("write body: {e}")))?;
     Ok(())
@@ -474,5 +719,5 @@ async fn read_frame(recv: &mut RecvStream) -> Result<Vec<u8>, NetP2pError> {
     recv.read_exact(&mut buf)
         .await
         .map_err(|e| NetP2pError::Transport(format!("read body: {e}")))?;
-    Ok(buf)
+    decode_sync_payload(&buf)
 }

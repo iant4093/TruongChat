@@ -14,10 +14,13 @@ use parking_lot::Mutex;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use truongchat_protocol::{
-    ChannelId, DaemonEvent, GossipFrame, GroupId, PROTOCOL_VERSION, PeerId, UserStatus,
+    ChannelId, DaemonEvent, EpochId, GossipFrame, GroupId, PROTOCOL_VERSION, PeerId, UserStatus,
     VoicePresenceSnapshot, VoiceRosterEntry,
 };
-use truongchat_state_crdt::{LocalIdentity, StateStore, decrypt_delta_frame};
+use truongchat_state_crdt::{
+    EpochKey, LocalIdentity, StateStore, decrypt_delta_frame, decrypt_gossip_envelope,
+    encrypt_gossip_envelope, is_encrypted_gossip_envelope, peek_gossip_envelope_epoch,
+};
 
 use crate::NetP2pError;
 
@@ -154,7 +157,27 @@ impl GroupGossipHandle {
         self.sender.clone()
     }
 
+    /// Broadcasts a serialized [`GossipFrame`] wrapped in an E2EE + Ed25519-signed `TCGE`
+    /// envelope so outsiders joining the topic see zero plaintext metadata or activity.
+    pub async fn broadcast_encrypted_frame(
+        &self,
+        identity: &LocalIdentity,
+        epoch_id: EpochId,
+        epoch_key: &EpochKey,
+        frame: &GossipFrame,
+    ) -> Result<(), NetP2pError> {
+        let envelope =
+            encrypt_gossip_envelope(identity, epoch_key, &self.group_id, epoch_id, frame)?;
+        self.sender
+            .broadcast(Bytes::from(envelope))
+            .await
+            .map_err(|e| NetP2pError::Gossip(format!("broadcast failed: {e}")))?;
+        Ok(())
+    }
+
     /// Broadcasts a serialized [`GossipFrame`] to all peers subscribed to this group topic.
+    ///
+    /// Prefer [`Self::broadcast_encrypted_frame`]; receivers strictly reject unencrypted frames.
     pub async fn broadcast_frame(&self, frame: &GossipFrame) -> Result<(), NetP2pError> {
         let bytes = postcard::to_allocvec(frame).map_err(|e| NetP2pError::Codec(e.to_string()))?;
         self.sender
@@ -179,9 +202,10 @@ impl GroupGossipHandle {
 }
 
 /// Joins a group's deterministic gossip topic and spawns a verified receiver task that:
-/// - rejects frames from revoked `PeerId`s,
-/// - verifies AEAD epoch decryption for `EncryptedCrdtDelta` / `SyncResponse`,
-/// - applies capabilities & epoch rotations,
+/// - strictly requires `TCGE` AEAD-encrypted, Ed25519-signed envelopes (zero plaintext downgrade),
+/// - rejects frames from non-members and revoked `PeerId`s,
+/// - rejects outdated epochs after `KickAndRevoke` (except `EpochRotation` transition bundles),
+/// - binds inner frame sender fields to the verified envelope signer (zero spoofing),
 /// - keeps ephemeral frames strictly in [`EphemeralCache`], and
 /// - emits [`DaemonEvent`] updates on `events`.
 pub async fn join_group_topic(
@@ -242,6 +266,26 @@ pub async fn join_group_topic(
     })
 }
 
+/// Verifies, decrypts, and dispatches a single incoming `iroh-gossip` payload for `group_id`.
+///
+/// Enforces:
+/// 1. Mandatory `TCGE` AEAD envelope (plaintext frames are rejected).
+/// 2. Ed25519 signature verification over `(group_id, epoch_id, nonce, frame_bytes)`.
+/// 3. Active, non-revoked group membership for the verified signer.
+/// 4. Rejection of outdated epochs after `KickAndRevoke` (allowing `EpochRotation` transition
+///    bundles issued by an active Owner/Admin to advance members to the next epoch).
+/// 5. Exact binding between the authenticated signer and every frame's sender/issuer field.
+pub fn process_incoming_gossip_frame(
+    group_id: &GroupId,
+    payload: &[u8],
+    local_identity: &LocalIdentity,
+    state: &StateStore,
+    ephemeral: &EphemeralCache,
+    events: &broadcast::Sender<DaemonEvent>,
+) -> Result<(), NetP2pError> {
+    handle_incoming_frame(group_id, payload, local_identity, state, ephemeral, events)
+}
+
 fn handle_incoming_frame(
     group_id: &GroupId,
     payload: &[u8],
@@ -250,9 +294,46 @@ fn handle_incoming_frame(
     ephemeral: &EphemeralCache,
     events: &broadcast::Sender<DaemonEvent>,
 ) -> Result<(), NetP2pError> {
-    let frame: GossipFrame =
-        postcard::from_bytes(payload).map_err(|e| NetP2pError::Codec(e.to_string()))?;
+    if !is_encrypted_gossip_envelope(payload) {
+        return Err(NetP2pError::Unauthorized(
+            "rejected unencrypted gossip frame".into(),
+        ));
+    }
+    let envelope_epoch = peek_gossip_envelope_epoch(payload)
+        .ok_or_else(|| NetP2pError::Gossip("invalid TCGE gossip envelope header".into()))?;
+    let epoch_key = state
+        .epoch_key(group_id, envelope_epoch)?
+        .ok_or_else(|| NetP2pError::NotFound(format!("unknown epoch {envelope_epoch}")))?;
     let revoked = state.revoked_peers(group_id)?;
+    let (verified_epoch, authenticated_sender, frame) =
+        decrypt_gossip_envelope(&epoch_key, group_id, payload, &revoked)?;
+
+    let doc = state
+        .group_doc(group_id)?
+        .ok_or_else(|| NetP2pError::NotFound(format!("group {group_id}")))?;
+    let Some(sender_member) = doc.get_member(&authenticated_sender) else {
+        return Err(NetP2pError::Unauthorized(
+            "gossip sender is not a group member".into(),
+        ));
+    };
+    if sender_member.revoked {
+        return Err(NetP2pError::RevokedPeer(authenticated_sender));
+    }
+
+    let current_epoch = doc.current_epoch();
+    let is_epoch_rotation_transition = matches!(
+        &frame,
+        GossipFrame::EpochRotation { bundle }
+            if &bundle.group_id == group_id
+                && bundle.epoch_id >= current_epoch
+                && bundle.issuer_peer_id == authenticated_sender
+                && sender_member.role.can_create_invite()
+    );
+    if verified_epoch < current_epoch && !is_epoch_rotation_transition {
+        return Err(NetP2pError::Unauthorized(format!(
+            "rejected gossip frame from outdated epoch {verified_epoch} (current {current_epoch})"
+        )));
+    }
 
     match &frame {
         GossipFrame::VersionHandshake {
@@ -260,6 +341,11 @@ fn handle_incoming_frame(
             peer_id,
             ..
         } => {
+            if peer_id != &authenticated_sender {
+                return Err(NetP2pError::Unauthorized(
+                    "handshake peer_id does not match authenticated sender".into(),
+                ));
+            }
             if *protocol_version != PROTOCOL_VERSION {
                 tracing::warn!(
                     peer = %peer_id,
@@ -288,12 +374,19 @@ fn handle_incoming_frame(
             if frame_group != group_id {
                 return Err(NetP2pError::Gossip("group_id topic mismatch".into()));
             }
+            if sender_id != &authenticated_sender {
+                return Err(NetP2pError::Unauthorized(
+                    "delta sender_id does not match authenticated envelope sender".into(),
+                ));
+            }
+            if *epoch_id != verified_epoch {
+                return Err(NetP2pError::Unauthorized(
+                    "delta epoch_id does not match gossip envelope epoch".into(),
+                ));
+            }
             if revoked.contains(sender_id) {
                 return Err(NetP2pError::RevokedPeer(sender_id.clone()));
             }
-            let epoch_key = state
-                .epoch_key(group_id, *epoch_id)?
-                .ok_or_else(|| NetP2pError::NotFound(format!("unknown epoch {epoch_id}")))?;
             let (shard, delta) = decrypt_delta_frame(&frame, &epoch_key, &revoked)?;
             let updated_msgs = state.apply_remote_shard_delta(&shard, &delta)?;
             for msg in updated_msgs {
@@ -314,6 +407,11 @@ fn handle_incoming_frame(
             if &capability.group_id != group_id {
                 return Err(NetP2pError::Gossip("capability group_id mismatch".into()));
             }
+            if capability.issuer_peer_id != authenticated_sender {
+                return Err(NetP2pError::Unauthorized(
+                    "capability issuer does not match authenticated envelope sender".into(),
+                ));
+            }
             if revoked.contains(&capability.issuer_peer_id) {
                 return Err(NetP2pError::RevokedPeer(capability.issuer_peer_id.clone()));
             }
@@ -327,8 +425,24 @@ fn handle_incoming_frame(
             if &bundle.group_id != group_id {
                 return Err(NetP2pError::Gossip("epoch bundle group_id mismatch".into()));
             }
+            if bundle.issuer_peer_id != authenticated_sender {
+                return Err(NetP2pError::Unauthorized(
+                    "epoch bundle issuer does not match authenticated envelope sender".into(),
+                ));
+            }
+            if bundle.epoch_id < current_epoch {
+                return Err(NetP2pError::Unauthorized(format!(
+                    "rejected outdated epoch rotation bundle {}",
+                    bundle.epoch_id
+                )));
+            }
             if revoked.contains(&bundle.issuer_peer_id) {
                 return Err(NetP2pError::RevokedPeer(bundle.issuer_peer_id.clone()));
+            }
+            if !sender_member.role.can_create_invite() {
+                return Err(NetP2pError::Unauthorized(
+                    "sender role cannot issue epoch rotations".into(),
+                ));
             }
             let _ = state.accept_epoch_key_bundle(local_identity, bundle)?;
             let _ = events.send(DaemonEvent::EpochRotated {
@@ -343,8 +457,16 @@ fn handle_incoming_frame(
             is_typing,
             ..
         } => {
-            if frame_group != group_id || revoked.contains(peer_id) {
-                return Ok(());
+            if frame_group != group_id {
+                return Err(NetP2pError::Gossip("typing group_id mismatch".into()));
+            }
+            if peer_id != &authenticated_sender {
+                return Err(NetP2pError::Unauthorized(
+                    "typing peer_id does not match authenticated envelope sender".into(),
+                ));
+            }
+            if revoked.contains(peer_id) {
+                return Err(NetP2pError::RevokedPeer(peer_id.clone()));
             }
             ephemeral.record_typing(
                 frame_group.clone(),
@@ -366,8 +488,16 @@ fn handle_incoming_frame(
             status_text,
             ..
         } => {
-            if frame_group != group_id || revoked.contains(peer_id) {
-                return Ok(());
+            if frame_group != group_id {
+                return Err(NetP2pError::Gossip("presence group_id mismatch".into()));
+            }
+            if peer_id != &authenticated_sender {
+                return Err(NetP2pError::Unauthorized(
+                    "presence peer_id does not match authenticated envelope sender".into(),
+                ));
+            }
+            if revoked.contains(peer_id) {
+                return Err(NetP2pError::RevokedPeer(peer_id.clone()));
             }
             ephemeral.record_presence(
                 frame_group.clone(),
@@ -388,11 +518,14 @@ fn handle_incoming_frame(
             ..
         } => {
             if frame_group != group_id {
-                return Ok(());
+                return Err(NetP2pError::Gossip("voice roster group_id mismatch".into()));
             }
             let filtered: Vec<VoiceRosterEntry> = entries
                 .iter()
-                .filter(|e| !revoked.contains(&e.peer_id))
+                .filter(|e| {
+                    !revoked.contains(&e.peer_id)
+                        && doc.get_member(&e.peer_id).is_some_and(|m| !m.revoked)
+                })
                 .cloned()
                 .collect();
             ephemeral.record_voice_roster(frame_group.clone(), filtered.clone());
@@ -411,7 +544,16 @@ fn handle_incoming_frame(
                 }));
             }
         }
-        GossipFrame::SyncRequest { .. } => {
+        GossipFrame::SyncRequest {
+            group_id: frame_group,
+            requester_id,
+            ..
+        } => {
+            if frame_group != group_id || requester_id != &authenticated_sender {
+                return Err(NetP2pError::Unauthorized(
+                    "sync request sender mismatch".into(),
+                ));
+            }
             // Direct 1-RTT sync requests are served on `/truongchat/sync/1`.
         }
     }

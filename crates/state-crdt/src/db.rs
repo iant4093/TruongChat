@@ -50,7 +50,11 @@ impl StateDb {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;",
+             PRAGMA foreign_keys = ON;
+             PRAGMA journal_size_limit = 16777216;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA mmap_size = 67108864;",
         )?;
         conn.execute_batch(SCHEMA_SQL)?;
         Ok(Self {
@@ -113,7 +117,7 @@ impl StateDb {
     pub fn delete_group(&self, group_id: &GroupId) -> Result<(), StateCrdtError> {
         let conn = self.conn.lock();
         conn.execute(
-            "DELETE FROM messages_fts WHERE group_id = ?1",
+            "DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE group_id = ?1)",
             params![group_id.as_str()],
         )?;
         conn.execute(
@@ -155,7 +159,7 @@ impl StateDb {
     pub fn delete_channel(&self, channel_id: &ChannelId) -> Result<(), StateCrdtError> {
         let conn = self.conn.lock();
         conn.execute(
-            "DELETE FROM messages_fts WHERE channel_id = ?1",
+            "DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE channel_id = ?1)",
             params![channel_id.as_str()],
         )?;
         conn.execute(
@@ -262,96 +266,40 @@ impl StateDb {
 
     /// Inserts or updates a chat message and keeps `messages_fts` strictly synchronized.
     pub fn upsert_message(&self, msg: &ChatMessage) -> Result<(), StateCrdtError> {
-        let attachments_json = serde_json::to_string(&msg.attachments)
-            .map_err(|e| StateCrdtError::Codec(e.to_string()))?;
-        let link_preview_json = msg
-            .link_preview
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|e| StateCrdtError::Codec(e.to_string()))?;
-
         let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO messages (id, group_id, channel_id, author_id, timestamp_ms, content, edited_at_ms, deleted, reply_to, attachments_json, link_preview_json, pinned)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-             ON CONFLICT(id) DO UPDATE SET
-               content = excluded.content,
-               edited_at_ms = excluded.edited_at_ms,
-               deleted = excluded.deleted,
-               attachments_json = excluded.attachments_json,
-               link_preview_json = excluded.link_preview_json,
-               pinned = excluded.pinned",
-            params![
-                msg.id.as_str(),
-                msg.group_id.as_str(),
-                msg.channel_id.as_str(),
-                msg.author_id.as_str(),
-                msg.timestamp_ms as i64,
-                msg.content,
-                msg.edited_at_ms.map(|v| v as i64),
-                msg.deleted as i64,
-                msg.reply_to.as_ref().map(MessageId::as_str),
-                attachments_json,
-                link_preview_json,
-                msg.pinned as i64,
-            ],
-        )?;
+        upsert_message_on_conn(&conn, msg)
+    }
 
-        // Keep FTS5 synchronized (delete previous entry, re-insert only if non-deleted & non-empty).
-        conn.execute(
-            "DELETE FROM messages_fts WHERE message_id = ?1",
-            params![msg.id.as_str()],
-        )?;
-        if !msg.deleted && !msg.content.trim().is_empty() {
-            conn.execute(
-                "INSERT INTO messages_fts (message_id, group_id, channel_id, content)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    msg.id.as_str(),
-                    msg.group_id.as_str(),
-                    msg.channel_id.as_str(),
-                    msg.content,
-                ],
-            )?;
+    /// Inserts or updates a batch of chat messages inside a single SQLite transaction.
+    pub fn upsert_messages_batch(&self, msgs: &[ChatMessage]) -> Result<(), StateCrdtError> {
+        if msgs.is_empty() {
+            return Ok(());
         }
-
-        // Sync reactions snapshot if present.
-        if !msg.reactions.is_empty() {
-            conn.execute(
-                "DELETE FROM reactions WHERE message_id = ?1",
-                params![msg.id.as_str()],
-            )?;
-            for summary in &msg.reactions {
-                for reactor in &summary.reactors {
-                    conn.execute(
-                        "INSERT OR IGNORE INTO reactions (group_id, channel_id, message_id, emoji, emote_id, reactor_id)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                        params![
-                            msg.group_id.as_str(),
-                            msg.channel_id.as_str(),
-                            msg.id.as_str(),
-                            summary.emoji,
-                            summary.emote_id,
-                            reactor.as_str(),
-                        ],
-                    )?;
-                }
-            }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        for msg in msgs {
+            upsert_message_on_conn(&tx, msg)?;
         }
+        tx.commit()?;
         Ok(())
     }
 
     pub fn mark_message_deleted(&self, message_id: &MessageId) -> Result<(), StateCrdtError> {
         let conn = self.conn.lock();
+        let rowid: Option<i64> = conn
+            .query_row(
+                "SELECT rowid FROM messages WHERE id = ?1",
+                params![message_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
         conn.execute(
             "UPDATE messages SET deleted = 1, content = '' WHERE id = ?1",
             params![message_id.as_str()],
         )?;
-        conn.execute(
-            "DELETE FROM messages_fts WHERE message_id = ?1",
-            params![message_id.as_str()],
-        )?;
+        if let Some(rid) = rowid {
+            conn.execute("DELETE FROM messages_fts WHERE rowid = ?1", params![rid])?;
+        }
         Ok(())
     }
 
@@ -522,7 +470,7 @@ impl StateDb {
                  FROM messages_fts
                  JOIN messages m ON m.id = messages_fts.message_id
                  WHERE messages_fts MATCH ?1 AND m.group_id = ?2 AND m.channel_id = ?3 AND m.deleted = 0
-                 ORDER BY bm25(messages_fts) ASC
+                 ORDER BY bm25(messages_fts) ASC, m.timestamp_ms DESC, m.id ASC
                  LIMIT ?4",
             )?;
             stmt.query_map(
@@ -544,7 +492,7 @@ impl StateDb {
                  FROM messages_fts
                  JOIN messages m ON m.id = messages_fts.message_id
                  WHERE messages_fts MATCH ?1 AND m.group_id = ?2 AND m.deleted = 0
-                 ORDER BY bm25(messages_fts) ASC
+                 ORDER BY bm25(messages_fts) ASC, m.timestamp_ms DESC, m.id ASC
                  LIMIT ?3",
             )?;
             stmt.query_map(params![fts_query, group_id.as_str(), max_rows], |row| {
@@ -724,6 +672,74 @@ impl StateDb {
         .transpose()
     }
 
+    pub fn store_invite_secret_digest(
+        &self,
+        group_id: &GroupId,
+        secret_digest: &[u8; 32],
+        expires_at_ms: u64,
+        now_ms: u64,
+    ) -> Result<(), StateCrdtError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM issued_invites WHERE expires_at_ms <= ?1",
+            params![now_ms as i64],
+        )?;
+        conn.execute(
+            "INSERT INTO issued_invites (secret_digest, group_id, expires_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(secret_digest) DO UPDATE SET
+               group_id = excluded.group_id,
+               expires_at_ms = excluded.expires_at_ms",
+            params![
+                secret_digest.as_slice(),
+                group_id.as_str(),
+                expires_at_ms as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Constant-time check whether `presented_digest` matches any non-expired issued invite
+    /// secret for `group_id`. Iterates through all active digests without early exit.
+    pub fn verify_invite_secret_digest(
+        &self,
+        group_id: &GroupId,
+        presented_digest: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<bool, StateCrdtError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM issued_invites WHERE expires_at_ms <= ?1",
+            params![now_ms as i64],
+        )?;
+        let mut stmt = conn.prepare(
+            "SELECT secret_digest FROM issued_invites WHERE group_id = ?1 AND expires_at_ms > ?2",
+        )?;
+        let digests: Vec<Vec<u8>> = stmt
+            .query_map(params![group_id.as_str(), now_ms as i64], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut matched = false;
+        for stored in &digests {
+            if crate::crypto::constant_time_eq(stored.as_slice(), presented_digest.as_slice()) {
+                matched = true;
+            }
+        }
+        Ok(matched)
+    }
+
+    /// Returns `true` if `peer_id` is currently an active, non-revoked member of any stored group.
+    pub fn is_active_member_of_any_group(&self, peer_id: &PeerId) -> Result<bool, StateCrdtError> {
+        let conn = self.conn.lock();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM members WHERE peer_id = ?1 AND revoked = 0 LIMIT 1",
+                params![peer_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
     pub fn record_blob_access(
         &self,
         hash: &BlobHash,
@@ -901,6 +917,76 @@ impl StateDb {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
+
+    pub fn delete_crdt_snapshot(&self, key: &str) -> Result<(), StateCrdtError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM crdt_snapshots WHERE shard_key = ?1",
+            params![key],
+        )?;
+        Ok(())
+    }
+
+    pub fn append_crdt_delta(&self, key: &str, bytes: &[u8]) -> Result<(), StateCrdtError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO crdt_deltas (shard_key, data) VALUES (?1, ?2)",
+            params![key, bytes],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_crdt_deltas(&self, key: &str) -> Result<Vec<Vec<u8>>, StateCrdtError> {
+        let conn = self.conn.lock();
+        let mut stmt =
+            conn.prepare("SELECT data FROM crdt_deltas WHERE shard_key = ?1 ORDER BY seq ASC")?;
+        let rows = stmt
+            .query_map(params![key], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_crdt_deltas(&self, key: &str) -> Result<(), StateCrdtError> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM crdt_deltas WHERE shard_key = ?1", params![key])?;
+        Ok(())
+    }
+
+    pub fn list_crdt_delta_keys(&self) -> Result<Vec<String>, StateCrdtError> {
+        let conn = self.conn.lock();
+        let mut stmt =
+            conn.prepare("SELECT DISTINCT shard_key FROM crdt_deltas ORDER BY shard_key ASC")?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Runs passive WAL checkpointing, FTS5 segment optimization, and SQLite planner optimization.
+    pub fn maintenance_checkpoint(&self) -> Result<(), StateCrdtError> {
+        self.maintenance_checkpoint_with_truncate(false)
+    }
+
+    /// Runs WAL checkpointing (`TRUNCATE` when idle/requested, otherwise `PASSIVE`),
+    /// FTS5 segment optimization, and SQLite `PRAGMA optimize`.
+    pub fn maintenance_checkpoint_with_truncate(
+        &self,
+        truncate: bool,
+    ) -> Result<(), StateCrdtError> {
+        let conn = self.conn.lock();
+        let pragma = if truncate {
+            "PRAGMA wal_checkpoint(TRUNCATE);"
+        } else {
+            "PRAGMA wal_checkpoint(PASSIVE);"
+        };
+        conn.execute_batch(pragma)?;
+        conn.execute(
+            "INSERT INTO messages_fts(messages_fts) VALUES('optimize')",
+            [],
+        )?;
+        conn.execute_batch("PRAGMA optimize;")?;
+        Ok(())
+    }
 }
 
 const SCHEMA_SQL: &str = "
@@ -958,6 +1044,9 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_channel_ts
     ON messages (group_id, channel_id, timestamp_ms DESC);
 
+CREATE INDEX IF NOT EXISTS idx_messages_channel_cursor
+    ON messages (group_id, channel_id, timestamp_ms DESC, id DESC);
+
 CREATE TABLE IF NOT EXISTS reactions (
     group_id TEXT NOT NULL,
     channel_id TEXT NOT NULL,
@@ -995,6 +1084,15 @@ CREATE TABLE IF NOT EXISTS epoch_keys (
     PRIMARY KEY (group_id, epoch_id)
 );
 
+CREATE TABLE IF NOT EXISTS issued_invites (
+    secret_digest BLOB PRIMARY KEY,
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    expires_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_issued_invites_group
+    ON issued_invites (group_id, expires_at_ms);
+
 CREATE TABLE IF NOT EXISTS blob_cache (
     hash TEXT PRIMARY KEY,
     group_id TEXT NOT NULL,
@@ -1012,6 +1110,15 @@ CREATE TABLE IF NOT EXISTS crdt_snapshots (
     data BLOB NOT NULL,
     updated_at_ms INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS crdt_deltas (
+    shard_key TEXT NOT NULL,
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    data BLOB NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_crdt_deltas_shard
+    ON crdt_deltas (shard_key, seq ASC);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     message_id UNINDEXED,
@@ -1060,6 +1167,98 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
     })
 }
 
+fn upsert_message_on_conn(conn: &Connection, msg: &ChatMessage) -> Result<(), StateCrdtError> {
+    let attachments_json = serde_json::to_string(&msg.attachments)
+        .map_err(|e| StateCrdtError::Codec(e.to_string()))?;
+    let link_preview_json = msg
+        .link_preview
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| StateCrdtError::Codec(e.to_string()))?;
+
+    let existing_rowid: Option<i64> = conn
+        .query_row(
+            "SELECT rowid FROM messages WHERE id = ?1",
+            params![msg.id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    conn.execute(
+        "INSERT INTO messages (id, group_id, channel_id, author_id, timestamp_ms, content, edited_at_ms, deleted, reply_to, attachments_json, link_preview_json, pinned)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+         ON CONFLICT(id) DO UPDATE SET
+           content = excluded.content,
+           edited_at_ms = excluded.edited_at_ms,
+           deleted = excluded.deleted,
+           attachments_json = excluded.attachments_json,
+           link_preview_json = excluded.link_preview_json,
+           pinned = excluded.pinned",
+        params![
+            msg.id.as_str(),
+            msg.group_id.as_str(),
+            msg.channel_id.as_str(),
+            msg.author_id.as_str(),
+            msg.timestamp_ms as i64,
+            msg.content,
+            msg.edited_at_ms.map(|v| v as i64),
+            msg.deleted as i64,
+            msg.reply_to.as_ref().map(MessageId::as_str),
+            attachments_json,
+            link_preview_json,
+            msg.pinned as i64,
+        ],
+    )?;
+
+    // Keep FTS5 synchronized using O(log N) rowid lookups instead of scanning UNINDEXED message_id.
+    let rowid = match existing_rowid {
+        Some(rid) => {
+            conn.execute("DELETE FROM messages_fts WHERE rowid = ?1", params![rid])?;
+            rid
+        }
+        None => conn.last_insert_rowid(),
+    };
+    if !msg.deleted && !msg.content.trim().is_empty() {
+        conn.execute(
+            "INSERT INTO messages_fts (rowid, message_id, group_id, channel_id, content)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                rowid,
+                msg.id.as_str(),
+                msg.group_id.as_str(),
+                msg.channel_id.as_str(),
+                msg.content,
+            ],
+        )?;
+    }
+
+    // Sync reactions snapshot if present.
+    if !msg.reactions.is_empty() {
+        conn.execute(
+            "DELETE FROM reactions WHERE message_id = ?1",
+            params![msg.id.as_str()],
+        )?;
+        for summary in &msg.reactions {
+            for reactor in &summary.reactors {
+                conn.execute(
+                    "INSERT OR IGNORE INTO reactions (group_id, channel_id, message_id, emoji, emote_id, reactor_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        msg.group_id.as_str(),
+                        msg.channel_id.as_str(),
+                        msg.id.as_str(),
+                        summary.emoji,
+                        summary.emote_id,
+                        reactor.as_str(),
+                    ],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn load_reactions_for_messages(
     conn: &Connection,
     ids: &[MessageId],
@@ -1069,39 +1268,49 @@ fn load_reactions_for_messages(
         return Ok(out);
     }
 
-    let mut stmt = conn.prepare(
-        "SELECT emoji, emote_id, reactor_id FROM reactions
-         WHERE message_id = ?1 ORDER BY emoji ASC, reactor_id ASC",
-    )?;
+    // Batch-load reactions in a single IN (...) query per chunk (avoiding N+1 SQL queries).
+    const SQLITE_IN_CHUNK: usize = 900;
+    let mut grouped: BTreeMap<(MessageId, String), (Option<String>, Vec<PeerId>)> = BTreeMap::new();
 
-    for id in ids {
-        let mut grouped: BTreeMap<String, (Option<String>, Vec<PeerId>)> = BTreeMap::new();
-        let rows = stmt.query_map(params![id.as_str()], |row| {
+    for chunk in ids.chunks(SQLITE_IN_CHUNK) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT message_id, emoji, emote_id, reactor_id FROM reactions
+             WHERE message_id IN ({placeholders})
+             ORDER BY message_id ASC, emoji ASC, reactor_id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let id_strs: Vec<&str> = chunk.iter().map(MessageId::as_str).collect();
+        let param_refs: Vec<&dyn rusqlite::ToSql> =
+            id_strs.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        let rows = stmt.query_map(param_refs.as_slice(), |row| {
             Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                PeerId(row.get::<_, String>(2)?),
+                MessageId::new(row.get::<_, String>(0)?),
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                PeerId(row.get::<_, String>(3)?),
             ))
         })?;
         for row in rows {
-            let (emoji, emote_id, reactor) = row?;
-            let entry = grouped.entry(emoji).or_insert_with(|| (None, Vec::new()));
+            let (msg_id, emoji, emote_id, reactor) = row?;
+            let entry = grouped
+                .entry((msg_id, emoji))
+                .or_insert_with(|| (None, Vec::new()));
             if entry.0.is_none() && emote_id.is_some() {
                 entry.0 = emote_id;
             }
             entry.1.push(reactor);
         }
-        if !grouped.is_empty() {
-            let summaries = grouped
-                .into_iter()
-                .map(|(emoji, (emote_id, reactors))| ReactionSummary {
-                    emoji,
-                    emote_id,
-                    reactors,
-                })
-                .collect();
-            out.insert(id.clone(), summaries);
-        }
+    }
+
+    for ((msg_id, emoji), (emote_id, reactors)) in grouped {
+        out.entry(msg_id).or_default().push(ReactionSummary {
+            emoji,
+            emote_id,
+            reactors,
+        });
     }
     Ok(out)
 }
