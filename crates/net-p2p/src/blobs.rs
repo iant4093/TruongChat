@@ -820,10 +820,6 @@ fn replace_existing_windows(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let backup = TempFileGuard::new_in(
-        parent.to_path_buf(),
-        format!(".truongchat-bak-{}.tmp", uuid::Uuid::new_v4()),
-    );
     let mut last_err = initial_err;
     for attempt in 0..4u32 {
         if attempt > 0 {
@@ -832,7 +828,10 @@ fn replace_existing_windows(
         if std::fs::rename(staging, dest).is_ok() {
             return Ok(());
         }
-        let _ = std::fs::remove_file(backup.path());
+        let backup = TempFileGuard::new_in(
+            parent.to_path_buf(),
+            format!(".truongchat-bak-{}.tmp", uuid::Uuid::new_v4()),
+        );
         if let Err(e) = std::fs::rename(dest, backup.path()) {
             last_err = e;
             continue;
