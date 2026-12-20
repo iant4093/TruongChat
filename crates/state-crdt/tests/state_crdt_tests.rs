@@ -642,3 +642,111 @@ fn media_guard_blocks_svg_and_decompression_bombs() {
     // Helper smoke check for UTC YYYY-MM formatting.
     assert_eq!(year_month_from_timestamp_ms(1_765_000_000_000), "2025-12");
 }
+
+#[test]
+fn media_guard_rejects_zero_dimensions_sof2_bombs_and_truncated_webp() {
+    // Zero-dimension PNG (0x100, 100x0, 0x0).
+    for (w, h) in [(0u32, 100u32), (100, 0), (0, 0)] {
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&w.to_be_bytes());
+        png.extend_from_slice(&h.to_be_bytes());
+        assert!(
+            validate_media_mime_and_bytes("image/png", &png).is_err(),
+            "PNG {w}x{h} must be rejected"
+        );
+    }
+
+    // Zero-dimension GIF (0x64, 64x0).
+    for (w, h) in [(0u16, 64u16), (64, 0)] {
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&w.to_le_bytes());
+        gif.extend_from_slice(&h.to_le_bytes());
+        assert!(
+            validate_media_mime_and_bytes("image/gif", &gif).is_err(),
+            "GIF {w}x{h} must be rejected"
+        );
+    }
+
+    // Zero-dimension WebP VP8 lossy frame (0x64, 64x0).
+    for (w, h) in [(0u16, 64u16), (64, 0)] {
+        let mut webp =
+            b"RIFF\x16\x00\x00\x00WEBPVP8 \x0A\x00\x00\x00\x00\x00\x00\x9D\x01\x2A".to_vec();
+        webp.extend_from_slice(&w.to_le_bytes());
+        webp.extend_from_slice(&h.to_le_bytes());
+        assert!(
+            validate_media_mime_and_bytes("image/webp", &webp).is_err(),
+            "WebP VP8 {w}x{h} must be rejected"
+        );
+    }
+
+    // Valid WebP VP8X and VP8 headers plus truncated prefix fuzzing with zero panics.
+    let mut vp8x = b"RIFF\x16\x00\x00\x00WEBPVP8X\x0A\x00\x00\x00\x00\x00\x00\x00".to_vec();
+    vp8x.extend_from_slice(&[63, 0, 0, 47, 0, 0]); // 64x48
+    let vx_dims = validate_media_mime_and_bytes("image/webp", &vp8x)
+        .unwrap()
+        .unwrap();
+    assert_eq!((vx_dims.width, vx_dims.height), (64, 48));
+    for len in 0..vp8x.len() {
+        assert!(validate_media_mime_and_bytes("image/webp", &vp8x[..len]).is_err());
+    }
+
+    let mut vp8l = b"RIFF\x20\x00\x00\x00WEBPVP8L\x05\x00\x00\x00\x2F".to_vec();
+    vp8l.extend_from_slice(&((128u32 - 1) | ((96u32 - 1) << 14)).to_le_bytes());
+    for len in 0..vp8l.len() {
+        assert!(validate_media_mime_and_bytes("image/webp", &vp8l[..len]).is_err());
+    }
+
+    let mut vp8 = b"RIFF\x16\x00\x00\x00WEBPVP8 \x0A\x00\x00\x00\x00\x00\x00\x9D\x01\x2A".to_vec();
+    vp8.extend_from_slice(&320u16.to_le_bytes());
+    vp8.extend_from_slice(&240u16.to_le_bytes());
+    let v8_dims = validate_media_mime_and_bytes("image/webp", &vp8)
+        .unwrap()
+        .unwrap();
+    assert_eq!((v8_dims.width, v8_dims.height), (320, 240));
+    for len in 0..vp8.len() {
+        assert!(validate_media_mime_and_bytes("image/webp", &vp8[..len]).is_err());
+    }
+    let unknown_chunk = b"RIFF\x16\x00\x00\x00WEBPNOPE\x00\x00\x00\x00\x00\x00\x00\x00";
+    assert!(validate_media_mime_and_bytes("image/webp", unknown_chunk).is_err());
+
+    // Progressive JPEG SOF2 (0xC2): valid, zero-dim, bomb, and truncated.
+    let make_jpeg = |marker: u8, w: u16, h: u16| {
+        let mut j = vec![0xFF, 0xD8, 0xFF, marker, 0x00, 0x0B, 0x08];
+        j.extend_from_slice(&h.to_be_bytes());
+        j.extend_from_slice(&w.to_be_bytes());
+        j.extend_from_slice(&[1, 1, 0x11, 0x00]);
+        j
+    };
+    let sof2_ok = validate_media_mime_and_bytes("image/jpeg", &make_jpeg(0xC2, 1024, 768))
+        .unwrap()
+        .unwrap();
+    assert_eq!(sof2_ok.format, ImageFormat::Jpeg);
+    assert_eq!((sof2_ok.width, sof2_ok.height), (1024, 768));
+
+    assert!(validate_media_mime_and_bytes("image/jpeg", &make_jpeg(0xC0, 0, 100)).is_err());
+    assert!(validate_media_mime_and_bytes("image/jpeg", &make_jpeg(0xC0, 100, 0)).is_err());
+    assert!(validate_media_mime_and_bytes("image/jpeg", &make_jpeg(0xC2, 0, 100)).is_err());
+    assert!(validate_media_mime_and_bytes("image/jpeg", &make_jpeg(0xC2, 100, 0)).is_err());
+    assert!(validate_media_mime_and_bytes("image/jpeg", &make_jpeg(0xC2, 20_000, 20_000)).is_err());
+    assert!(validate_media_mime_and_bytes("image/jpeg", &make_jpeg(0xC2, 12_000, 12_000)).is_err());
+    let truncated_sof2 = vec![0xFF, 0xD8, 0xFF, 0xC2, 0x00, 0x05, 0x08, 0x01, 0x00];
+    assert!(validate_media_mime_and_bytes("image/jpeg", &truncated_sof2).is_err());
+
+    // MIME parameter stripping still rejects spoofed non-PNG payloads.
+    assert!(validate_media_mime_and_bytes("image/png; charset=binary", b"not-a-png").is_err());
+
+    // Mixed-case, whitespace-padded, parameterized SVG MIME types are strictly rejected.
+    for svg_mime in [
+        "Image/SVG+XML; charset=utf-8",
+        "  IMAGE/SVG+XML ; charset=utf-8  ",
+        "image/png; name=payload.svg",
+    ] {
+        assert!(
+            validate_media_mime_and_bytes(svg_mime, b"harmless").is_err(),
+            "{svg_mime:?} must be rejected"
+        );
+    }
+}

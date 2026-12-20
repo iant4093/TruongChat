@@ -126,7 +126,16 @@ impl LoopbackWsServer {
     /// Serves authenticated WebSocket clients until `shutdown` becomes `true`.
     ///
     /// Enforces [`MAX_CONCURRENT_WS_CLIENTS`] and drains/aborts all client tasks on shutdown.
-    pub async fn serve(self, mut shutdown: watch::Receiver<bool>) {
+    pub async fn serve(self, shutdown: watch::Receiver<bool>) {
+        self.serve_with_handshake_timeout(shutdown, HANDSHAKE_TIMEOUT)
+            .await;
+    }
+
+    async fn serve_with_handshake_timeout(
+        self,
+        mut shutdown: watch::Receiver<bool>,
+        handshake_timeout: Duration,
+    ) {
         let expected_host = self.addr.to_string();
         let expected_token = Arc::new(self.token);
         let binary_tx = self.binary_tx;
@@ -152,7 +161,7 @@ impl LoopbackWsServer {
                                     max_clients = MAX_CONCURRENT_WS_CLIENTS,
                                     "loopback WS client limit reached; rejecting connection"
                                 );
-                                let _ = write_http_error(
+                                let _ = write_http_error_with_timeout(
                                     &mut stream,
                                     "503 Service Unavailable",
                                     "Too many concurrent loopback clients",
@@ -169,7 +178,15 @@ impl LoopbackWsServer {
                             let conn_shutdown = shutdown.clone();
                             client_tasks.spawn(async move {
                                 let _permit = permit;
-                                handle_connection(stream, &host, &token, rx, conn_shutdown).await;
+                                handle_connection_with_timeout(
+                                    stream,
+                                    &host,
+                                    &token,
+                                    rx,
+                                    conn_shutdown,
+                                    handshake_timeout,
+                                )
+                                .await;
                             });
                         }
                         Err(err) => {
@@ -193,31 +210,59 @@ impl LoopbackWsServer {
     }
 }
 
-async fn handle_connection(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderReadError {
+    Timeout,
+    TooLarge,
+    Io,
+}
+
+async fn handle_connection_with_timeout(
     mut stream: TcpStream,
     expected_host: &str,
     expected_token: &str,
     mut binary_rx: broadcast::Receiver<Bytes>,
     mut shutdown: watch::Receiver<bool>,
+    handshake_timeout: Duration,
 ) {
-    let header_bytes =
-        match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_http_headers(&mut stream)).await {
-            Ok(Ok(bytes)) => bytes,
-            _ => {
-                let _ = write_http_error(&mut stream, "400 Bad Request", "Invalid handshake").await;
-                return;
-            }
-        };
+    let header_bytes = match read_http_headers_with_timeout(&mut stream, handshake_timeout).await {
+        Ok(bytes) => bytes,
+        Err(HeaderReadError::Timeout) => {
+            let _ = write_http_error_with_timeout(
+                &mut stream,
+                "408 Request Timeout",
+                "Handshake timeout",
+            )
+            .await;
+            return;
+        }
+        Err(HeaderReadError::TooLarge) => {
+            let _ = write_http_error_with_timeout(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "HTTP upgrade headers exceed 8 KiB limit",
+            )
+            .await;
+            return;
+        }
+        Err(HeaderReadError::Io) => {
+            let _ =
+                write_http_error_with_timeout(&mut stream, "400 Bad Request", "Invalid handshake")
+                    .await;
+            return;
+        }
+    };
 
     let Ok(header_text) = std::str::from_utf8(&header_bytes) else {
-        let _ = write_http_error(&mut stream, "400 Bad Request", "Non-UTF-8 headers").await;
+        let _ = write_http_error_with_timeout(&mut stream, "400 Bad Request", "Non-UTF-8 headers")
+            .await;
         return;
     };
 
     let accept_key = match validate_upgrade_request(header_text, expected_host, expected_token) {
         Ok(key) => key,
         Err((status, message)) => {
-            let _ = write_http_error(&mut stream, status, message).await;
+            let _ = write_http_error_with_timeout(&mut stream, status, message).await;
             return;
         }
     };
@@ -280,22 +325,54 @@ async fn handle_connection(
     }
 }
 
-async fn read_http_headers(stream: &mut TcpStream) -> Result<Vec<u8>, ()> {
+async fn read_http_headers_with_timeout(
+    stream: &mut TcpStream,
+    handshake_timeout: Duration,
+) -> Result<Vec<u8>, HeaderReadError> {
+    tokio::time::timeout(handshake_timeout, read_http_headers(stream))
+        .await
+        .map_err(|_| HeaderReadError::Timeout)?
+}
+
+async fn read_http_headers(stream: &mut TcpStream) -> Result<Vec<u8>, HeaderReadError> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 512];
     loop {
-        let n = stream.read(&mut chunk).await.map_err(|_| ())?;
+        let prev_len = buf.len();
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|_| HeaderReadError::Io)?;
         if n == 0 {
-            return Err(());
+            return Err(HeaderReadError::Io);
         }
         buf.extend_from_slice(&chunk[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        let search_from = prev_len.saturating_sub(3);
+        if let Some(rel) = buf[search_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            let header_end = search_from + rel + 4;
+            if header_end > MAX_HEADER_BYTES {
+                return Err(HeaderReadError::TooLarge);
+            }
+            buf.truncate(header_end);
             return Ok(buf);
         }
         if buf.len() > MAX_HEADER_BYTES {
-            return Err(());
+            return Err(HeaderReadError::TooLarge);
         }
     }
+}
+
+async fn write_http_error_with_timeout(
+    stream: &mut TcpStream,
+    status: &str,
+    body: &str,
+) -> std::io::Result<()> {
+    tokio::time::timeout(
+        Duration::from_millis(250),
+        write_http_error(stream, status, body),
+    )
+    .await
+    .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "write")))
 }
 
 async fn write_http_error(stream: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
@@ -824,5 +901,184 @@ mod tests {
             .await
             .expect("clean shutdown timeout")
             .expect("server task join");
+    }
+
+    #[tokio::test]
+    async fn slowloris_stalled_handshake_times_out_and_releases_semaphore_slot() {
+        let server = LoopbackWsServer::bind().await.expect("bind loopback ws");
+        let addr = server.local_addr();
+        let handle = server.handle();
+        let host = addr.to_string();
+        let token = handle.token().to_string();
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn(server.serve_with_handshake_timeout(rx, Duration::from_millis(50)));
+
+        // Connect and send an incomplete upgrade request, then stall forever.
+        let mut slow = TcpStream::connect(addr).await.expect("connect slowloris");
+        slow.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1")
+            .await
+            .expect("write partial request");
+
+        let mut resp = [0u8; 512];
+        let n = tokio::time::timeout(Duration::from_millis(500), slow.read(&mut resp))
+            .await
+            .expect("slowloris handshake should time out promptly")
+            .expect("read timeout response");
+        let resp_str = String::from_utf8_lossy(&resp[..n]);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 408"),
+            "expected 408 Request Timeout, got {resp_str:?}"
+        );
+
+        // Verify a legitimate client still connects immediately after the timeout.
+        let mut ok_client = TcpStream::connect(addr)
+            .await
+            .expect("connect valid client");
+        let valid_req = format!(
+            "GET / HTTP/1.1\r\nHost: {host}\r\nOrigin: tauri://localhost\r\nAuthorization: Bearer {token}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        ok_client
+            .write_all(valid_req.as_bytes())
+            .await
+            .expect("write valid upgrade");
+        let n2 = tokio::time::timeout(Duration::from_millis(500), ok_client.read(&mut resp))
+            .await
+            .expect("valid handshake timeout")
+            .expect("read valid response");
+        assert!(String::from_utf8_lossy(&resp[..n2]).starts_with("HTTP/1.1 101"));
+
+        let _ = tx.send(true);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn oversized_upgrade_headers_rejected_strictly_at_8kib() {
+        let server = LoopbackWsServer::bind().await.expect("bind loopback ws");
+        let addr = server.local_addr();
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn(server.serve_with_handshake_timeout(rx, Duration::from_secs(2)));
+
+        // Unterminated header exceeding 8 KiB.
+        let mut c1 = TcpStream::connect(addr).await.unwrap();
+        let huge = format!(
+            "GET / HTTP/1.1\r\nX-Pad: {}",
+            "A".repeat(MAX_HEADER_BYTES + 64)
+        );
+        c1.write_all(huge.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 512];
+        let n1 = tokio::time::timeout(Duration::from_millis(500), c1.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&buf[..n1]).starts_with("HTTP/1.1 431"),
+            "expected 431 on oversized unterminated header, got {:?}",
+            String::from_utf8_lossy(&buf[..n1])
+        );
+
+        // Terminated header just over 8 KiB (edge case where \r\n\r\n lands past 8192).
+        let mut c2 = TcpStream::connect(addr).await.unwrap();
+        let prefix = "GET / HTTP/1.1\r\nX-Pad: ";
+        let pad_len = MAX_HEADER_BYTES - prefix.len() - 2; // +4 for \r\n\r\n => 8194 bytes
+        let just_over = format!("{prefix}{}\r\n\r\n", "B".repeat(pad_len));
+        assert!(just_over.len() > MAX_HEADER_BYTES);
+        c2.write_all(just_over.as_bytes()).await.unwrap();
+        let n2 = tokio::time::timeout(Duration::from_millis(500), c2.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&buf[..n2]).starts_with("HTTP/1.1 431"),
+            "expected 431 on terminated header > 8 KiB, got {:?}",
+            String::from_utf8_lossy(&buf[..n2])
+        );
+
+        let _ = tx.send(true);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn exact_8kib_boundary_and_byte_split_headers_and_eof_handled_cleanly() {
+        let server = LoopbackWsServer::bind().await.expect("bind loopback ws");
+        let addr = server.local_addr();
+        let handle = server.handle();
+        let host = addr.to_string();
+        let token = handle.token().to_string();
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn(server.serve_with_handshake_timeout(rx, Duration::from_secs(2)));
+
+        // Exact 8,192-byte valid upgrade request (ending in \r\n\r\n) must succeed with 101.
+        let base_req = format!(
+            "GET / HTTP/1.1\r\nHost: {host}\r\nOrigin: tauri://localhost\r\nAuthorization: Bearer {token}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nX-Pad: "
+        );
+        let exact_pad = MAX_HEADER_BYTES - base_req.len() - 4; // +4 for \r\n\r\n => 8192
+        let exact_req = format!("{base_req}{}\r\n\r\n", "E".repeat(exact_pad));
+        assert_eq!(exact_req.len(), MAX_HEADER_BYTES);
+        let mut c_exact = TcpStream::connect(addr).await.unwrap();
+        c_exact.write_all(exact_req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 512];
+        let n_exact = tokio::time::timeout(Duration::from_millis(500), c_exact.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&buf[..n_exact]).starts_with("HTTP/1.1 101"),
+            "expected 101 for exact 8,192-byte header, got {:?}",
+            String::from_utf8_lossy(&buf[..n_exact])
+        );
+
+        // 8,193-byte terminated header must be rejected with 431.
+        let over_req = format!("{base_req}{}\r\n\r\n", "O".repeat(exact_pad + 1));
+        assert_eq!(over_req.len(), MAX_HEADER_BYTES + 1);
+        let mut c_over = TcpStream::connect(addr).await.unwrap();
+        c_over.write_all(over_req.as_bytes()).await.unwrap();
+        let n_over = tokio::time::timeout(Duration::from_millis(500), c_over.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&buf[..n_over]).starts_with("HTTP/1.1 431"),
+            "expected 431 for 8,193-byte header, got {:?}",
+            String::from_utf8_lossy(&buf[..n_over])
+        );
+
+        // Valid request with \r\n\r\n split across separate 1-byte writes must succeed.
+        let split_req = format!(
+            "GET / HTTP/1.1\r\nHost: {host}\r\nOrigin: tauri://localhost\r\nAuthorization: Bearer {token}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        let (head, tail) = split_req.split_at(split_req.len() - 4);
+        let mut c_split = TcpStream::connect(addr).await.unwrap();
+        c_split.set_nodelay(true).unwrap();
+        c_split.write_all(head.as_bytes()).await.unwrap();
+        for b in tail.bytes() {
+            c_split.write_all(&[b]).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        let n_split = tokio::time::timeout(Duration::from_millis(500), c_split.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&buf[..n_split]).starts_with("HTTP/1.1 101"),
+            "expected 101 for byte-split CRLFCRLF terminator, got {:?}",
+            String::from_utf8_lossy(&buf[..n_split])
+        );
+
+        // Clean EOF mid-header returns immediately without hanging or spinning.
+        let mut c_eof = TcpStream::connect(addr).await.unwrap();
+        c_eof.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+        c_eof.shutdown().await.unwrap();
+        let n_eof = tokio::time::timeout(Duration::from_millis(500), c_eof.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            n_eof == 0 || String::from_utf8_lossy(&buf[..n_eof]).starts_with("HTTP/1.1 400"),
+            "expected clean EOF or 400, got {:?}",
+            String::from_utf8_lossy(&buf[..n_eof])
+        );
+
+        let _ = tx.send(true);
+        let _ = task.await;
     }
 }

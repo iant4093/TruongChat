@@ -295,6 +295,72 @@ export const MAX_INACTIVE_CHANNEL_MESSAGES = 150;
 export const MAX_TOTAL_CACHED_MESSAGES = 1500;
 export const MESSAGE_PAGE_LIMIT = 50;
 export const EVENT_COALESCE_INTERVAL_MS = 50;
+export const TYPING_EXPIRY_MS = 6_000;
+
+const typingTimestamps = new Map<ChannelId, Map<PeerId, number>>();
+let typingExpiryTimerId: ReturnType<typeof setTimeout> | null = null;
+
+function clearTypingTracking(): void {
+  if (typingExpiryTimerId !== null) {
+    clearTimeout(typingExpiryTimerId);
+    typingExpiryTimerId = null;
+  }
+  typingTimestamps.clear();
+}
+
+function scheduleTypingExpiry(
+  set: (partial: Partial<ChatStore> | ((s: ChatStore) => Partial<ChatStore>)) => void,
+): void {
+  if (typingExpiryTimerId !== null) {
+    clearTimeout(typingExpiryTimerId);
+    typingExpiryTimerId = null;
+  }
+  let earliest = Infinity;
+  for (const peers of typingTimestamps.values()) {
+    for (const ts of peers.values()) {
+      const expiresAt = ts + TYPING_EXPIRY_MS;
+      if (expiresAt < earliest) earliest = expiresAt;
+    }
+  }
+  if (!Number.isFinite(earliest)) return;
+  const delay = Math.max(0, earliest - Date.now());
+  typingExpiryTimerId = setTimeout(() => {
+    typingExpiryTimerId = null;
+    const now = Date.now();
+    const expiredByChannel = new Map<ChannelId, PeerId[]>();
+    for (const [channelId, peers] of typingTimestamps.entries()) {
+      for (const [peerId, ts] of peers.entries()) {
+        if (now - ts >= TYPING_EXPIRY_MS) {
+          peers.delete(peerId);
+          const list = expiredByChannel.get(channelId);
+          if (list) list.push(peerId);
+          else expiredByChannel.set(channelId, [peerId]);
+        }
+      }
+      if (peers.size === 0) {
+        typingTimestamps.delete(channelId);
+      }
+    }
+    if (expiredByChannel.size > 0) {
+      set((s) => {
+        let changed = false;
+        const nextTyping = { ...s.typingByChannel };
+        for (const [channelId, expiredPeers] of expiredByChannel.entries()) {
+          const existing = s.typingByChannel[channelId];
+          if (!existing || existing.length === 0) continue;
+          const expiredSet = new Set(expiredPeers);
+          const filtered = existing.filter((id) => !expiredSet.has(id));
+          if (filtered.length !== existing.length) {
+            nextTyping[channelId] = filtered;
+            changed = true;
+          }
+        }
+        return changed ? { typingByChannel: nextTyping } : s;
+      });
+    }
+    scheduleTypingExpiry(set);
+  }, delay);
+}
 
 interface TrimResult {
   messagesByChannel: Record<ChannelId, ChatMessage[]>;
@@ -855,6 +921,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   dispose: () => {
     flushPendingDrafts();
     resetCoalesceBuffers();
+    clearTypingTracking();
     lastActivityPingMs = 0;
     unlockReloadPromise = null;
     const fn = get().unlistenEvents;
@@ -1315,6 +1382,19 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     }
     if ('TypingChanged' in event) {
       const t = event.TypingChanged;
+      let channelMap = typingTimestamps.get(t.channel_id);
+      if (t.is_typing) {
+        if (!channelMap) {
+          channelMap = new Map();
+          typingTimestamps.set(t.channel_id, channelMap);
+        }
+        channelMap.set(t.peer_id, Date.now());
+      } else if (channelMap) {
+        channelMap.delete(t.peer_id);
+        if (channelMap.size === 0) {
+          typingTimestamps.delete(t.channel_id);
+        }
+      }
       set((s) => {
         const current = new Set(s.typingByChannel[t.channel_id] ?? []);
         if (t.is_typing) current.add(t.peer_id);
@@ -1326,6 +1406,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
           },
         };
       });
+      scheduleTypingExpiry(set);
       return;
     }
     if ('PresenceChanged' in event) {
@@ -2696,6 +2777,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     }
     pendingDraftsSnapshot = null;
     resetCoalesceBuffers();
+    clearTypingTracking();
     lastActivityPingMs = 0;
     useAppStore.getState().setPage('home');
     set((s) => ({
@@ -2775,6 +2857,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
 
 function buildClearedSensitiveState(prevPreviews: Record<string, string>): Partial<ChatStore> {
   clearPersistedDrafts();
+  clearTypingTracking();
   clearSessionVerifiedFingerprints();
   if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
     for (const url of Object.values(prevPreviews)) {

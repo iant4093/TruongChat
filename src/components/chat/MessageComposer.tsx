@@ -222,9 +222,10 @@ export const MessageComposer: React.FC = () => {
   const showCharCounter =
     draft.length > CHAR_COUNTER_THRESHOLD || draftByteLength > CHAR_COUNTER_THRESHOLD;
   const isOverLimit = draftByteLength > MAX_MESSAGE_BYTES;
+  const bytesOverLimit = isOverLimit ? draftByteLength - MAX_MESSAGE_BYTES : 0;
 
   const submit = async () => {
-    if (!activeChannelId || sendingRef.current) return;
+    if (!activeChannelId || sendingRef.current || isOverLimit) return;
     if (!draft.trim() && pendingAttachments.length === 0) return;
     sendingRef.current = true;
     setSending(true);
@@ -304,12 +305,13 @@ export const MessageComposer: React.FC = () => {
     let sawSvg = false;
     for (const item of items) {
       if (item.kind !== 'file') continue;
-      const mime = item.type.toLowerCase();
-      if (mime === 'image/svg+xml') {
+      const mime = item.type.trim().toLowerCase();
+      const mimeBase = mime.split(';')[0].trim();
+      if (mimeBase === 'image/svg+xml' || mime.includes('svg')) {
         sawSvg = true;
         continue;
       }
-      if (allowedRaster.has(mime)) {
+      if (allowedRaster.has(mimeBase)) {
         const file = item.getAsFile();
         if (file) imageFiles.push(file);
       }
@@ -587,7 +589,9 @@ export const MessageComposer: React.FC = () => {
               data-testid="composer-char-count"
               aria-live="polite"
             >
-              {draftByteLength.toLocaleString()} / {MAX_MESSAGE_BYTES.toLocaleString()}
+              {isOverLimit
+                ? `Message too long (${bytesOverLimit.toLocaleString()} ${bytesOverLimit === 1 ? 'byte' : 'bytes'} over limit)`
+                : `${draftByteLength.toLocaleString()} / ${MAX_MESSAGE_BYTES.toLocaleString()}`}
             </span>
           )}
           <button
@@ -604,7 +608,9 @@ export const MessageComposer: React.FC = () => {
             type="button"
             className="button button-primary chat-send-btn"
             aria-label="Send message"
-            disabled={!channel || sending || (!draft.trim() && pendingAttachments.length === 0)}
+            disabled={
+              !channel || sending || isOverLimit || (!draft.trim() && pendingAttachments.length === 0)
+            }
             onClick={() => void submit()}
           >
             <SendHorizontal size={14} />

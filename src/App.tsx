@@ -316,6 +316,8 @@ export const App: React.FC = () => {
 
       if (mod && !e.altKey && !e.shiftKey && key === ',') {
         e.preventDefault();
+        st.setQuickSwitcherOpen(false);
+        st.setShortcutsModalOpen(false);
         useAppStore.getState().setPage('settings');
         return;
       }

@@ -82,7 +82,7 @@ pub struct TruongP2pService {
     maintenance: MaintenanceConfig,
     gc_shutdown: watch::Sender<bool>,
     gc_task: Mutex<Option<JoinHandle<()>>>,
-    catchup_task: Mutex<Option<JoinHandle<()>>>,
+    catchup_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     cap_broadcast_task: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -196,13 +196,23 @@ impl TruongP2pService {
         maintenance: MaintenanceConfig,
     ) -> Result<Self, NetP2pError> {
         let (gc_shutdown, gc_rx) = watch::channel(false);
+        let catchup_task: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
 
         let gc_task = if maintenance.enabled && !maintenance.gc_interval.is_zero() {
             let task_state = Arc::clone(&state);
-            let task_blobs = node.blobs().clone();
+            let task_node = node.clone();
+            let task_identity = identity.clone();
+            let task_events = events.clone();
+            let task_catchup = Arc::clone(&catchup_task);
             let task_cfg = maintenance.clone();
             Some(spawn_maintenance_task(
-                task_state, task_blobs, task_cfg, gc_rx,
+                task_state,
+                task_node,
+                task_identity,
+                task_events,
+                task_catchup,
+                task_cfg,
+                gc_rx,
             ))
         } else {
             None
@@ -221,7 +231,7 @@ impl TruongP2pService {
             maintenance,
             gc_shutdown,
             gc_task: Mutex::new(gc_task),
-            catchup_task: Mutex::new(None),
+            catchup_task,
             cap_broadcast_task: Mutex::new(None),
         };
         if let Some(mut rx) = cap_rx {
@@ -283,49 +293,26 @@ impl TruongP2pService {
             let identity = svc.identity.clone();
             let state = Arc::clone(&svc.state);
             let events = svc.events.clone();
-            let mut shutdown_rx = svc.gc_shutdown.subscribe();
-            let handle = tokio::spawn(async move {
-                for (group_id, addrs) in catchup_targets {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                    for addr in addrs {
-                        if *shutdown_rx.borrow() {
-                            break;
-                        }
-                        tokio::select! {
-                            res = sync_group_and_shards_with_peer(
-                                &node,
-                                &identity,
-                                &state,
-                                &events,
-                                &group_id,
-                                addr,
-                            ) => {
-                                if let Err(err) = res {
-                                    tracing::debug!(
-                                        group = %group_id,
-                                        error = %err,
-                                        "startup catch-up sync skipped unreachable peer"
-                                    );
-                                }
-                            }
-                            _ = shutdown_rx.changed() => {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
-            *svc.catchup_task.lock() = Some(handle);
+            let shutdown_rx = svc.gc_shutdown.subscribe();
+            spawn_catchup_if_idle(
+                &svc.catchup_task,
+                node,
+                identity,
+                state,
+                events,
+                catchup_targets,
+                shutdown_rx,
+            );
         }
         Ok(svc)
     }
 
     /// Re-joins gossip topics for every persisted group using `known_peers` from SQLite and
     /// performs a 1-RTT anti-entropy `sync_group_and_active_shards` catch-up against online peers.
+    /// Also notifies the `iroh` endpoint of potential network changes (sleep/wake, Wi-Fi switch).
     /// Returns the total number of messages fetched/synced across all groups.
     pub async fn reconnect_persisted_groups(&self) -> Result<usize, NetP2pError> {
+        self.node.endpoint().network_change().await;
         let mut total_synced = 0usize;
         for group in self.state.list_groups()? {
             let addrs = self.load_known_peer_addrs(&group.id)?;
@@ -410,9 +397,27 @@ impl TruongP2pService {
     }
 
     /// Executes one per-group LRU blob quota GC sweep followed by a SQLite WAL/FTS5 maintenance
-    /// checkpoint. Returns the total number of evicted blobs.
+    /// checkpoint, refreshes `iroh` network paths (sleep/wake & Wi-Fi switch recovery), and
+    /// schedules non-blocking anti-entropy catch-up when persisted groups have known remote peers.
+    /// Returns the total number of evicted blobs.
     pub async fn run_maintenance_cycle(&self) -> Result<usize, NetP2pError> {
-        run_maintenance_sweep(&self.state, self.node.blobs(), &self.maintenance).await
+        let evicted =
+            run_maintenance_sweep(&self.state, self.node.blobs(), &self.maintenance).await?;
+        self.node.endpoint().network_change().await;
+        let targets = load_all_catchup_targets(&self.state, &self.node, &self.identity);
+        if !targets.is_empty() {
+            let shutdown_rx = self.gc_shutdown.subscribe();
+            spawn_catchup_if_idle(
+                &self.catchup_task,
+                self.node.clone(),
+                self.identity.clone(),
+                Arc::clone(&self.state),
+                self.events.clone(),
+                targets,
+                shutdown_rx,
+            );
+        }
+        Ok(evicted)
     }
 
     pub fn node(&self) -> &P2pNode {
@@ -1532,9 +1537,97 @@ async fn sync_group_and_shards_with_peer(
     Ok(newly_synced)
 }
 
+fn load_all_catchup_targets(
+    state: &StateStore,
+    node: &P2pNode,
+    identity: &LocalIdentity,
+) -> Vec<(GroupId, Vec<EndpointAddr>)> {
+    let Ok(groups) = state.list_groups() else {
+        return Vec::new();
+    };
+    let my_peer = identity.peer_id();
+    let mut targets = Vec::new();
+    for group in groups {
+        let revoked = state.revoked_peers(&group.id).unwrap_or_default();
+        let Ok(records) = state.db().list_known_peers(&group.id) else {
+            continue;
+        };
+        let bootstrap_peers: Vec<_> = records
+            .into_iter()
+            .filter(|r| r.peer_id != my_peer && !revoked.contains(&r.peer_id))
+            .map(|r| known_peer_to_bootstrap_peer(&r))
+            .collect();
+        if bootstrap_peers.is_empty() {
+            continue;
+        }
+        let addrs = node.add_bootstrap_peers(&bootstrap_peers);
+        if !addrs.is_empty() {
+            targets.push((group.id, addrs));
+        }
+    }
+    targets
+}
+
+fn spawn_catchup_if_idle(
+    slot: &Arc<Mutex<Option<JoinHandle<()>>>>,
+    node: P2pNode,
+    identity: LocalIdentity,
+    state: Arc<StateStore>,
+    events: broadcast::Sender<DaemonEvent>,
+    catchup_targets: Vec<(GroupId, Vec<EndpointAddr>)>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    if catchup_targets.is_empty() {
+        return;
+    }
+    let mut guard = slot.lock();
+    if let Some(existing) = guard.as_ref()
+        && !existing.is_finished()
+    {
+        return;
+    }
+    let handle = tokio::spawn(async move {
+        for (group_id, addrs) in catchup_targets {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            for addr in addrs {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    res = sync_group_and_shards_with_peer(
+                        &node,
+                        &identity,
+                        &state,
+                        &events,
+                        &group_id,
+                        addr,
+                    ) => {
+                        if let Err(err) = res {
+                            tracing::debug!(
+                                group = %group_id,
+                                error = %err,
+                                "background catch-up sync skipped unreachable peer"
+                            );
+                        }
+                    }
+                    _ = shutdown_rx.changed() => {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    *guard = Some(handle);
+}
+
 fn spawn_maintenance_task(
     state: Arc<StateStore>,
-    blobs: crate::blobs::BlobManager,
+    node: P2pNode,
+    identity: LocalIdentity,
+    events: broadcast::Sender<DaemonEvent>,
+    catchup_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     config: MaintenanceConfig,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
@@ -1545,8 +1638,23 @@ fn spawn_maintenance_task(
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    if let Err(err) = run_maintenance_sweep(&state, &blobs, &config).await {
+                    if let Err(err) = run_maintenance_sweep(&state, node.blobs(), &config).await {
                         tracing::warn!(error = %err, "periodic blob GC / WAL checkpoint failed");
+                    }
+                    // Refresh QUIC paths after laptop sleep/wake or Wi-Fi switching, and trigger
+                    // non-blocking anti-entropy catch-up when persisted groups have known peers.
+                    node.endpoint().network_change().await;
+                    let targets = load_all_catchup_targets(&state, &node, &identity);
+                    if !targets.is_empty() {
+                        spawn_catchup_if_idle(
+                            &catchup_task,
+                            node.clone(),
+                            identity.clone(),
+                            Arc::clone(&state),
+                            events.clone(),
+                            targets,
+                            shutdown_rx.clone(),
+                        );
                     }
                 }
                 changed = shutdown_rx.changed() => {

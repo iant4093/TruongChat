@@ -51,7 +51,8 @@ pub fn validate_media_mime_and_bytes(
         ));
     }
 
-    let format = detect_raster_format(bytes).or(match mime_lower.as_str() {
+    let mime_base = mime_lower.split(';').next().unwrap_or(&mime_lower).trim();
+    let format = detect_raster_format(bytes).or(match mime_base {
         "image/png" => Some(ImageFormat::Png),
         "image/jpeg" | "image/jpg" => Some(ImageFormat::Jpeg),
         "image/gif" => Some(ImageFormat::Gif),
