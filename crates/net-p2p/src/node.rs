@@ -298,13 +298,15 @@ impl P2pNode {
         &self.app_version
     }
 
-    /// Cleanly shuts down the protocol router and closes the QUIC endpoint.
+    /// Cleanly shuts down the protocol router, blob store actor, and closes the QUIC endpoint.
     pub async fn shutdown(&self) -> Result<(), NetP2pError> {
-        self.router
+        let router_res = self
+            .router
             .shutdown()
             .await
-            .map_err(|e| NetP2pError::Transport(format!("router shutdown: {e}")))?;
-        Ok(())
+            .map_err(|e| NetP2pError::Transport(format!("router shutdown: {e}")));
+        self.blobs.shutdown().await;
+        router_res
     }
 }
 

@@ -135,6 +135,16 @@ impl BlobManager {
         self.backing.as_store()
     }
 
+    /// Cleanly shuts down the underlying `iroh-blobs` store actor so `FsStore` flushes and
+    /// releases its `redb` file lock before the caller proceeds (important on Windows).
+    pub async fn shutdown(&self) {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.backing.as_store().shutdown(),
+        )
+        .await;
+    }
+
     /// Tracks that `peer_id` is seeding `hash`.
     pub fn register_seeder(&self, hash: &BlobHash, peer_id: PeerId) {
         self.seeders

@@ -151,6 +151,21 @@ fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn read_file_waiting_for_unlock(path: &Path) -> Vec<u8> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match std::fs::read(path) {
+            Ok(bytes) => return bytes,
+            Err(err) if err.raw_os_error() == Some(33) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => {
+                panic!("read file for plaintext scan ({}): {err}", path.display());
+            }
+        }
+    }
+}
+
 async fn recv_matching_event<F>(
     events: &mut mpsc::Receiver<DaemonEvent>,
     timeout: Duration,
@@ -949,7 +964,7 @@ async fn full_two_peer_real_stack_e2e_all_eight_stages() {
     ];
     let mut leaks = Vec::new();
     for path in &files {
-        let bytes = std::fs::read(path).expect("read file for plaintext scan");
+        let bytes = read_file_waiting_for_unlock(path);
         for needle in needles {
             if bytes.windows(needle.len()).any(|w| w == needle.as_bytes()) {
                 leaks.push(format!("{} leaked `{needle}`", path.display()));
