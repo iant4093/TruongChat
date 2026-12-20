@@ -280,3 +280,88 @@ async fn media_security_syncs_on_voice_join_and_revokes_and_rotates_on_kick() {
     bob_backend.shutdown().await;
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn import_recovery_bundle_returns_friendly_errors_and_round_trips() {
+    let (events, _) = broadcast::channel(64);
+    let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+    let backend = P2pDaemonBackend::start_ephemeral(events, shutdown_tx)
+        .await
+        .expect("start ephemeral p2p backend");
+
+    let original_peer = match backend.handle_request(DaemonRequest::GetIdentity).await {
+        DaemonResponse::Identity(id) => id.peer_id,
+        other => panic!("expected Identity, got {other:?}"),
+    };
+
+    // 1. Export valid bundle using fast test params.
+    let exporter =
+        truongchat_state_crdt::LocalIdentity::generate(truongchat_protocol::DeviceId::generate());
+    let valid_bundle = exporter
+        .export_recovery_bundle_with_params("correct horse", 1_765_000_000_000, 1024, 1, 1)
+        .expect("export bundle");
+
+    // 2. Empty passphrase rejected with friendly plain-English error.
+    match backend
+        .handle_request(DaemonRequest::ImportRecoveryBundle {
+            bundle: valid_bundle.clone(),
+            passphrase: "   ".into(),
+        })
+        .await
+    {
+        DaemonResponse::Error { code, message } => {
+            assert_eq!(code, "invalid_passphrase");
+            assert!(message.to_lowercase().contains("passphrase"));
+        }
+        other => panic!("expected Error for empty passphrase, got {other:?}"),
+    }
+
+    // 3. Wrong passphrase rejected with friendly plain-English error (no raw crypto internals).
+    match backend
+        .handle_request(DaemonRequest::ImportRecoveryBundle {
+            bundle: valid_bundle.clone(),
+            passphrase: "wrong passphrase".into(),
+        })
+        .await
+    {
+        DaemonResponse::Error { code, message } => {
+            assert_eq!(code, "invalid_recovery_bundle");
+            assert!(message.contains("Couldn't unlock"));
+        }
+        other => panic!("expected Error for wrong passphrase, got {other:?}"),
+    }
+
+    // 4. Malformed/tampered bundle rejected with friendly plain-English error.
+    let mut bad_bundle = valid_bundle.clone();
+    bad_bundle.ciphertext[0] ^= 0xAA;
+    match backend
+        .handle_request(DaemonRequest::ImportRecoveryBundle {
+            bundle: bad_bundle,
+            passphrase: "correct horse".into(),
+        })
+        .await
+    {
+        DaemonResponse::Error { code, message } => {
+            assert_eq!(code, "invalid_recovery_bundle");
+            assert!(message.contains("Couldn't unlock"));
+        }
+        other => panic!("expected Error for tampered bundle, got {other:?}"),
+    }
+
+    // 5. Valid bundle succeeds and returns recovered peer_id.
+    match backend
+        .handle_request(DaemonRequest::ImportRecoveryBundle {
+            bundle: valid_bundle,
+            passphrase: "correct horse".into(),
+        })
+        .await
+    {
+        DaemonResponse::Identity(summary) => {
+            assert_eq!(summary.peer_id, exporter.peer_id());
+            assert_ne!(summary.peer_id, original_peer);
+        }
+        other => panic!("expected recovered Identity, got {other:?}"),
+    }
+
+    backend.shutdown().await;
+}

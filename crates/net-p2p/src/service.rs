@@ -21,9 +21,8 @@ use truongchat_protocol::{
 };
 use truongchat_state_crdt::{
     EpochKey, LocalIdentity, StateStore, create_epoch_key_bundle, create_invite_ticket,
-    decode_and_verify_invite_ticket, decrypt_blob_bytes, encrypt_delta_frame,
-    encrypt_gossip_envelope, is_encrypted_blob, now_ms, peek_blob_epoch, sign_capability,
-    year_month_from_timestamp_ms,
+    decode_and_verify_invite_ticket, encrypt_delta_frame, encrypt_gossip_envelope, now_ms,
+    sign_capability, year_month_from_timestamp_ms,
 };
 
 use crate::NetP2pError;
@@ -1161,9 +1160,9 @@ impl TruongP2pService {
             }
         }
 
-        // Always download raw bytes into the local store first so `TCEB` ciphertext is NEVER
-        // exported directly to `destination_path`.
-        let raw_size = self
+        // Always download raw bytes into the local store first so `TCEB`/`TCEB2` ciphertext is
+        // NEVER exported directly to `destination_path`, then stream-decrypt in constant RAM.
+        let _raw_size = self
             .node
             .blobs()
             .download_blob(
@@ -1179,42 +1178,10 @@ impl TruongP2pService {
             )
             .await?;
 
-        let raw = self.node.blobs().read_blob_bytes(blob_hash).await?;
-        if is_encrypted_blob(&raw) {
-            let epoch_id = peek_blob_epoch(&raw)
-                .ok_or_else(|| NetP2pError::Blob("corrupt TCEB blob header".into()))?;
-            let epoch_key = match self.state.epoch_key(group_id, epoch_id)? {
-                Some(key) => key,
-                None => {
-                    self.node.blobs().remove_blob_tag(blob_hash).await;
-                    return Err(NetP2pError::Unauthorized(format!(
-                        "missing epoch key for group {group_id} epoch {epoch_id}"
-                    )));
-                }
-            };
-            let (_, plaintext) = match decrypt_blob_bytes(&epoch_key, group_id, &raw) {
-                Ok(res) => res,
-                Err(err) => {
-                    self.node.blobs().remove_blob_tag(blob_hash).await;
-                    return Err(err.into());
-                }
-            };
-            if let Some(dest) = destination_path {
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(dest, &plaintext)?;
-            }
-            return Ok(plaintext.len() as u64);
-        }
-
-        if let Some(dest) = destination_path {
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(dest, &raw)?;
-        }
-        Ok(raw_size)
+        self.node
+            .blobs()
+            .decrypt_file_streaming(blob_hash, group_id, &self.state, destination_path)
+            .await
     }
 
     pub fn list_custom_emotes(&self, group_id: &GroupId) -> Result<Vec<CustomEmote>, NetP2pError> {

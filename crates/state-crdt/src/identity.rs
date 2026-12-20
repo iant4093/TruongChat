@@ -225,14 +225,18 @@ impl LocalIdentity {
         service: &str,
         account: &str,
     ) -> Result<(), StateCrdtError> {
-        let record = StoredIdentityRecord {
+        let mut record = StoredIdentityRecord {
             version: PROTOCOL_VERSION,
             ed25519_seed: self.ed25519_seed(),
             device_id: self.device_id.clone(),
         };
-        let bytes =
-            postcard::to_allocvec(&record).map_err(|e| StateCrdtError::Codec(e.to_string()))?;
-        store.set(service, account, &bytes)
+        let encoded =
+            postcard::to_allocvec(&record).map_err(|e| StateCrdtError::Codec(e.to_string()));
+        crate::crypto::zeroize_bytes(&mut record.ed25519_seed);
+        let mut bytes = encoded?;
+        let res = store.set(service, account, &bytes);
+        crate::crypto::zeroize_bytes(&mut bytes);
+        res
     }
 
     /// Raw 32-byte Ed25519 signing seed.
@@ -359,7 +363,7 @@ impl LocalIdentity {
         let aad = recovery_aad(bundle.version, &bundle.peer_id);
         let cipher = ChaCha20Poly1305::new(&Key::from(key_bytes));
         crate::crypto::zeroize_bytes(&mut key_bytes);
-        let plaintext = cipher
+        let mut plaintext = cipher
             .decrypt(
                 &Nonce::from(bundle.nonce),
                 Payload {
@@ -373,9 +377,15 @@ impl LocalIdentity {
                 )
             })?;
 
-        let mut seed: [u8; 32] = plaintext.try_into().map_err(|_| {
-            StateCrdtError::Crypto("decrypted recovery seed has invalid length".into())
-        })?;
+        if plaintext.len() != 32 {
+            crate::crypto::zeroize_bytes(&mut plaintext);
+            return Err(StateCrdtError::Crypto(
+                "decrypted recovery seed has invalid length".into(),
+            ));
+        }
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&plaintext);
+        crate::crypto::zeroize_bytes(&mut plaintext);
         let identity = Self::from_seed(seed, device_id);
         crate::crypto::zeroize_bytes(&mut seed);
         if identity.peer_id() != bundle.peer_id {

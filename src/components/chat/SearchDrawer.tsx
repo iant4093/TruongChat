@@ -5,6 +5,63 @@ import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/esc
 import { formatRelativeTime } from '../../lib/format';
 import { parseSearchQuery, toggleSearchFilterToken } from '../../lib/searchFilters';
 
+const MAX_HIGHLIGHT_TERMS = 16;
+const MAX_HIGHLIGHT_QUERY_LEN = 256;
+
+function renderHighlightedSnippet(snippet: string, textQuery: string): React.ReactNode {
+  const trimmed = textQuery.trim().slice(0, MAX_HIGHLIGHT_QUERY_LEN);
+  if (!trimmed || !snippet) return snippet;
+
+  const lowerSnippet = snippet.toLowerCase();
+  // Guard against Unicode case-folding length shifts so indices stay exact UTF-16 offsets.
+  if (lowerSnippet.length !== snippet.length) return snippet;
+
+  // Deduplicate case-insensitively and cap term count; zero RegExp eliminates ReDoS risk.
+  const seenLower = new Set<string>();
+  const terms: string[] = [];
+  for (const candidate of [trimmed, ...trimmed.split(/\s+/)]) {
+    const lower = candidate.toLowerCase();
+    if (!lower || lower.length !== candidate.length || seenLower.has(lower)) continue;
+    seenLower.add(lower);
+    terms.push(lower);
+    if (terms.length >= MAX_HIGHLIGHT_TERMS) break;
+  }
+  if (terms.length === 0) return snippet;
+  terms.sort((a, b) => b.length - a.length);
+
+  const matches: Array<{ start: number; end: number }> = [];
+  for (const term of terms) {
+    let from = 0;
+    while (from < lowerSnippet.length) {
+      const idx = lowerSnippet.indexOf(term, from);
+      if (idx === -1) break;
+      matches.push({ start: idx, end: idx + term.length });
+      from = idx + term.length;
+    }
+  }
+  if (matches.length === 0) return snippet;
+
+  matches.sort((a, b) => a.start - b.start || b.end - a.end);
+  const parts: React.ReactNode[] = [];
+  let cursor = 0;
+  for (const match of matches) {
+    if (match.start < cursor || match.end <= match.start) continue;
+    if (match.start > cursor) {
+      parts.push(snippet.slice(cursor, match.start));
+    }
+    parts.push(
+      <mark key={match.start} className="chat-search-mark">
+        {snippet.slice(match.start, match.end)}
+      </mark>,
+    );
+    cursor = match.end;
+  }
+  if (cursor < snippet.length) {
+    parts.push(snippet.slice(cursor));
+  }
+  return parts.length > 0 ? parts : snippet;
+}
+
 export const SearchDrawer: React.FC<{
   onJumpToMessage: (channelId: string, messageId: string) => void;
 }> = ({ onJumpToMessage }) => {
@@ -82,7 +139,9 @@ export const SearchDrawer: React.FC<{
           <span>
             Results for <strong>&ldquo;{searchQuery}&rdquo;</strong>
           </span>
-          <span className="badge">{searchResults.length}</span>
+          <span className="badge">
+            {searchResults.length} {searchResults.length === 1 ? 'result' : 'results'}
+          </span>
         </div>
         <button
           type="button"
@@ -145,7 +204,9 @@ export const SearchDrawer: React.FC<{
                   <strong>{author?.profile.display_name ?? res.message.author_id.slice(0, 8)}</strong>
                   <span className="muted">{formatRelativeTime(res.message.timestamp_ms)}</span>
                 </div>
-                <div className="chat-search-result-snippet">{res.snippet}</div>
+                <div className="chat-search-result-snippet">
+                  {renderHighlightedSnippet(res.snippet, parsed.textQuery)}
+                </div>
               </button>
             );
           })

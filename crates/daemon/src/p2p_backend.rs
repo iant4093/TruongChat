@@ -1279,6 +1279,10 @@ impl P2pDaemonBackend {
                     recovered.persist(self.secret_store.as_ref(), &self.secret_account)
                 {
                     tracing::warn!(error = %err, "failed to persist recovered identity to secret store");
+                    return Self::err(
+                        "recovery_persist_failed",
+                        "Unlocked your backup, but couldn't save it to your device keychain. Please check permissions and try again.",
+                    );
                 }
                 let mut summary = self.identity_summary(service);
                 summary.peer_id = recovered.peer_id();

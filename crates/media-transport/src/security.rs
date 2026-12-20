@@ -113,6 +113,56 @@ impl PeerAccessControl {
     }
 }
 
+/// Maximum `(sender_peer_id, epoch_id)` sliding-window replay trackers retained in memory.
+const MAX_VOICE_REPLAY_TRACKERS: usize = 256;
+
+/// Classic SRTP/WireGuard 64-packet sliding-window replay detector over wrapping `u16` sequences.
+#[derive(Debug, Clone, Copy)]
+struct ReplayWindow64 {
+    highest: u16,
+    /// Bit `d` (`0..64`) is `1` iff `highest.wrapping_sub(d)` has already been accepted.
+    bitmap: u64,
+}
+
+impl ReplayWindow64 {
+    fn first(seq: u16) -> Self {
+        Self {
+            highest: seq,
+            bitmap: 1,
+        }
+    }
+
+    /// Checks and records `seq` (MUST only be invoked AFTER AEAD authentication succeeds).
+    /// Allows normal out-of-order jitter up to 63 packets behind `highest` while rejecting
+    /// exact duplicates and stale packets 64+ behind `highest`.
+    fn check_and_record(&mut self, seq: u16) -> bool {
+        let diff = seq.wrapping_sub(self.highest);
+        if diff == 0 {
+            return false;
+        }
+        if diff < 0x8000 {
+            let shift = diff as u32;
+            if shift >= 64 {
+                self.bitmap = 1;
+            } else {
+                self.bitmap = (self.bitmap << shift) | 1;
+            }
+            self.highest = seq;
+            return true;
+        }
+        let age = self.highest.wrapping_sub(seq) as u32;
+        if age >= 64 {
+            return false;
+        }
+        let bit = 1u64 << age;
+        if self.bitmap & bit != 0 {
+            return false;
+        }
+        self.bitmap |= bit;
+        true
+    }
+}
+
 /// Application-layer `ChaCha20-Poly1305` AEAD media cipher keyed by group epoch keys.
 ///
 /// Key material is intentionally omitted from [`fmt::Debug`] so secrets never leak to logs.
@@ -120,6 +170,7 @@ pub struct MediaEpochCipher {
     require_encryption: AtomicBool,
     active_epoch_id: AtomicU32,
     keys: RwLock<HashMap<u32, [u8; 32]>>,
+    voice_replay: RwLock<HashMap<(PeerId, u32), ReplayWindow64>>,
 }
 
 impl fmt::Debug for MediaEpochCipher {
@@ -149,6 +200,7 @@ impl MediaEpochCipher {
             require_encryption: AtomicBool::new(require_encryption),
             active_epoch_id: AtomicU32::new(0),
             keys: RwLock::new(HashMap::new()),
+            voice_replay: RwLock::new(HashMap::new()),
         }
     }
 
@@ -197,6 +249,9 @@ impl MediaEpochCipher {
             }
         });
         keys.insert(new_epoch_id, key);
+        self.voice_replay
+            .write()
+            .retain(|&(_, ep), _| ep >= new_epoch_id);
         self.active_epoch_id.store(new_epoch_id, Ordering::Release);
     }
 
@@ -205,6 +260,9 @@ impl MediaEpochCipher {
         if let Some(mut key) = self.keys.write().remove(&epoch_id) {
             key.fill(0);
         }
+        self.voice_replay
+            .write()
+            .retain(|&(_, ep), _| ep != epoch_id);
     }
 
     /// Zeroizes and removes all installed epoch keys and resets the active epoch ID to `0`.
@@ -214,6 +272,7 @@ impl MediaEpochCipher {
             key.fill(0);
         }
         keys.clear();
+        self.voice_replay.write().clear();
         self.active_epoch_id.store(0, Ordering::Release);
     }
 
@@ -238,7 +297,9 @@ impl MediaEpochCipher {
         Ok((epoch_id, sealed))
     }
 
-    /// Decrypts and authenticates a voice datagram payload bound to `(sender_peer_id, seq)`.
+    /// Decrypts and authenticates a voice datagram payload bound to `(sender_peer_id, seq)`,
+    /// rejecting replayed or stale (>63 packets old) sequence numbers via a 64-packet sliding
+    /// window per `(sender_peer_id, epoch_id)`.
     pub fn decrypt_voice_payload(
         &self,
         sender_peer_id: &PeerId,
@@ -248,7 +309,27 @@ impl MediaEpochCipher {
         let epoch_id = parse_envelope_epoch(MEDIA_VOICE_MAGIC, sealed)?;
         let aad = build_voice_aad(epoch_id, sender_peer_id, seq);
         let plaintext = self.open_with_epoch(MEDIA_VOICE_MAGIC, epoch_id, &aad, sealed)?;
+        if !self.check_and_record_voice_seq(sender_peer_id, epoch_id, seq) {
+            return Err(MediaTransportError::Encryption(format!(
+                "replayed or stale voice datagram seq {seq}"
+            )));
+        }
         Ok((epoch_id, plaintext))
+    }
+
+    fn check_and_record_voice_seq(&self, sender_peer_id: &PeerId, epoch_id: u32, seq: u16) -> bool {
+        let mut trackers = self.voice_replay.write();
+        let key = (sender_peer_id.clone(), epoch_id);
+        if let Some(window) = trackers.get_mut(&key) {
+            return window.check_and_record(seq);
+        }
+        if trackers.len() >= MAX_VOICE_REPLAY_TRACKERS
+            && let Some(evict) = trackers.keys().next().cloned()
+        {
+            trackers.remove(&evict);
+        }
+        trackers.insert(key, ReplayWindow64::first(seq));
+        true
     }
 
     /// Encrypts a video GoP frame payload bound to `(epoch_id, sender_peer_id, gop_id, frame_index)`.
@@ -426,4 +507,85 @@ fn build_ssaudio_aad(epoch_id: u32, sender_peer_id: &PeerId, seq: u32) -> Vec<u8
     );
     aad.extend_from_slice(&seq.to_le_bytes());
     aad
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_replay_window_allows_out_of_order_and_rejects_replays_and_stale() {
+        let sender = PeerId("peer-alice".into());
+        let tx = MediaEpochCipher::new(true);
+        let rx = MediaEpochCipher::new(true);
+        let key_e1 = [0x42u8; 32];
+        let key_e2 = [0x99u8; 32];
+        tx.set_epoch_key(1, key_e1);
+        rx.set_epoch_key(1, key_e1);
+
+        let seal = |seq: u16| tx.encrypt_voice_payload(&sender, seq, b"opus").unwrap().1;
+
+        // Normal delivery + out-of-order jitter within 63-packet window.
+        let p10 = seal(10);
+        let p8 = seal(8);
+        let p9 = seal(9);
+        assert!(rx.decrypt_voice_payload(&sender, 10, &p10).is_ok());
+        assert!(rx.decrypt_voice_payload(&sender, 8, &p8).is_ok());
+        assert!(rx.decrypt_voice_payload(&sender, 9, &p9).is_ok());
+
+        // Exact duplicate replays (highest and in-window older) must fail.
+        assert!(rx.decrypt_voice_payload(&sender, 10, &p10).is_err());
+        assert!(rx.decrypt_voice_payload(&sender, 8, &p8).is_err());
+
+        // Forged packet with a high sequence must NOT poison the replay window.
+        let mut forged = seal(500);
+        *forged.last_mut().unwrap() ^= 0xFF;
+        assert!(rx.decrypt_voice_payload(&sender, 500, &forged).is_err());
+        let p11 = seal(11);
+        assert!(rx.decrypt_voice_payload(&sender, 11, &p11).is_ok());
+
+        // Jump forward by 64 packets -> seq 11 is now stale (age == 64) and rejected; age 63 accepted.
+        let p75 = seal(75);
+        let p12 = seal(12);
+        assert!(rx.decrypt_voice_payload(&sender, 75, &p75).is_ok());
+        assert!(rx.decrypt_voice_payload(&sender, 12, &p12).is_ok()); // age = 63
+        assert!(rx.decrypt_voice_payload(&sender, 12, &p12).is_err()); // replay
+        let p11_dup = seal(11);
+        assert!(rx.decrypt_voice_payload(&sender, 11, &p11_dup).is_err()); // stale age = 64
+
+        // Epoch rotation clears old epoch replay state.
+        rx.rotate_to_epoch(2, key_e2);
+        tx.rotate_to_epoch(2, key_e2);
+        assert!(rx.voice_replay.read().is_empty());
+
+        // Wrapping u16 sequence numbers (65534 -> 65535 -> 0 -> 1, late 65533) on epoch 2.
+        let p65534 = seal(65534);
+        let p65535 = seal(65535);
+        let p0 = seal(0);
+        let p1 = seal(1);
+        let p65533 = seal(65533);
+        assert!(rx.decrypt_voice_payload(&sender, 65534, &p65534).is_ok());
+        assert!(rx.decrypt_voice_payload(&sender, 1, &p1).is_ok());
+        assert!(rx.decrypt_voice_payload(&sender, 0, &p0).is_ok());
+        assert!(rx.decrypt_voice_payload(&sender, 65535, &p65535).is_ok());
+        assert!(rx.decrypt_voice_payload(&sender, 65533, &p65533).is_ok());
+        assert!(rx.decrypt_voice_payload(&sender, 0, &p0).is_err()); // replay across wrap
+
+        // `clear_all_keys` clears all replay state.
+        rx.clear_all_keys();
+        assert!(rx.voice_replay.read().is_empty());
+
+        // Exact `delta == 64` jump resets bitmap cleanly without shifting `u64` by 64,
+        // and `65530 -> 5` wraparound tracks late packets accurately.
+        let mut w = ReplayWindow64::first(100);
+        assert!(w.check_and_record(164)); // exact delta == 64
+        assert!(!w.check_and_record(100)); // age == 64 (stale)
+        assert!(!w.check_and_record(164)); // duplicate
+        assert!(!w.check_and_record(164u16.wrapping_add(0x8000))); // diff == 0x8000 rejected
+        let mut w_wrap = ReplayWindow64::first(65530);
+        assert!(w_wrap.check_and_record(5)); // 65530 -> 5 wrap (diff == 11)
+        assert!(w_wrap.check_and_record(65531)); // age == 10 accepted
+        assert!(!w_wrap.check_and_record(65530)); // age == 11 already seen before wrap
+        assert!(!w_wrap.check_and_record(5)); // duplicate highest
+    }
 }

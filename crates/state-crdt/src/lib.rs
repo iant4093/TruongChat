@@ -20,14 +20,16 @@ pub use app_lock::{
 };
 pub use crdt::{ChannelShardDoc, GroupCrdtDoc, year_month_from_timestamp_ms};
 pub use crypto::{
-    BLOB_ENCRYPTED_HEADER_BYTES, BLOB_ENCRYPTED_MAGIC, EpochKey, GOSSIP_ENVELOPE_HEADER_BYTES,
-    GOSSIP_ENVELOPE_MAGIC, compute_safety_number, constant_time_eq, create_epoch_key_bundle,
-    create_invite_ticket, decode_and_verify_invite_ticket, decrypt_blob_bytes, decrypt_crdt_delta,
-    decrypt_delta_frame, decrypt_gossip_envelope, encrypt_blob_bytes, encrypt_crdt_delta,
-    encrypt_delta_frame, encrypt_gossip_envelope, invite_secret_digest, is_encrypted_blob,
-    is_encrypted_gossip_envelope, peek_blob_epoch, peek_gossip_envelope_epoch, sign_capability,
-    unwrap_epoch_key, verify_capability_signature, verify_epoch_key_bundle, verify_invite_ticket,
-    wrap_epoch_key_for_recipient, zeroize_bytes,
+    BLOB_ENCRYPTED_HEADER_BYTES, BLOB_ENCRYPTED_MAGIC, BLOB_V2_ENCRYPTED_MAGIC,
+    BLOB_V2_HEADER_BYTES, DEFAULT_BLOB_CHUNK_SIZE, EpochKey, GOSSIP_ENVELOPE_HEADER_BYTES,
+    GOSSIP_ENVELOPE_MAGIC, MAX_BLOB_CHUNK_SIZE, compute_safety_number, constant_time_eq,
+    create_epoch_key_bundle, create_invite_ticket, decode_and_verify_invite_ticket,
+    decrypt_blob_bytes, decrypt_blob_stream, decrypt_crdt_delta, decrypt_delta_frame,
+    decrypt_gossip_envelope, derive_blob_chunk_nonce, encrypt_blob_bytes, encrypt_blob_stream,
+    encrypt_crdt_delta, encrypt_delta_frame, encrypt_gossip_envelope, invite_secret_digest,
+    is_chunked_blob_v2, is_encrypted_blob, is_encrypted_gossip_envelope, peek_blob_epoch,
+    peek_gossip_envelope_epoch, sign_capability, unwrap_epoch_key, verify_capability_signature,
+    verify_epoch_key_bundle, verify_invite_ticket, wrap_epoch_key_for_recipient, zeroize_bytes,
 };
 pub use db::{BlobCacheEntry, KnownPeerRecord, StateDb};
 pub use identity::{

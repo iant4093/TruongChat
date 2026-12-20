@@ -83,12 +83,18 @@ export const Titlebar: React.FC<{
                 className={`icon-button${pinsOpen ? ' is-active' : ''}`}
                 aria-label="Pinned messages"
                 aria-expanded={pinsOpen}
-                title="Pinned Messages"
+                title={
+                  pinnedCount > 0
+                    ? `Pinned Messages (${pinnedCount})`
+                    : 'Pinned Messages'
+                }
                 onClick={() => setPinsOpen((v) => !v)}
               >
                 <Pin size={15} />
                 {pinnedCount > 0 && (
-                  <span className="chat-pin-dot" aria-hidden="true" />
+                  <span className="chat-pin-dot" aria-hidden="true">
+                    {pinnedCount > 99 ? '99+' : pinnedCount}
+                  </span>
                 )}
               </button>
               {pinsOpen && (

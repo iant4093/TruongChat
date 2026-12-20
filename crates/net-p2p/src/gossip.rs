@@ -2,7 +2,7 @@
 //! epoch-encrypted delta broadcasting with revoked-peer drop, and strictly in-memory
 //! TTL-bounded ephemeral state (typing indicators, presence heartbeats, voice roster).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,8 @@ pub const EPHEMERAL_RATE_WINDOW: Duration = Duration::from_secs(1);
 pub const MAX_EPHEMERAL_BURST_PER_PEER: u32 = 20;
 /// Maximum tracked `(group_id, peer_id)` rate-limit buckets.
 const MAX_RATE_BUCKETS: usize = 1024;
+/// Maximum seen `TCGE` envelope `(epoch_id, nonce)` pairs retained per group for replay rejection.
+pub const MAX_SEEN_NONCES_PER_GROUP: usize = 2_048;
 
 /// Deterministic `iroh-gossip` [`TopicId`] derived from a [`GroupId`] via BLAKE3.
 pub fn group_topic_id(group_id: &GroupId) -> TopicId {
@@ -63,16 +65,63 @@ pub struct EphemeralCache {
 }
 
 #[derive(Debug, Default)]
+struct NonceReplayCache {
+    order: VecDeque<(EpochId, [u8; 12])>,
+    seen: BTreeSet<(EpochId, [u8; 12])>,
+}
+
+impl NonceReplayCache {
+    /// Returns `true` if `(epoch_id, nonce)` has NOT been seen and records it;
+    /// returns `false` if it is an exact replay.
+    fn record_if_fresh(&mut self, epoch_id: EpochId, nonce: [u8; 12]) -> bool {
+        let key = (epoch_id, nonce);
+        if !self.seen.insert(key) {
+            return false;
+        }
+        self.order.push_back(key);
+        while self.order.len() > MAX_SEEN_NONCES_PER_GROUP {
+            if let Some(oldest) = self.order.pop_front() {
+                self.seen.remove(&oldest);
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug, Default)]
 struct EphemeralInner {
     typing: BTreeMap<(GroupId, ChannelId, PeerId), (bool, Instant)>,
     presence: BTreeMap<(GroupId, PeerId), (UserStatus, Option<String>, Instant)>,
     voice: BTreeMap<GroupId, (Vec<VoiceRosterEntry>, Instant)>,
     rate_limits: BTreeMap<(GroupId, PeerId), (Instant, u32)>,
+    seen_nonces: BTreeMap<GroupId, NonceReplayCache>,
 }
 
 impl EphemeralCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Records a verified `TCGE` envelope `(epoch_id, nonce)` in a bounded per-group FIFO replay
+    /// cache. Returns `true` if fresh, or `false` if this exact envelope was already processed.
+    pub fn record_envelope_nonce_if_fresh(
+        &self,
+        group_id: &GroupId,
+        epoch_id: EpochId,
+        nonce: [u8; 12],
+    ) -> bool {
+        let mut inner = self.inner.lock();
+        if !inner.seen_nonces.contains_key(group_id)
+            && inner.seen_nonces.len() >= MAX_EPHEMERAL_GROUPS
+            && let Some(evict) = inner.seen_nonces.keys().next().cloned()
+        {
+            inner.seen_nonces.remove(&evict);
+        }
+        inner
+            .seen_nonces
+            .entry(group_id.clone())
+            .or_default()
+            .record_if_fresh(epoch_id, nonce)
     }
 
     /// Lightweight per-peer sliding-window rate limiter for incoming ephemeral gossip bursts.
@@ -542,6 +591,16 @@ fn handle_incoming_frame(
         )));
     }
 
+    // Reject exact duplicate `TCGE` envelope replays (checked AFTER AEAD/signature/membership
+    // verification so unauthenticated garbage can never poison the replay cache).
+    let mut envelope_nonce = [0u8; 12];
+    envelope_nonce.copy_from_slice(&payload[12..24]);
+    if !ephemeral.record_envelope_nonce_if_fresh(group_id, verified_epoch, envelope_nonce) {
+        return Err(NetP2pError::Unauthorized(
+            "rejected replayed TCGE gossip envelope".into(),
+        ));
+    }
+
     // Record authenticated peer sighting without clobbering stored relay/direct addresses.
     let _ = state.db().upsert_known_peer(&KnownPeerRecord {
         group_id: group_id.clone(),
@@ -915,5 +974,100 @@ mod tests {
         );
         // Unrelated peer must NOT be affected by noisy peer's burst.
         assert!(cache.allow_ephemeral_from(&gid, &quiet));
+    }
+
+    #[test]
+    fn gossip_replay_cache_rejects_duplicate_tcge_envelope_and_bounds_fifo() {
+        let state_dir =
+            std::env::temp_dir().join(format!("truongchat-r11-gossip-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let owner = LocalIdentity::generate(truongchat_protocol::DeviceId::generate());
+        let state = StateStore::open(&state_dir, owner.peer_id()).unwrap();
+        let profile = truongchat_protocol::UserProfile {
+            display_name: "Owner".into(),
+            status: UserStatus::Online,
+            status_text: None,
+            avatar_blob: None,
+            banner_blob: None,
+            group_nicknames: BTreeMap::new(),
+        };
+        let (group, channel, bundle) = state
+            .create_group(&owner, "Replay Test".into(), None, profile)
+            .unwrap();
+        let gid = group.id;
+        let cid = channel.id;
+        let epoch = bundle.epoch_id;
+        let epoch_key = state.epoch_key(&gid, epoch).unwrap().unwrap();
+
+        let frame = GossipFrame::TypingIndicator {
+            group_id: gid.clone(),
+            channel_id: cid,
+            peer_id: owner.peer_id(),
+            is_typing: true,
+            timestamp_ms: 1_765_000_000_100,
+        };
+        let captured = encrypt_gossip_envelope(&owner, &epoch_key, &gid, epoch, &frame).unwrap();
+
+        let ephemeral = EphemeralCache::new();
+        let (ev_tx, mut ev_rx) = broadcast::channel(8);
+
+        // First delivery of a valid TCGE envelope succeeds and emits event.
+        process_incoming_gossip_frame(&gid, &captured, &owner, &state, &ephemeral, &ev_tx)
+            .expect("first delivery should succeed");
+        assert!(ev_rx.try_recv().is_ok());
+
+        // Replaying the exact same captured TCGE envelope must be rejected cleanly.
+        let err =
+            process_incoming_gossip_frame(&gid, &captured, &owner, &state, &ephemeral, &ev_tx)
+                .expect_err("replayed TCGE envelope must be rejected");
+        assert!(
+            err.to_string().to_lowercase().contains("replay"),
+            "expected replay rejection error, got: {err}"
+        );
+        assert!(
+            ev_rx.try_recv().is_err(),
+            "replay must not emit duplicate event"
+        );
+
+        // Fresh envelope (new nonce) for the same frame succeeds.
+        let fresh = encrypt_gossip_envelope(&owner, &epoch_key, &gid, epoch, &frame).unwrap();
+        process_incoming_gossip_frame(&gid, &fresh, &owner, &state, &ephemeral, &ev_tx)
+            .expect("fresh nonce envelope should succeed");
+
+        // Verify FIFO bound eviction works cleanly at MAX_SEEN_NONCES_PER_GROUP.
+        let cache = EphemeralCache::new();
+        let first_nonce = [0u8; 12];
+        assert!(cache.record_envelope_nonce_if_fresh(&gid, EpochId(1), first_nonce));
+        assert!(!cache.record_envelope_nonce_if_fresh(&gid, EpochId(1), first_nonce));
+        for i in 1..=MAX_SEEN_NONCES_PER_GROUP {
+            let mut n = [0u8; 12];
+            n[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            assert!(cache.record_envelope_nonce_if_fresh(&gid, EpochId(1), n));
+        }
+        // `first_nonce` has now been evicted from the bounded FIFO window.
+        assert!(cache.record_envelope_nonce_if_fresh(&gid, EpochId(1), first_nonce));
+
+        // Forged/corrupt TCGE envelope must NOT poison the replay cache.
+        let mut forged = encrypt_gossip_envelope(&owner, &epoch_key, &gid, epoch, &frame).unwrap();
+        let mut forged_nonce = [0u8; 12];
+        forged_nonce.copy_from_slice(&forged[12..24]);
+        *forged.last_mut().unwrap() ^= 0xFF;
+        assert!(
+            process_incoming_gossip_frame(&gid, &forged, &owner, &state, &ephemeral, &ev_tx)
+                .is_err()
+        );
+        assert!(
+            ephemeral.record_envelope_nonce_if_fresh(&gid, epoch, forged_nonce),
+            "forged envelope nonce must not have been recorded"
+        );
+
+        // Total tracked groups in replay cache must remain bounded by MAX_EPHEMERAL_GROUPS.
+        for g in 0..(MAX_EPHEMERAL_GROUPS + 10) {
+            let group = GroupId::new(format!("grp-bound-{g:03}"));
+            assert!(cache.record_envelope_nonce_if_fresh(&group, EpochId(1), [1u8; 12]));
+        }
+        assert!(cache.inner.lock().seen_nonces.len() <= MAX_EPHEMERAL_GROUPS);
+
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }
