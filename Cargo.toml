@@ -7,6 +7,10 @@ members = [
     "crates/net-p2p",
     "crates/state-crdt",
     "crates/daemon",
+    "crates/audio-engine",
+    "crates/video-engine",
+    "crates/media-transport",
+    "crates/chaos-sim",
 ]
 
 [workspace.package]
@@ -19,6 +23,7 @@ authors = ["Ian Truong"]
 [workspace.dependencies]
 # Async runtime & core utilities
 tokio = { version = "1.54", features = ["full"] }
+bytes = "1.12"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 postcard = { version = "1.2", features = ["alloc"] }
@@ -52,6 +57,21 @@ objc2 = "0.6.5"
 objc2-app-kit = "0.3.2"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Power", "Win32_System_Threading"] }
 
+# Audio DSP, capture, resampling & Opus codec (Phase 2)
+opus-pure = "0.2.6"
+nnnoiseless = { version = "0.5.2", default-features = false }
+sonora-aec3 = "0.3.0"
+sonora-ns = "0.3.0"
+rubato = "5.1.1"
+rtrb = "0.4.1"
+cpal = "0.18.2"
+wasapi = "0.28.0"
+
+# Video capture & hardware encoding (Phase 3; OS-gated in crates/video-engine)
+cidre = { version = "0.30.1", default-features = false, features = ["sc", "vt", "cm", "cv", "cg", "cf", "ns", "mtl", "core_audio", "macos_15_0"] }
+windows-capture = "2.0.1"
+rusty_nvenc = "0.6.1"
+
 # Tauri v2 (matching TruongTemplate)
 tauri = { version = "2.13.1", features = ["macos-private-api", "tray-icon", "image-png"] }
 tauri-build = "2.8.1"
@@ -67,6 +87,10 @@ truongchat-protocol = { path = "crates/protocol" }
 truongchat-ipc = { path = "crates/ipc" }
 truongchat-net-p2p = { path = "crates/net-p2p" }
 truongchat-state-crdt = { path = "crates/state-crdt" }
+truongchat-audio-engine = { path = "crates/audio-engine" }
+truongchat-video-engine = { path = "crates/video-engine" }
+truongchat-media-transport = { path = "crates/media-transport" }
+truongchat-chaos-sim = { path = "crates/chaos-sim" }
 
 # The same Rust lints in every app; CI runs clippy with -D warnings on Mac and Windows.
 [workspace.lints.rust]

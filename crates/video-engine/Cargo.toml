@@ -1,0 +1,27 @@
+[package]
+name = "truongchat-video-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "4K60 screen capture (ScreenCaptureKit/cidre, WGC/DXGI) and hardware encode pipeline for TruongChat"
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+truongchat-protocol.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cidre.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rusty_nvenc.workspace = true
+windows.workspace = true
+windows-capture.workspace = true

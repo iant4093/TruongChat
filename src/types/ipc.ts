@@ -14,6 +14,32 @@ export const MAX_LINK_PREVIEW_THUMB_BYTES = 64 * 1024;
 export const INVITE_TICKET_PREFIX = 'truongchat://invite/' as const;
 
 // ---------------------------------------------------------------------------
+// Binary Loopback WebSocket Video Frame Wire Spec (`TCV1`)
+// ---------------------------------------------------------------------------
+
+/** Magic bytes `"TCV1"` (`[0x54, 0x43, 0x56, 0x31]`) at bytes 0..4 of a loopback WS frame. */
+export const LOOPBACK_VIDEO_MAGIC = [0x54, 0x43, 0x56, 0x31] as const;
+/** Little-endian u32 representation of `"TCV1"` for fast DataView checks. */
+export const LOOPBACK_VIDEO_MAGIC_U32_LE = 0x31564354 as const;
+export const LOOPBACK_VIDEO_VERSION = 1 as const;
+/** Fixed little-endian header size in bytes (followed by raw Annex-B / OBU payload). */
+export const LOOPBACK_VIDEO_HEADER_BYTES = 32 as const;
+
+export const LOOPBACK_CODEC_H264 = 0 as const;
+export const LOOPBACK_CODEC_HEVC = 1 as const;
+export const LOOPBACK_CODEC_AV1 = 2 as const;
+
+export const LOOPBACK_FLAG_KEYFRAME = 0x01 as const;
+export const LOOPBACK_FLAG_FALLBACK_1080P = 0x02 as const;
+
+export const VOICE_DATAGRAM_MAGIC = [0x54, 0x43, 0x56, 0x4f] as const;
+export const VOICE_DATAGRAM_VERSION = 1 as const;
+export const VOICE_DATAGRAM_HEADER_BYTES = 20 as const;
+export const VOICE_FLAG_STEREO = 0x01 as const;
+export const VOICE_FLAG_DTX = 0x02 as const;
+export const VOICE_FLAG_APP_AUDIO = 0x04 as const;
+
+// ---------------------------------------------------------------------------
 // Strongly-typed IDs (transparent strings / numbers on the wire)
 // ---------------------------------------------------------------------------
 
@@ -349,6 +375,211 @@ export interface PeerNetworkMetrics {
   video_bitrate_kbps: number;
 }
 
+// ---------------------------------------------------------------------------
+// Phase 2/3/4 Audio, Video 4K60, MoQ Relay Tree, Soundboard & Pairing Types
+// ---------------------------------------------------------------------------
+
+export interface AudioDeviceInfo {
+  id: string;
+  name: string;
+  is_input: boolean;
+  is_default: boolean;
+  is_bluetooth_hfp: boolean;
+  sample_rate_hz: number;
+  channels: number;
+}
+
+export type NoiseSuppressionMode = 'Off' | 'RnNoise' | 'Studio';
+
+export interface VoiceConfig {
+  input_device_id: string | null;
+  output_device_id: string | null;
+  input_gain: number;
+  output_gain: number;
+  bitrate_kbps: number;
+  stereo_music_mode: boolean;
+  noise_suppression: NoiseSuppressionMode;
+  echo_cancellation: boolean;
+  ptt_enabled: boolean;
+  ptt_keybind: string | null;
+  duck_screen_share_pct: number;
+}
+
+export interface VoiceDatagramPacket {
+  version: number;
+  flags: number;
+  sequence: number;
+  timestamp_samples: number;
+  epoch_id: number;
+  sender_ssrc: number;
+  opus_payload: number[];
+}
+
+export interface PeerAudioLevel {
+  peer_id: PeerId;
+  rms_db: number;
+  is_speaking: boolean;
+}
+
+export type VideoCodec = 'Av1' | 'Hevc' | 'H264';
+
+export type CaptureSourceKind = 'Display' | 'Window' | 'Application';
+
+export interface CaptureSourceInfo {
+  id: string;
+  name: string;
+  kind: CaptureSourceKind;
+  width: number;
+  height: number;
+  is_hdr: boolean;
+  pid: number | null;
+}
+
+export type StreamQualityRung = 'Primary4k60' | 'Fallback1080p60';
+
+export interface ScreenShareConfig {
+  source_id: string;
+  include_app_audio: boolean;
+  target_fps: number;
+  max_bitrate_kbps: number;
+  preferred_codec: VideoCodec;
+  hdr_to_sdr: boolean;
+}
+
+export interface ViewerCodecCapabilities {
+  supports_av1_hw: boolean;
+  supports_hevc_hw: boolean;
+  supports_h264_hw: boolean;
+  max_width: number;
+  max_height: number;
+}
+
+export interface RelayTelemetry {
+  peer_id: PeerId;
+  upload_mbps: number;
+  rtt_to_streamer_ms: number;
+  loss_pct: number;
+  is_relayed: boolean;
+  timestamp_ms: number;
+}
+
+export interface RelayTreeNode {
+  peer_id: PeerId;
+  parent_peer_id: PeerId | null;
+  backup_parent_id: PeerId | null;
+  hop_depth: number;
+  is_leaf_pinned: boolean;
+  active_rung: StreamQualityRung;
+}
+
+export interface RelayTreeSnapshot {
+  streamer_peer_id: PeerId;
+  group_id: GroupId;
+  channel_id: ChannelId;
+  nodes: RelayTreeNode[];
+  generation: number;
+}
+
+export interface EncodedVideoFrame {
+  track_rung: StreamQualityRung;
+  gop_id: number;
+  frame_index: number;
+  is_keyframe: boolean;
+  codec: VideoCodec;
+  width: number;
+  height: number;
+  pts_us: number;
+  data: number[];
+}
+
+export interface StreamStatsSnapshot {
+  codec: VideoCodec;
+  width: number;
+  height: number;
+  fps: number;
+  bitrate_kbps: number;
+  hop_depth: number;
+  rtt_ms: number;
+  packet_loss_pct: number;
+  jitter_ms: number;
+  dropped_gops: number;
+  active_rung: StreamQualityRung;
+  decoder_backend: string;
+}
+
+export interface LoopbackVideoPacket {
+  version: number;
+  codec: VideoCodec;
+  is_keyframe: boolean;
+  is_fallback_1080p: boolean;
+  width: number;
+  height: number;
+  gop_id: number;
+  pts_us: bigint;
+  audio_clock_offset_us: bigint;
+  /** Zero-copy view into the raw Annex-B / OBU payload bytes starting at byte offset 32. */
+  payload: Uint8Array;
+}
+
+/**
+ * Parses a 32-byte `TCV1` little-endian binary loopback WebSocket frame without copying the payload.
+ * Returns `null` if the buffer is truncated, has invalid magic/version, or an unknown codec byte.
+ */
+export function parseLoopbackVideoPacket(buffer: ArrayBuffer): LoopbackVideoPacket | null {
+  if (buffer.byteLength < LOOPBACK_VIDEO_HEADER_BYTES) return null;
+  const view = new DataView(buffer);
+  if (view.getUint32(0, true) !== LOOPBACK_VIDEO_MAGIC_U32_LE) return null;
+  const version = view.getUint8(4);
+  if (version !== LOOPBACK_VIDEO_VERSION) return null;
+  const codecByte = view.getUint8(5);
+  let codec: VideoCodec;
+  if (codecByte === LOOPBACK_CODEC_H264) {
+    codec = 'H264';
+  } else if (codecByte === LOOPBACK_CODEC_HEVC) {
+    codec = 'Hevc';
+  } else if (codecByte === LOOPBACK_CODEC_AV1) {
+    codec = 'Av1';
+  } else {
+    return null;
+  }
+  const flags = view.getUint8(6);
+  return {
+    version,
+    codec,
+    is_keyframe: (flags & LOOPBACK_FLAG_KEYFRAME) !== 0,
+    is_fallback_1080p: (flags & LOOPBACK_FLAG_FALLBACK_1080P) !== 0,
+    width: view.getUint16(8, true),
+    height: view.getUint16(10, true),
+    gop_id: view.getUint32(12, true),
+    pts_us: view.getBigUint64(16, true),
+    audio_clock_offset_us: view.getBigInt64(24, true),
+    payload: new Uint8Array(buffer, LOOPBACK_VIDEO_HEADER_BYTES),
+  };
+}
+
+export interface SoundboardClip {
+  id: string;
+  group_id: GroupId;
+  name: string;
+  blob_hash: BlobHash;
+  duration_ms: number;
+  volume: number;
+  is_join_sound: boolean;
+}
+
+export interface StorageQuotaConfig {
+  max_cache_bytes: number;
+  max_blob_age_days: number;
+  used_cache_bytes: number;
+  pinned_bytes: number;
+}
+
+export interface DevicePairingChallenge {
+  code: string;
+  device_name: string;
+  expires_at_ms: number;
+}
+
 export type DaemonRequest =
   | 'Ping'
   | 'GetStatus'
@@ -452,7 +683,53 @@ export type DaemonRequest =
       };
     }
   | 'StopScreenShare'
-  | 'Shutdown';
+  | 'Shutdown'
+  // Phase 2/3/4 additive media, soundboard, storage & pairing requests
+  | 'ListAudioDevices'
+  | 'GetVoiceConfig'
+  | { UpdateVoiceConfig: VoiceConfig }
+  | { SetPeerVolume: { peer_id: PeerId; volume: number } }
+  | { SetPttActive: boolean }
+  | 'ListCaptureSources'
+  | {
+      StartScreenShareWithConfig: {
+        group_id: GroupId;
+        channel_id: ChannelId;
+        config: ScreenShareConfig;
+      };
+    }
+  | {
+      WatchStream: {
+        group_id: GroupId;
+        channel_id: ChannelId;
+        streamer_peer_id: PeerId;
+        capabilities: ViewerCodecCapabilities;
+      };
+    }
+  | 'StopWatchingStream'
+  | 'GetStreamStats'
+  | { ListSoundboardClips: { group_id: GroupId } }
+  | { PlaySoundboardClip: { group_id: GroupId; clip_id: string } }
+  | {
+      AddSoundboardClip: {
+        group_id: GroupId;
+        name: string;
+        file_path: string;
+        is_join_sound: boolean;
+      };
+    }
+  | { GetStorageQuota: { group_id: GroupId } }
+  | {
+      UpdateStorageQuota: {
+        group_id: GroupId;
+        max_cache_bytes: number;
+        max_blob_age_days: number;
+      };
+    }
+  | { ClearGroupBlobCache: { group_id: GroupId } }
+  | { GenerateLinkPreview: { url: string } }
+  | 'CreateDevicePairingChallenge'
+  | { CompleteDevicePairing: { code: string; device_name: string } };
 
 export type DaemonResponse =
   | { Pong: { protocol_version: number; timestamp_ms: number } }
@@ -474,7 +751,17 @@ export type DaemonResponse =
   | { VoiceJoined: VoicePresenceSnapshot }
   | { VoicePresence: VoicePresenceSnapshot[] }
   | 'Ack'
-  | { Error: { code: string; message: string } };
+  | { Error: { code: string; message: string } }
+  // Phase 2/3/4 additive media, soundboard, storage & pairing responses
+  | { AudioDevices: AudioDeviceInfo[] }
+  | { VoiceConfig: VoiceConfig }
+  | { CaptureSources: CaptureSourceInfo[] }
+  | { StreamStats: StreamStatsSnapshot | null }
+  | { RelayTree: RelayTreeSnapshot | null }
+  | { SoundboardClips: SoundboardClip[] }
+  | { StorageQuota: StorageQuotaConfig }
+  | { LinkPreview: LinkPreview | null }
+  | { DevicePairing: DevicePairingChallenge };
 
 export type DaemonEvent =
   | { StatusChanged: DaemonStatus }
@@ -506,7 +793,13 @@ export type DaemonEvent =
   | { VoicePresenceChanged: VoicePresenceSnapshot }
   | { PeerMetricsUpdated: { group_id: GroupId; metrics: PeerNetworkMetrics[] } }
   | { BlobProgress: BlobTransferProgress }
-  | { EpochRotated: { group_id: GroupId; epoch_id: EpochId } };
+  | { EpochRotated: { group_id: GroupId; epoch_id: EpochId } }
+  // Phase 2/3/4 additive media & soundboard events
+  | { AudioLevels: PeerAudioLevel[] }
+  | { AudioDeviceChanged: AudioDeviceInfo[] }
+  | { RelayTreeUpdated: RelayTreeSnapshot }
+  | { StreamStatsUpdated: StreamStatsSnapshot }
+  | { SoundboardPlayed: { group_id: GroupId; clip_id: string; played_by: PeerId } };
 
 export interface IpcRequestFrame {
   request_id: number;

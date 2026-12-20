@@ -16,6 +16,9 @@ import {
   type IdentityRecoveryBundle,
   type MemberRecord,
   type SearchResult,
+  type SoundboardClip,
+  type StorageQuotaConfig,
+  type VoiceConfig,
   type VoicePresenceSnapshot,
 } from '../types/ipc';
 import {
@@ -55,6 +58,21 @@ class MockDaemon {
   messages: Record<string, ChatMessage[]> = clone(DEMO_MESSAGES);
   emotes: Record<string, CustomEmote[]> = clone(DEMO_EMOTES);
   voice: Record<string, VoicePresenceSnapshot[]> = clone(DEMO_VOICE_PRESENCE);
+  voiceConfig: VoiceConfig = {
+    input_device_id: null,
+    output_device_id: null,
+    input_gain: 1.0,
+    output_gain: 1.0,
+    bitrate_kbps: 96,
+    stereo_music_mode: false,
+    noise_suppression: 'RnNoise',
+    echo_cancellation: true,
+    ptt_enabled: false,
+    ptt_keybind: null,
+    duck_screen_share_pct: 35,
+  };
+  soundboardClips: Record<string, SoundboardClip[]> = {};
+  storageQuotas: Record<string, StorageQuotaConfig> = {};
   joinedVoice: { groupId: string; channelId: string; muted: boolean; deafened: boolean; sharing: boolean } | null =
     null;
   listeners = new Set<EventListener>();
@@ -97,6 +115,30 @@ class MockDaemon {
         this.syncLocalVoiceEntry();
       }
       return 'Ack';
+    }
+    if (request === 'ListAudioDevices') {
+      return { AudioDevices: [] };
+    }
+    if (request === 'GetVoiceConfig') {
+      return { VoiceConfig: clone(this.voiceConfig) };
+    }
+    if (request === 'ListCaptureSources') {
+      return { CaptureSources: [] };
+    }
+    if (request === 'StopWatchingStream') {
+      return 'Ack';
+    }
+    if (request === 'GetStreamStats') {
+      return { StreamStats: null };
+    }
+    if (request === 'CreateDevicePairingChallenge') {
+      return {
+        DevicePairing: {
+          code: '482910',
+          device_name: 'Mock Desktop',
+          expires_at_ms: Date.now() + 5 * 60 * 1000,
+        },
+      };
     }
 
     if ('UpdateProfile' in request) {
@@ -569,6 +611,93 @@ class MockDaemon {
         this.joinedVoice.sharing = true;
         this.syncLocalVoiceEntry();
       }
+      return 'Ack';
+    }
+
+    if ('UpdateVoiceConfig' in request) {
+      this.voiceConfig = clone(request.UpdateVoiceConfig);
+      return { VoiceConfig: clone(this.voiceConfig) };
+    }
+
+    if ('SetPeerVolume' in request || 'SetPttActive' in request || 'WatchStream' in request) {
+      return 'Ack';
+    }
+
+    if ('StartScreenShareWithConfig' in request) {
+      if (this.joinedVoice) {
+        this.joinedVoice.sharing = true;
+        this.syncLocalVoiceEntry();
+      }
+      return 'Ack';
+    }
+
+    if ('ListSoundboardClips' in request) {
+      return { SoundboardClips: clone(this.soundboardClips[request.ListSoundboardClips.group_id] ?? []) };
+    }
+
+    if ('PlaySoundboardClip' in request) {
+      const { group_id, clip_id } = request.PlaySoundboardClip;
+      this.emit({ SoundboardPlayed: { group_id, clip_id, played_by: this.identity.peer_id } });
+      return 'Ack';
+    }
+
+    if ('AddSoundboardClip' in request) {
+      const { group_id, name, is_join_sound } = request.AddSoundboardClip;
+      const clip: SoundboardClip = {
+        id: this.nextId('sb'),
+        group_id,
+        name: name.trim() || 'Clip',
+        blob_hash: '0'.repeat(64),
+        duration_ms: 1500,
+        volume: 1.0,
+        is_join_sound,
+      };
+      this.soundboardClips[group_id] = [...(this.soundboardClips[group_id] ?? []), clip];
+      return { SoundboardClips: clone(this.soundboardClips[group_id]) };
+    }
+
+    if ('GetStorageQuota' in request) {
+      const { group_id } = request.GetStorageQuota;
+      const quota: StorageQuotaConfig = this.storageQuotas[group_id] ?? {
+        max_cache_bytes: 2 * 1024 * 1024 * 1024,
+        max_blob_age_days: 30,
+        used_cache_bytes: 0,
+        pinned_bytes: 0,
+      };
+      return { StorageQuota: clone(quota) };
+    }
+
+    if ('UpdateStorageQuota' in request) {
+      const { group_id, max_cache_bytes, max_blob_age_days } = request.UpdateStorageQuota;
+      const current: StorageQuotaConfig = this.storageQuotas[group_id] ?? {
+        max_cache_bytes,
+        max_blob_age_days,
+        used_cache_bytes: 0,
+        pinned_bytes: 0,
+      };
+      const updated: StorageQuotaConfig = {
+        ...current,
+        max_cache_bytes,
+        max_blob_age_days,
+      };
+      this.storageQuotas[group_id] = updated;
+      return { StorageQuota: clone(updated) };
+    }
+
+    if ('ClearGroupBlobCache' in request) {
+      const { group_id } = request.ClearGroupBlobCache;
+      const current = this.storageQuotas[group_id];
+      if (current) {
+        current.used_cache_bytes = current.pinned_bytes;
+      }
+      return 'Ack';
+    }
+
+    if ('GenerateLinkPreview' in request) {
+      return { LinkPreview: null };
+    }
+
+    if ('CompleteDevicePairing' in request) {
       return 'Ack';
     }
 

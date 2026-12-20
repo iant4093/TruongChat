@@ -1,0 +1,28 @@
+[package]
+name = "truongchat-audio-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Real-time 48kHz Opus voice, RNNoise/Sonora DSP, AEC3, resampling, and device I/O engine for TruongChat"
+
+[lints]
+workspace = true
+
+[dependencies]
+cpal.workspace = true
+nnnoiseless.workspace = true
+opus-pure.workspace = true
+parking_lot.workspace = true
+rtrb.workspace = true
+rubato.workspace = true
+sonora-aec3.workspace = true
+sonora-ns.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+truongchat-protocol.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wasapi.workspace = true

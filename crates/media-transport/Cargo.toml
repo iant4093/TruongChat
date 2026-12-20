@@ -1,0 +1,22 @@
+[package]
+name = "truongchat-media-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "MoQ-wire unidirectional prioritized GoP streams, RESET_STREAM TTL drop, QUIC voice datagrams, and relay-tree fan-out over iroh 1.7 / noq 1.7"
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+iroh.workspace = true
+parking_lot.workspace = true
+postcard.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+truongchat-protocol.workspace = true

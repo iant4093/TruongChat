@@ -8,6 +8,11 @@ use serde::{Deserialize, Serialize};
 use crate::group::{ChannelKind, ChannelMeta, GroupSummary, MemberRecord, MemberRole};
 use crate::identity::{IdentityRecoveryBundle, LocalIdentitySummary, UserProfile, UserStatus};
 use crate::ids::{BlobHash, ChannelId, DeviceId, EpochId, GroupId, MessageId, PeerId};
+use crate::media::{
+    AudioDeviceInfo, CaptureSourceInfo, DevicePairingChallenge, PeerAudioLevel, RelayTreeSnapshot,
+    ScreenShareConfig, SoundboardClip, StorageQuotaConfig, StreamStatsSnapshot,
+    ViewerCodecCapabilities, VoiceConfig,
+};
 use crate::message::{AttachmentMeta, ChatMessage, CustomEmote, LinkPreview, ReactionUpdate};
 use crate::security::VoiceRosterEntry;
 
@@ -98,7 +103,7 @@ pub struct PeerNetworkMetrics {
 }
 
 /// Request sent from the Tauri UI shell to `truongchat-daemon`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DaemonRequest {
     Ping,
     GetStatus,
@@ -241,6 +246,61 @@ pub enum DaemonRequest {
     },
     StopScreenShare,
     Shutdown,
+    // --- Phase 2/3/4 additive media, soundboard, storage & pairing requests ---
+    ListAudioDevices,
+    GetVoiceConfig,
+    UpdateVoiceConfig(VoiceConfig),
+    SetPeerVolume {
+        peer_id: PeerId,
+        volume: f32,
+    },
+    SetPttActive(bool),
+    ListCaptureSources,
+    StartScreenShareWithConfig {
+        group_id: GroupId,
+        channel_id: ChannelId,
+        config: ScreenShareConfig,
+    },
+    WatchStream {
+        group_id: GroupId,
+        channel_id: ChannelId,
+        streamer_peer_id: PeerId,
+        capabilities: ViewerCodecCapabilities,
+    },
+    StopWatchingStream,
+    GetStreamStats,
+    ListSoundboardClips {
+        group_id: GroupId,
+    },
+    PlaySoundboardClip {
+        group_id: GroupId,
+        clip_id: String,
+    },
+    AddSoundboardClip {
+        group_id: GroupId,
+        name: String,
+        file_path: String,
+        is_join_sound: bool,
+    },
+    GetStorageQuota {
+        group_id: GroupId,
+    },
+    UpdateStorageQuota {
+        group_id: GroupId,
+        max_cache_bytes: u64,
+        max_blob_age_days: u32,
+    },
+    ClearGroupBlobCache {
+        group_id: GroupId,
+    },
+    GenerateLinkPreview {
+        url: String,
+    },
+    CreateDevicePairingChallenge,
+    CompleteDevicePairing {
+        code: String,
+        device_name: String,
+    },
 }
 
 /// Response returned from `truongchat-daemon` to the Tauri UI shell.
@@ -280,6 +340,16 @@ pub enum DaemonResponse {
         code: String,
         message: String,
     },
+    // --- Phase 2/3/4 additive media, soundboard, storage & pairing responses ---
+    AudioDevices(Vec<AudioDeviceInfo>),
+    VoiceConfig(VoiceConfig),
+    CaptureSources(Vec<CaptureSourceInfo>),
+    StreamStats(Option<StreamStatsSnapshot>),
+    RelayTree(Option<RelayTreeSnapshot>),
+    SoundboardClips(Vec<SoundboardClip>),
+    StorageQuota(StorageQuotaConfig),
+    LinkPreview(Option<LinkPreview>),
+    DevicePairing(DevicePairingChallenge),
 }
 
 /// Asynchronous push event streamed from `truongchat-daemon` to connected UI clients.
@@ -329,10 +399,20 @@ pub enum DaemonEvent {
         group_id: GroupId,
         epoch_id: EpochId,
     },
+    // --- Phase 2/3/4 additive media & soundboard events ---
+    AudioLevels(Vec<PeerAudioLevel>),
+    AudioDeviceChanged(Vec<AudioDeviceInfo>),
+    RelayTreeUpdated(RelayTreeSnapshot),
+    StreamStatsUpdated(StreamStatsSnapshot),
+    SoundboardPlayed {
+        group_id: GroupId,
+        clip_id: String,
+        played_by: PeerId,
+    },
 }
 
 /// Correlated RPC request frame over local IPC.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IpcRequestFrame {
     pub request_id: u64,
     pub request: DaemonRequest,

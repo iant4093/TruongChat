@@ -10,10 +10,11 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use truongchat_net_p2p::{BlobStoreConfig, NetP2pError, P2pConfig, TruongP2pService};
 use truongchat_protocol::{
-    BlobTransferDirection, BlobTransferProgress, BlobTransferState, ChannelId, ChannelKind,
-    DaemonEvent, DaemonRequest, DaemonResponse, DaemonStatus, DeviceRecord, GroupId,
-    LocalIdentitySummary, MAX_ATTACHMENTS_PER_MESSAGE, MAX_EMOTE_NAME_LEN, MAX_GROUP_MEMBERS,
-    MAX_LINK_PREVIEW_THUMB_BYTES, MAX_MESSAGE_BYTES, PROTOCOL_VERSION, UserProfile, UserStatus,
+    BlobHash, BlobTransferDirection, BlobTransferProgress, BlobTransferState, ChannelId,
+    ChannelKind, DaemonEvent, DaemonRequest, DaemonResponse, DaemonStatus, DevicePairingChallenge,
+    DeviceRecord, GroupId, LocalIdentitySummary, MAX_ATTACHMENTS_PER_MESSAGE, MAX_EMOTE_NAME_LEN,
+    MAX_GROUP_MEMBERS, MAX_LINK_PREVIEW_THUMB_BYTES, MAX_MESSAGE_BYTES, PROTOCOL_VERSION, PeerId,
+    SoundboardClip, StorageQuotaConfig, UserProfile, UserStatus, VoiceConfig,
     VoicePresenceSnapshot, VoiceRosterEntry,
 };
 use truongchat_state_crdt::{
@@ -106,6 +107,11 @@ struct ActiveVoiceState {
 #[derive(Default)]
 struct RuntimeState {
     voice: Option<ActiveVoiceState>,
+    voice_config: VoiceConfig,
+    peer_volumes: BTreeMap<PeerId, f32>,
+    ptt_active: bool,
+    soundboard_clips: BTreeMap<GroupId, Vec<SoundboardClip>>,
+    storage_quotas: BTreeMap<GroupId, StorageQuotaConfig>,
     loopback_ws_url: Option<String>,
     loopback_ws_token: Option<String>,
     local_device: Option<DeviceRecord>,
@@ -227,6 +233,11 @@ impl P2pDaemonBackend {
             secret_account: options.secret_account,
             runtime: Mutex::new(RuntimeState {
                 voice: None,
+                voice_config: VoiceConfig::default(),
+                peer_volumes: BTreeMap::new(),
+                ptt_active: false,
+                soundboard_clips: BTreeMap::new(),
+                storage_quotas: BTreeMap::new(),
                 loopback_ws_url: None,
                 loopback_ws_token: None,
                 local_device,
@@ -951,6 +962,143 @@ impl P2pDaemonBackend {
                 let _ = self.shutdown_tx.send(true);
                 DaemonResponse::Ack
             }
+            DaemonRequest::ListAudioDevices => DaemonResponse::AudioDevices(Vec::new()),
+            DaemonRequest::GetVoiceConfig => {
+                DaemonResponse::VoiceConfig(self.runtime.lock().voice_config.clone())
+            }
+            DaemonRequest::UpdateVoiceConfig(config) => {
+                self.runtime.lock().voice_config = config.clone();
+                DaemonResponse::VoiceConfig(config)
+            }
+            DaemonRequest::SetPeerVolume { peer_id, volume } => {
+                self.runtime
+                    .lock()
+                    .peer_volumes
+                    .insert(peer_id, volume.clamp(0.0, 2.0));
+                DaemonResponse::Ack
+            }
+            DaemonRequest::SetPttActive(active) => {
+                self.runtime.lock().ptt_active = active;
+                DaemonResponse::Ack
+            }
+            DaemonRequest::ListCaptureSources => DaemonResponse::CaptureSources(Vec::new()),
+            DaemonRequest::StartScreenShareWithConfig {
+                group_id,
+                channel_id,
+                config,
+            } => {
+                {
+                    let mut rt = self.runtime.lock();
+                    let Some(ref mut v) = rt.voice else {
+                        return Self::err(
+                            "not_in_voice",
+                            "Join a voice channel before sharing your screen",
+                        );
+                    };
+                    if v.group_id != group_id || v.channel_id != channel_id {
+                        return Self::err(
+                            "channel_mismatch",
+                            "Not connected to the requested voice channel",
+                        );
+                    }
+                    v.screen_sharing = true;
+                    v.screen_fps = Some(config.target_fps);
+                    v.screen_resolution = Some("3840x2160".to_owned());
+                }
+                if let Some(snap) = self.build_local_voice_snapshot(&group_id) {
+                    self.emit(DaemonEvent::VoicePresenceChanged(snap));
+                }
+                DaemonResponse::Ack
+            }
+            DaemonRequest::WatchStream { .. } | DaemonRequest::StopWatchingStream => {
+                DaemonResponse::Ack
+            }
+            DaemonRequest::GetStreamStats => DaemonResponse::StreamStats(None),
+            DaemonRequest::ListSoundboardClips { group_id } => {
+                let clips = self
+                    .runtime
+                    .lock()
+                    .soundboard_clips
+                    .get(&group_id)
+                    .cloned()
+                    .unwrap_or_default();
+                DaemonResponse::SoundboardClips(clips)
+            }
+            DaemonRequest::PlaySoundboardClip { group_id, clip_id } => {
+                let played_by = self.service.identity_summary().peer_id;
+                self.emit(DaemonEvent::SoundboardPlayed {
+                    group_id,
+                    clip_id,
+                    played_by,
+                });
+                DaemonResponse::Ack
+            }
+            DaemonRequest::AddSoundboardClip {
+                group_id,
+                name,
+                file_path,
+                is_join_sound,
+            } => {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return Self::err("invalid_name", "Soundboard clip name cannot be empty");
+                }
+                let hash = blake3::hash(file_path.as_bytes());
+                let clip = SoundboardClip {
+                    id: uuid::Uuid::now_v7().to_string(),
+                    group_id: group_id.clone(),
+                    name: trimmed.to_owned(),
+                    blob_hash: BlobHash::from_bytes(*hash.as_bytes()),
+                    duration_ms: 0,
+                    volume: 1.0,
+                    is_join_sound,
+                };
+                let mut rt = self.runtime.lock();
+                let clips = rt.soundboard_clips.entry(group_id).or_default();
+                clips.push(clip);
+                DaemonResponse::SoundboardClips(clips.clone())
+            }
+            DaemonRequest::GetStorageQuota { group_id } => {
+                let quota = self
+                    .runtime
+                    .lock()
+                    .storage_quotas
+                    .get(&group_id)
+                    .cloned()
+                    .unwrap_or_default();
+                DaemonResponse::StorageQuota(quota)
+            }
+            DaemonRequest::UpdateStorageQuota {
+                group_id,
+                max_cache_bytes,
+                max_blob_age_days,
+            } => {
+                let mut rt = self.runtime.lock();
+                let entry = rt.storage_quotas.entry(group_id).or_default();
+                entry.max_cache_bytes = max_cache_bytes;
+                entry.max_blob_age_days = max_blob_age_days;
+                DaemonResponse::StorageQuota(entry.clone())
+            }
+            DaemonRequest::ClearGroupBlobCache { group_id } => {
+                let mut rt = self.runtime.lock();
+                if let Some(entry) = rt.storage_quotas.get_mut(&group_id) {
+                    entry.used_cache_bytes = entry.pinned_bytes;
+                }
+                DaemonResponse::Ack
+            }
+            DaemonRequest::GenerateLinkPreview { .. } => DaemonResponse::LinkPreview(None),
+            DaemonRequest::CreateDevicePairingChallenge => {
+                use rand::Rng as _;
+                let mut raw = [0u8; 4];
+                rand::rng().fill_bytes(&mut raw);
+                let num = u32::from_le_bytes(raw) % 1_000_000;
+                DaemonResponse::DevicePairing(DevicePairingChallenge {
+                    code: format!("{num:06}"),
+                    device_name: std::env::consts::OS.to_owned(),
+                    expires_at_ms: now_ms().saturating_add(5 * 60 * 1000),
+                })
+            }
+            DaemonRequest::CompleteDevicePairing { .. } => DaemonResponse::Ack,
         }
     }
 }

@@ -8,6 +8,7 @@ pub mod group;
 pub mod identity;
 pub mod ids;
 pub mod ipc;
+pub mod media;
 pub mod message;
 pub mod security;
 
@@ -23,6 +24,17 @@ pub use ipc::{
     BlobTransferDirection, BlobTransferProgress, BlobTransferState, ConnectionHealth, DaemonEvent,
     DaemonRequest, DaemonResponse, DaemonStatus, IpcRequestFrame, IpcResponseFrame, IpcWireMessage,
     PeerNetworkMetrics, SearchResult, VoicePresenceSnapshot,
+};
+pub use media::{
+    AudioDeviceInfo, CaptureSourceInfo, CaptureSourceKind, DevicePairingChallenge,
+    EncodedVideoFrame, LOOPBACK_CODEC_AV1, LOOPBACK_CODEC_H264, LOOPBACK_CODEC_HEVC,
+    LOOPBACK_FLAG_FALLBACK_1080P, LOOPBACK_FLAG_KEYFRAME, LOOPBACK_VIDEO_HEADER_BYTES,
+    LOOPBACK_VIDEO_MAGIC, LOOPBACK_VIDEO_VERSION, LoopbackVideoPacket, NoiseSuppressionMode,
+    PeerAudioLevel, RelayTelemetry, RelayTreeNode, RelayTreeSnapshot, ScreenShareConfig,
+    SoundboardClip, StorageQuotaConfig, StreamQualityRung, StreamStatsSnapshot,
+    VOICE_DATAGRAM_HEADER_BYTES, VOICE_DATAGRAM_MAGIC, VOICE_DATAGRAM_VERSION,
+    VOICE_FLAG_APP_AUDIO, VOICE_FLAG_DTX, VOICE_FLAG_STEREO, VideoCodec, ViewerCodecCapabilities,
+    VoiceConfig, VoiceDatagramPacket,
 };
 pub use message::{
     AttachmentMeta, ChatMessage, CustomEmote, LinkPreview, ReactionSummary, ReactionUpdate,
@@ -395,6 +407,208 @@ mod tests {
                 loopback_ws_url: Some("ws://127.0.0.1:54321".into()),
                 loopback_ws_token: Some("session-token-hex".into()),
             })),
+        ];
+
+        for wire in &wire_messages {
+            assert_round_trip(wire);
+        }
+    }
+
+    #[test]
+    fn loopback_video_packet_tcv1_binary_wire_round_trip() {
+        let packet = LoopbackVideoPacket {
+            version: LOOPBACK_VIDEO_VERSION,
+            codec: VideoCodec::Hevc,
+            is_keyframe: true,
+            is_fallback_1080p: false,
+            width: 3840,
+            height: 2160,
+            gop_id: 42,
+            pts_us: 1_234_567_890,
+            audio_clock_offset_us: -18_500,
+            payload: vec![0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xaf, 0xfe],
+        };
+
+        let encoded = packet.encode_ws_binary();
+        assert_eq!(
+            encoded.len(),
+            LOOPBACK_VIDEO_HEADER_BYTES + packet.payload.len()
+        );
+        assert_eq!(&encoded[0..4], &LOOPBACK_VIDEO_MAGIC);
+        assert_eq!(encoded[4], LOOPBACK_VIDEO_VERSION);
+        assert_eq!(encoded[5], LOOPBACK_CODEC_HEVC);
+        assert_eq!(encoded[6], LOOPBACK_FLAG_KEYFRAME);
+        assert_eq!(encoded[7], 0);
+        assert_eq!(u16::from_le_bytes([encoded[8], encoded[9]]), 3840);
+        assert_eq!(u16::from_le_bytes([encoded[10], encoded[11]]), 2160);
+        assert_eq!(
+            u32::from_le_bytes([encoded[12], encoded[13], encoded[14], encoded[15]]),
+            42
+        );
+        assert_eq!(
+            u64::from_le_bytes(encoded[16..24].try_into().unwrap()),
+            1_234_567_890
+        );
+        assert_eq!(
+            i64::from_le_bytes(encoded[24..32].try_into().unwrap()),
+            -18_500
+        );
+
+        let decoded = LoopbackVideoPacket::decode_ws_binary(&encoded).expect("decode TCV1");
+        assert_eq!(decoded, packet);
+
+        // Fallback 1080p AV1 delta frame
+        let frame = EncodedVideoFrame {
+            track_rung: StreamQualityRung::Fallback1080p60,
+            gop_id: 99,
+            frame_index: 5,
+            is_keyframe: false,
+            codec: VideoCodec::Av1,
+            width: 1920,
+            height: 1080,
+            pts_us: 9_876_543,
+            data: vec![0x12, 0x00, 0x0a, 0x0b],
+        };
+        let fallback_pkt = LoopbackVideoPacket::from_encoded_frame(&frame, 420);
+        let fallback_bin = fallback_pkt.encode_ws_binary();
+        assert_eq!(fallback_bin[5], LOOPBACK_CODEC_AV1);
+        assert_eq!(fallback_bin[6], LOOPBACK_FLAG_FALLBACK_1080P);
+        assert_eq!(
+            LoopbackVideoPacket::decode_ws_binary(&fallback_bin).unwrap(),
+            fallback_pkt
+        );
+
+        // Reject truncated and bad-magic frames
+        assert!(LoopbackVideoPacket::decode_ws_binary(&encoded[..16]).is_err());
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] = b'X';
+        assert!(LoopbackVideoPacket::decode_ws_binary(&bad_magic).is_err());
+    }
+
+    #[test]
+    fn voice_datagram_and_phase234_ipc_contracts_round_trip() {
+        let datagram = VoiceDatagramPacket {
+            version: VOICE_DATAGRAM_VERSION,
+            flags: VOICE_FLAG_STEREO | VOICE_FLAG_APP_AUDIO,
+            sequence: 512,
+            timestamp_samples: 48_000 * 10,
+            epoch_id: 3,
+            sender_ssrc: 0xdead_beef,
+            opus_payload: vec![0xfc, 0x01, 0x02, 0x03],
+        };
+        let encoded_dgram = datagram.encode_datagram();
+        assert_eq!(
+            encoded_dgram.len(),
+            VOICE_DATAGRAM_HEADER_BYTES + datagram.opus_payload.len()
+        );
+        assert_eq!(
+            VoiceDatagramPacket::decode_datagram(&encoded_dgram).unwrap(),
+            datagram
+        );
+        assert_round_trip(&datagram);
+
+        let group_id = GroupId::generate();
+        let channel_id = ChannelId::generate();
+        let peer_a = sample_peer(1);
+        let peer_b = sample_peer(2);
+
+        let config = ScreenShareConfig {
+            source_id: "display:0".into(),
+            include_app_audio: true,
+            target_fps: 60,
+            max_bitrate_kbps: 20_000,
+            preferred_codec: VideoCodec::Hevc,
+            hdr_to_sdr: true,
+        };
+        let relay_tree = RelayTreeSnapshot {
+            streamer_peer_id: peer_a.clone(),
+            group_id: group_id.clone(),
+            channel_id: channel_id.clone(),
+            nodes: vec![
+                RelayTreeNode {
+                    peer_id: peer_a.clone(),
+                    parent_peer_id: None,
+                    backup_parent_id: None,
+                    hop_depth: 0,
+                    is_leaf_pinned: false,
+                    active_rung: StreamQualityRung::Primary4k60,
+                },
+                RelayTreeNode {
+                    peer_id: peer_b.clone(),
+                    parent_peer_id: Some(peer_a.clone()),
+                    backup_parent_id: None,
+                    hop_depth: 1,
+                    is_leaf_pinned: true,
+                    active_rung: StreamQualityRung::Fallback1080p60,
+                },
+            ],
+            generation: 7,
+        };
+        let stats = StreamStatsSnapshot {
+            codec: VideoCodec::Hevc,
+            width: 3840,
+            height: 2160,
+            fps: 59.94,
+            bitrate_kbps: 18_400,
+            hop_depth: 1,
+            rtt_ms: 14,
+            packet_loss_pct: 0.2,
+            jitter_ms: 1.5,
+            dropped_gops: 0,
+            active_rung: StreamQualityRung::Primary4k60,
+            decoder_backend: "VideoToolbox/WebCodecs".into(),
+        };
+
+        let wire_messages = vec![
+            IpcWireMessage::Request(IpcRequestFrame {
+                request_id: 10,
+                request: DaemonRequest::UpdateVoiceConfig(VoiceConfig::default()),
+            }),
+            IpcWireMessage::Request(IpcRequestFrame {
+                request_id: 11,
+                request: DaemonRequest::StartScreenShareWithConfig {
+                    group_id: group_id.clone(),
+                    channel_id: channel_id.clone(),
+                    config,
+                },
+            }),
+            IpcWireMessage::Request(IpcRequestFrame {
+                request_id: 12,
+                request: DaemonRequest::WatchStream {
+                    group_id: group_id.clone(),
+                    channel_id: channel_id.clone(),
+                    streamer_peer_id: peer_a.clone(),
+                    capabilities: ViewerCodecCapabilities::default(),
+                },
+            }),
+            IpcWireMessage::Response(IpcResponseFrame {
+                request_id: 10,
+                response: DaemonResponse::VoiceConfig(VoiceConfig::default()),
+            }),
+            IpcWireMessage::Response(IpcResponseFrame {
+                request_id: 12,
+                response: DaemonResponse::RelayTree(Some(relay_tree.clone())),
+            }),
+            IpcWireMessage::Response(IpcResponseFrame {
+                request_id: 13,
+                response: DaemonResponse::StreamStats(Some(stats.clone())),
+            }),
+            IpcWireMessage::Response(IpcResponseFrame {
+                request_id: 14,
+                response: DaemonResponse::StorageQuota(StorageQuotaConfig::default()),
+            }),
+            IpcWireMessage::Event(DaemonEvent::AudioLevels(vec![PeerAudioLevel {
+                peer_id: peer_a.clone(),
+                rms_db: -24.5,
+                is_speaking: true,
+            }])),
+            IpcWireMessage::Event(DaemonEvent::RelayTreeUpdated(relay_tree)),
+            IpcWireMessage::Event(DaemonEvent::StreamStatsUpdated(stats)),
+            IpcWireMessage::Event(DaemonEvent::SoundboardPlayed {
+                group_id,
+                clip_id: "clip-1".into(),
+                played_by: peer_b,
+            }),
         ];
 
         for wire in &wire_messages {
