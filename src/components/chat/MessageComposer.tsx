@@ -10,7 +10,7 @@ import {
   Smile,
   X,
 } from 'lucide-react';
-import type { LinkPreview } from '../../types/ipc';
+import { MAX_MESSAGE_BYTES, type LinkPreview } from '../../types/ipc';
 import { useChatStore } from '../../store/useChatStore';
 import { daemonRequest, hasVariant, pickAttachmentFiles } from '../../lib/daemonClient';
 import { isSafeHttpUrl } from '../../lib/markdown';
@@ -20,6 +20,7 @@ import { EmotePicker, STANDARD_EMOJI_SHORTCODES } from './EmotePicker';
 import { ImageLightbox } from './ImageLightbox';
 
 const URL_REGEX = /https?:\/\/[^\s<>()]+/i;
+const CHAR_COUNTER_THRESHOLD = 13_000;
 
 type AutocompleteState =
   | null
@@ -63,6 +64,8 @@ function detectAutocomplete(value: string, caret: number): AutocompleteState {
 
 export const MessageComposer: React.FC = () => {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const sendingRef = useRef(false);
+  const [sending, setSending] = useState(false);
   const [caretPos, setCaretPos] = useState(0);
   const [acIndex, setAcIndex] = useState(0);
   const [acDismissed, setAcDismissed] = useState(false);
@@ -212,15 +215,30 @@ export const MessageComposer: React.FC = () => {
     .map((id) => members.find((m) => m.peer_id === id)?.profile.display_name ?? id.slice(0, 8))
     .join(', ');
 
+  const draftByteLength = useMemo(
+    () => (draft.length > 4_000 ? new TextEncoder().encode(draft).length : draft.length),
+    [draft],
+  );
+  const showCharCounter =
+    draft.length > CHAR_COUNTER_THRESHOLD || draftByteLength > CHAR_COUNTER_THRESHOLD;
+  const isOverLimit = draftByteLength > MAX_MESSAGE_BYTES;
+
   const submit = async () => {
-    if (!activeChannelId) return;
+    if (!activeChannelId || sendingRef.current) return;
     if (!draft.trim() && pendingAttachments.length === 0) return;
+    sendingRef.current = true;
+    setSending(true);
     const text = draft;
     const attachedPreview = preview;
     setPreview(null);
-    const res = await sendMessage(text, attachedPreview);
-    if (res.ok) {
-      setDraft('');
+    try {
+      const res = await sendMessage(text, attachedPreview);
+      if (res.ok) {
+        setDraft('');
+      }
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
     }
   };
 
@@ -563,6 +581,15 @@ export const MessageComposer: React.FC = () => {
         />
 
         <div className="chat-composer-actions">
+          {showCharCounter && (
+            <span
+              className={`chat-composer-char-count${isOverLimit ? ' is-over-limit' : ''}`}
+              data-testid="composer-char-count"
+              aria-live="polite"
+            >
+              {draftByteLength.toLocaleString()} / {MAX_MESSAGE_BYTES.toLocaleString()}
+            </span>
+          )}
           <button
             type="button"
             className={`icon-button${emoteOpen ? ' is-active' : ''}`}
@@ -577,7 +604,7 @@ export const MessageComposer: React.FC = () => {
             type="button"
             className="button button-primary chat-send-btn"
             aria-label="Send message"
-            disabled={!channel || (!draft.trim() && pendingAttachments.length === 0)}
+            disabled={!channel || sending || (!draft.trim() && pendingAttachments.length === 0)}
             onClick={() => void submit()}
           >
             <SendHorizontal size={14} />

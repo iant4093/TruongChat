@@ -60,7 +60,12 @@ impl PeerMeterHandle {
     #[inline]
     #[must_use]
     pub fn volume(&self) -> f32 {
-        f32::from_bits(self.volume_bits.load(Ordering::Relaxed))
+        let v = f32::from_bits(self.volume_bits.load(Ordering::Relaxed));
+        if v.is_finite() {
+            v.clamp(MIN_VOLUME_GAIN, MAX_VOLUME_GAIN)
+        } else {
+            1.0
+        }
     }
 
     #[inline]
@@ -133,7 +138,12 @@ impl MixerControls {
     #[inline]
     #[must_use]
     pub fn master_gain(&self) -> f32 {
-        f32::from_bits(self.master_gain_bits.load(Ordering::Relaxed))
+        let g = f32::from_bits(self.master_gain_bits.load(Ordering::Relaxed));
+        if g.is_finite() {
+            g.clamp(MIN_VOLUME_GAIN, MAX_VOLUME_GAIN)
+        } else {
+            1.0
+        }
     }
 
     #[inline]
@@ -360,9 +370,13 @@ impl AudioMixer {
                 let scratch = &mut self.duck_scratch[..chunk_len];
                 let popped = pop_samples_zero_pad(app_rx, scratch);
                 if popped > 0 {
-                    let app_gain =
-                        f32::from_bits(self.controls.app_audio_volume_bits.load(Ordering::Relaxed))
-                            * self.current_duck_gain;
+                    let raw_app =
+                        f32::from_bits(self.controls.app_audio_volume_bits.load(Ordering::Relaxed));
+                    let app_gain = (if raw_app.is_finite() {
+                        raw_app.clamp(MIN_VOLUME_GAIN, MAX_VOLUME_GAIN)
+                    } else {
+                        1.0
+                    }) * self.current_duck_gain;
                     for (d, &s) in dst.iter_mut().zip(scratch.iter()) {
                         if s.is_finite() {
                             *d += s * app_gain;
@@ -376,9 +390,14 @@ impl AudioMixer {
                 let scratch = &mut self.sb_scratch[..chunk_len];
                 let popped = pop_samples_zero_pad(sb_rx, scratch);
                 if popped > 0 {
-                    let sb_gain = f32::from_bits(
+                    let raw_sb = f32::from_bits(
                         self.controls.soundboard_volume_bits.load(Ordering::Relaxed),
                     );
+                    let sb_gain = if raw_sb.is_finite() {
+                        raw_sb.clamp(MIN_VOLUME_GAIN, MAX_VOLUME_GAIN)
+                    } else {
+                        0.8
+                    };
                     for (d, &s) in dst.iter_mut().zip(scratch.iter()) {
                         if s.is_finite() {
                             *d += s * sb_gain;

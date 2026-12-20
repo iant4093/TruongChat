@@ -33,8 +33,16 @@ pub const ABR_HEALTHY_TICKS_FOR_UPGRADE: u32 = 8;
 /// `score = upload_mbps.min(100.0) * (1.0 - loss_pct.clamp(0.0, 1.0)) - 0.5 * rtt_to_streamer_ms`
 #[must_use]
 pub fn relay_score(telemetry: &RelayTelemetry) -> f32 {
-    let upload = telemetry.upload_mbps.clamp(0.0, 100.0);
-    let loss = telemetry.loss_pct.clamp(0.0, 1.0);
+    let upload = if telemetry.upload_mbps.is_finite() {
+        telemetry.upload_mbps.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let loss = if telemetry.loss_pct.is_finite() {
+        telemetry.loss_pct.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     let rtt = telemetry.rtt_to_streamer_ms as f32;
     upload * (1.0 - loss) - 0.5 * rtt
 }
@@ -42,7 +50,9 @@ pub fn relay_score(telemetry: &RelayTelemetry) -> f32 {
 /// Returns `true` if a peer is ineligible to relay and must be pinned strictly as a leaf node.
 #[must_use]
 pub fn is_leaf_pinned(telemetry: &RelayTelemetry) -> bool {
-    telemetry.is_relayed || telemetry.upload_mbps < MIN_RELAY_UPLOAD_MBPS
+    telemetry.is_relayed
+        || !telemetry.upload_mbps.is_finite()
+        || telemetry.upload_mbps < MIN_RELAY_UPLOAD_MBPS
 }
 
 /// Action emitted when a child detects a parent stall (`> 400 ms`) or disconnect.
@@ -553,5 +563,32 @@ fn collect_descendants(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_finite_telemetry_is_sanitized_and_leaf_pinned() {
+        let nan_peer = RelayTelemetry {
+            peer_id: PeerId("peer-nan".into()),
+            upload_mbps: f32::NAN,
+            rtt_to_streamer_ms: 10,
+            loss_pct: f32::NAN,
+            is_relayed: false,
+            timestamp_ms: 0,
+        };
+        assert!(relay_score(&nan_peer).is_finite());
+        assert!(is_leaf_pinned(&nan_peer));
+
+        let inf_peer = RelayTelemetry {
+            upload_mbps: f32::INFINITY,
+            loss_pct: f32::NEG_INFINITY,
+            ..nan_peer
+        };
+        assert!(relay_score(&inf_peer).is_finite());
+        assert!(is_leaf_pinned(&inf_peer));
     }
 }

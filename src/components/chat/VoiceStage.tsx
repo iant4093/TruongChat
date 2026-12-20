@@ -13,6 +13,7 @@ import {
   MonitorOff,
   Music2,
   PhoneOff,
+  UserPlus,
   Volume2,
 } from 'lucide-react';
 import { useChatStore } from '../../store/useChatStore';
@@ -85,6 +86,7 @@ export const VoiceStage: React.FC = () => {
   const toggleDeafen = useChatStore((s) => s.toggleDeafen);
   const toggleScreenShare = useChatStore((s) => s.toggleScreenShare);
   const setScreenShareModalOpen = useChatStore((s) => s.setScreenShareModalOpen);
+  const openModal = useChatStore((s) => s.openModal);
   const joinVoice = useChatStore((s) => s.joinVoice);
   const leaveVoice = useChatStore((s) => s.leaveVoice);
 
@@ -401,9 +403,20 @@ export const VoiceStage: React.FC = () => {
                   {voiceChannel ? voiceChannel.name : 'Voice Channel'}
                 </div>
                 <div className="muted">
-                  Nobody is in here yet. Hop in and invite your friends!
+                  {isConnected
+                    ? "You're the only one here"
+                    : 'Nobody is in here yet. Hop in and invite your friends!'}
                 </div>
-                {voiceChannel && activeGroupId && !isConnected && (
+                {isConnected && activeGroupId ? (
+                  <button
+                    type="button"
+                    className="button button-primary"
+                    onClick={() => openModal({ kind: 'invite-ticket', groupId: activeGroupId })}
+                  >
+                    <UserPlus size={14} />
+                    <span>Invite Friends</span>
+                  </button>
+                ) : voiceChannel && activeGroupId ? (
                   <button
                     type="button"
                     className="button button-primary"
@@ -411,35 +424,50 @@ export const VoiceStage: React.FC = () => {
                   >
                     Join Voice
                   </button>
-                )}
+                ) : null}
               </div>
             ) : (
-              participants.map((p) => {
-                const isSpeaking = audioLevelsByPeer[p.peer_id]?.is_speaking ?? p.speaking;
-                const member = members.find((m) => m.peer_id === p.peer_id);
-                return (
-                  <div
-                    key={p.peer_id}
-                    className={`chat-call-card${isSpeaking ? ' is-speaking' : ''}`}
-                  >
-                    <Avatar
-                      name={memberName(p.peer_id)}
-                      size="lg"
-                      speaking={isSpeaking}
-                      avatarBlob={member?.profile.avatar_blob}
-                    />
-                    <div className="chat-call-card-name">{memberName(p.peer_id)}</div>
-                    <div className="chat-participant-flags">
-                      {p.screen_sharing && <span className="chat-live-badge">LIVE</span>}
-                      {p.deafened ? (
-                        <HeadphoneOff size={13} className="muted" />
-                      ) : p.muted ? (
-                        <MicOff size={13} className="muted" />
-                      ) : null}
+              <>
+                {participants.map((p) => {
+                  const isSpeaking = audioLevelsByPeer[p.peer_id]?.is_speaking ?? p.speaking;
+                  const member = members.find((m) => m.peer_id === p.peer_id);
+                  return (
+                    <div
+                      key={p.peer_id}
+                      className={`chat-call-card${isSpeaking ? ' is-speaking' : ''}`}
+                    >
+                      <Avatar
+                        name={memberName(p.peer_id)}
+                        size="lg"
+                        speaking={isSpeaking}
+                        avatarBlob={member?.profile.avatar_blob}
+                      />
+                      <div className="chat-call-card-name">{memberName(p.peer_id)}</div>
+                      <div className="chat-participant-flags">
+                        {p.screen_sharing && <span className="chat-live-badge">LIVE</span>}
+                        {p.deafened ? (
+                          <HeadphoneOff size={13} className="muted" />
+                        ) : p.muted ? (
+                          <MicOff size={13} className="muted" />
+                        ) : null}
+                      </div>
                     </div>
+                  );
+                })}
+                {isConnected && activeGroupId && participants.length === 1 && (
+                  <div className="chat-voice-alone-cta">
+                    <span className="muted">You&apos;re the only one here</span>
+                    <button
+                      type="button"
+                      className="button button-quiet"
+                      onClick={() => openModal({ kind: 'invite-ticket', groupId: activeGroupId })}
+                    >
+                      <UserPlus size={14} />
+                      <span>Invite Friends</span>
+                    </button>
                   </div>
-                );
-              })
+                )}
+              </>
             )}
           </div>
         )}

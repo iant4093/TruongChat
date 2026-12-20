@@ -97,7 +97,11 @@ impl DriftResampler {
 
     /// Applies a small relative clock-drift ratio adjustment (e.g. `1.0002` or `0.9998`).
     pub fn set_drift_ratio_relative(&mut self, factor: f64) -> Result<(), AudioEngineError> {
-        let clamped = factor.clamp(0.95, 1.05);
+        let clamped = if factor.is_finite() {
+            factor.clamp(0.95, 1.05)
+        } else {
+            1.0
+        };
         self.inner
             .set_resample_ratio_relative(clamped, true)
             .map_err(|e| AudioEngineError::Dsp(format!("failed to adjust drift ratio: {e}")))
@@ -213,7 +217,12 @@ impl SpeechBandConverter {
                 + W[2] * sample_at(0)
                 + W[3] * sample_at(1)
                 + W[4] * sample_at(2);
-            *dst = (filtered * FLOAT_TO_S16).clamp(-32_768.0, 32_767.0);
+            let scaled = filtered * FLOAT_TO_S16;
+            *dst = if scaled.is_finite() {
+                scaled.clamp(-32_768.0, 32_767.0)
+            } else {
+                0.0
+            };
         }
         self.lp_history
             .copy_from_slice(&in_48k[AUDIO_DSP_FRAME_SAMPLES_10MS - 4..]);
@@ -231,7 +240,11 @@ impl SpeechBandConverter {
         out_48k: &mut [f32; AUDIO_DSP_FRAME_SAMPLES_10MS],
     ) {
         let mut prev = self.prev_delta;
-        let clamped_hf = hf_gain.clamp(0.0, 1.0);
+        let clamped_hf = if hf_gain.is_finite() {
+            hf_gain.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         for i in 0..NS_FRAME_SIZE {
             let curr = (processed_16k[i] - orig_16k[i]) * S16_TO_FLOAT;
             let base = i * 3;
@@ -245,10 +258,25 @@ impl SpeechBandConverter {
             let hf1 = in_48k[base + 1] - orig_val;
             let hf2 = in_48k[base + 2] - orig_val;
 
-            out_48k[base] = (orig_val + hf0 * clamped_hf + d0).clamp(-1.0, 1.0);
-            out_48k[base + 1] = (orig_val + hf1 * clamped_hf + d1).clamp(-1.0, 1.0);
-            out_48k[base + 2] = (orig_val + hf2 * clamped_hf + d2).clamp(-1.0, 1.0);
-            prev = curr;
+            let s0 = orig_val + hf0 * clamped_hf + d0;
+            let s1 = orig_val + hf1 * clamped_hf + d1;
+            let s2 = orig_val + hf2 * clamped_hf + d2;
+            out_48k[base] = if s0.is_finite() {
+                s0.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            out_48k[base + 1] = if s1.is_finite() {
+                s1.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            out_48k[base + 2] = if s2.is_finite() {
+                s2.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            prev = if curr.is_finite() { curr } else { 0.0 };
         }
         self.prev_delta = prev;
     }
@@ -435,7 +463,11 @@ impl CaptureDspPipeline {
         Ok(Self {
             noise_mode,
             echo_cancellation,
-            input_gain: input_gain.clamp(0.0, 2.0),
+            input_gain: if input_gain.is_finite() {
+                input_gain.clamp(0.0, 2.0)
+            } else {
+                1.0
+            },
             resampler,
             aec: EchoCanceller::new(),
             rnnoise: DenoiseState::new(),
@@ -517,7 +549,11 @@ impl CaptureDspPipeline {
             NoiseSuppressionMode::Off => {}
             NoiseSuppressionMode::RnNoise => {
                 for (dst, &src) in self.rnnoise_in.iter_mut().zip(frame.iter()) {
-                    *dst = (src * FLOAT_TO_S16).clamp(-32_768.0, 32_767.0);
+                    *dst = if src.is_finite() {
+                        (src * FLOAT_TO_S16).clamp(-32_768.0, 32_767.0)
+                    } else {
+                        0.0
+                    };
                 }
                 vad_probability = self
                     .rnnoise

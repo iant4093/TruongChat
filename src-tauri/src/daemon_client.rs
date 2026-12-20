@@ -414,7 +414,12 @@ impl DaemonBridge {
         let mut activity = self.activity.lock();
         match response {
             DaemonResponse::Status(status) => {
-                if !status.peer_id.as_str().is_empty() {
+                if status.peer_id.as_str().is_empty() {
+                    activity.voice = None;
+                    activity.active_transfers.clear();
+                    activity.local_peer_id = None;
+                    activity.refresh_sleep_guard();
+                } else {
                     activity.local_peer_id = Some(status.peer_id.clone());
                 }
             }
@@ -433,7 +438,12 @@ impl DaemonBridge {
         let mut activity = self.activity.lock();
         match event {
             DaemonEvent::StatusChanged(status) => {
-                if !status.peer_id.as_str().is_empty() {
+                if status.peer_id.as_str().is_empty() {
+                    activity.voice = None;
+                    activity.active_transfers.clear();
+                    activity.local_peer_id = None;
+                    activity.refresh_sleep_guard();
+                } else {
                     activity.local_peer_id = Some(status.peer_id.clone());
                 }
             }

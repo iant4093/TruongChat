@@ -727,3 +727,55 @@ fn encrypted_unlock_and_memory_fts5_benchmark_2000_msgs() {
         "ENCRYPTED_2000_BENCH unlock_and_fts_rebuild_ms={unlock_ms:.2} search_ms={search_ms:.2}"
     );
 }
+
+#[test]
+fn app_vault_backward_clock_jump_caps_cooldown_at_60s() {
+    let dir = TempDirGuard::new("tc_vault_clock_skew");
+    let store = MemorySecretStore::new();
+    let kdf = VaultKdfParams::for_tests();
+    let mut vault = AppVault::open_with_kdf(dir.path(), "clock-test", kdf).expect("open vault");
+    let key = vault
+        .load_or_init_transparent(&store)
+        .expect("init transparent key");
+    vault
+        .enable_passcode("987654", 15, &store)
+        .expect("enable passcode");
+
+    // Trigger maximum 60s brute-force cooldown (9 consecutive failed attempts).
+    let base_now: u64 = 1_800_000_000_000;
+    let mut now = base_now;
+    for _ in 0..9 {
+        assert!(vault.unlock_at("000000", now).is_err());
+        now += 61_000;
+    }
+    let st_before = vault.status_at(true, now - 61_000);
+    assert_eq!(st_before.retry_after_ms, 60_000);
+
+    // Simulate system clock jumping backward by 1 full year (365 days).
+    let one_year_ms: u64 = 365 * 24 * 60 * 60 * 1_000;
+    let past_now = base_now - one_year_ms;
+
+    // Status MUST cap retry_after_ms strictly at 60s (never ~1 year).
+    let st_skewed = vault.status_at(true, past_now);
+    assert_eq!(st_skewed.retry_after_ms, 60_000);
+    assert!(st_skewed.retry_after_ms <= truongchat_state_crdt::app_lock::MAX_COOLDOWN_MS);
+
+    // Unlock attempt immediately after backward jump clamps persisted cooldown to past_now + 60s
+    // and reports <= 60 seconds (NOT ~31,536,060 seconds).
+    let err = vault
+        .unlock_at("987654", past_now)
+        .expect_err("must still enforce 60s cooldown");
+    assert!(
+        err.to_string().contains("60 seconds"),
+        "expected capped 60s message, got: {err}"
+    );
+
+    // 59s later: still waiting (1s left).
+    assert!(vault.unlock_at("987654", past_now + 59_000).is_err());
+
+    // 60s later: unlocks cleanly without waiting a year!
+    let unlocked = vault
+        .unlock_at("987654", past_now + 60_000)
+        .expect("must unlock after capped 60s cooldown");
+    assert_eq!(unlocked.as_bytes(), key.as_bytes());
+}

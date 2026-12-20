@@ -511,3 +511,166 @@ fn voice_engine_headless_end_to_end_loop() {
     receiver.stop();
     assert_eq!(sender.mode(), VoiceEngineMode::Stopped);
 }
+
+#[test]
+fn non_finite_volumes_gains_and_dsp_inputs_never_inject_nan() {
+    let bad_values = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -5.0, 99.0];
+    let peer_id = make_peer_id(0x42);
+
+    // 1. MixerControls & PeerMeterHandle sanitize direct setter calls and direct atomic corruption.
+    let controls = Arc::new(MixerControls::default());
+    let mut mixer = AudioMixer::new(Arc::clone(&controls));
+    let (mut peer_prod, peer_cons, meter) = AudioMixer::create_peer_channel(peer_id.clone(), 0);
+    mixer.attach_peer_slot(0, peer_cons, Arc::clone(&meter));
+
+    for bad in bad_values {
+        controls.set_master_gain(bad);
+        assert!(controls.master_gain().is_finite());
+        assert!((0.0..=2.0).contains(&controls.master_gain()));
+
+        controls.set_app_audio_volume(bad);
+        let app_v = f32::from_bits(
+            controls
+                .app_audio_volume_bits
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        assert!(app_v.is_finite() && (0.0..=2.0).contains(&app_v));
+
+        controls.set_soundboard_volume(bad);
+        let sb_v = f32::from_bits(
+            controls
+                .soundboard_volume_bits
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        assert!(sb_v.is_finite() && (0.0..=2.0).contains(&sb_v));
+
+        meter.set_volume(bad);
+        assert!(meter.volume().is_finite());
+        assert!((0.0..=2.0).contains(&meter.volume()));
+    }
+
+    // Even if raw NaN bits are written directly into public atomics and PCM contains NaN/Inf,
+    // AudioMixer::mix_into must stay strictly finite in [-1.0, 1.0].
+    controls
+        .master_gain_bits
+        .store(f32::NAN.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    meter.volume_bits.store(
+        f32::INFINITY.to_bits(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    for (i, s) in sine_wave(440.0, AUDIO_FRAME_SAMPLES_20MS, 2, 0.5)
+        .into_iter()
+        .enumerate()
+    {
+        let sample = match i % 7 {
+            0 => f32::NAN,
+            1 => f32::INFINITY,
+            2 => f32::NEG_INFINITY,
+            _ => s,
+        };
+        let _ = peer_prod.producer.push(sample);
+    }
+    let mut mixed = vec![0.0f32; AUDIO_FRAME_SAMPLES_20MS * 2];
+    let _ = mixer.mix_into(&mut mixed);
+    assert!(
+        mixed
+            .iter()
+            .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+    );
+
+    // 2. VoiceEngine config & peer volume reject non-finite floats.
+    let bad_cfg = VoiceConfig {
+        input_gain: f32::NAN,
+        output_gain: f32::INFINITY,
+        duck_screen_share_pct: 250,
+        ..VoiceConfig::default()
+    };
+    let mut engine = VoiceEngine::new(bad_cfg, 100, 1).expect("init with bad floats");
+    for bad in bad_values {
+        engine.set_peer_volume(&peer_id, bad);
+        let v = engine.peer_volume(&peer_id);
+        assert!(v.is_finite() && (0.0..=2.0).contains(&v));
+    }
+
+    // 3. CaptureDspPipeline & DriftResampler sanitize non-finite inputs across NS modes.
+    for mode in [
+        NoiseSuppressionMode::Off,
+        NoiseSuppressionMode::RnNoise,
+        NoiseSuppressionMode::Studio,
+    ] {
+        let mut dsp = CaptureDspPipeline::new(AUDIO_SAMPLE_RATE_HZ, mode, true, f32::NAN)
+            .expect("dsp init with NaN gain");
+        dsp.set_input_gain(f32::NEG_INFINITY);
+        let mut frame = [0.2f32; AUDIO_DSP_FRAME_SAMPLES_10MS];
+        frame[0] = f32::NAN;
+        frame[1] = f32::INFINITY;
+        frame[2] = f32::NEG_INFINITY;
+        let stats = dsp.process_10ms(&mut frame);
+        assert!(stats.rms_db.is_finite());
+        assert!(stats.vad_probability.is_finite());
+        assert!(
+            frame
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
+    }
+
+    let mut resampler = DriftResampler::new(44_100, 48_000, 1, 441).expect("resampler init");
+    resampler
+        .set_drift_ratio_relative(f64::NAN)
+        .expect("NaN drift ratio sanitized");
+
+    // 4. Soundboard clips sanitize non-finite volume and samples.
+    let mut sb = SoundboardTrack::new();
+    sb.set_master_volume(f32::NAN);
+    assert!(sb.master_volume().is_finite());
+    let clip =
+        DecodedSoundboardClip::from_mono_48k("bad", &[0.3, f32::NAN, f32::INFINITY], f32::NAN);
+    assert!(clip.volume.is_finite() && (0.0..=2.0).contains(&clip.volume));
+    sb.trigger(clip);
+    let mut sb_out = [0.0f32; 6];
+    let _ = sb.mix_local_stereo(&mut sb_out);
+    assert!(
+        sb_out
+            .iter()
+            .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+    );
+}
+
+#[test]
+fn jitter_buffer_handles_extreme_sequence_jumps_and_100pct_loss_burst() {
+    let mut jb = AdaptiveJitterBuffer::new(40);
+
+    // Seed near u16::MAX wrap boundary, then jump +32767 and -32768 (extreme sequence jumps).
+    assert!(jb.push(make_packet(65_530, 1, vec![1]), 0));
+    assert!(jb.push(make_packet(65_531, 1, vec![2]), 20));
+    assert!(jb.push(make_packet(65_532, 1, vec![3]), 40));
+    assert!(matches!(jb.pop(), JitterOutput::Packet(p) if p.sequence == 65_530));
+
+    // Extreme forward jump (>1024) triggers clean rebase instead of panicking or stalling.
+    assert!(jb.push(make_packet(32_000, 1, vec![4]), 100));
+    assert!(jb.push(make_packet(32_001, 1, vec![5]), 120));
+    assert!(matches!(jb.pop(), JitterOutput::Packet(p) if p.sequence == 32_000));
+    assert!(matches!(jb.pop(), JitterOutput::Packet(p) if p.sequence == 32_001));
+
+    // 100% loss burst for 250 consecutive frames (5 seconds): PLC only, latency capped at max.
+    for _ in 0..250 {
+        assert!(matches!(jb.pop(), JitterOutput::Plc { .. }));
+    }
+    let stats = jb.stats();
+    assert!(stats.target_latency_ms <= MAX_JITTER_TARGET_MS);
+    assert!(stats.target_latency_ms >= MIN_JITTER_TARGET_MS);
+    assert!(stats.jitter_estimate_ms.is_finite());
+    assert_eq!(stats.plc_frames, 250);
+    assert_eq!(stats.packets_lost, 250);
+
+    // Backward arrival timestamp jump (clock skew) must never underflow or corrupt jitter estimate.
+    // After rebasing with target_latency_ms grown to 120 ms (6 frames), preroll waits until filled.
+    let needed = jb.target_frames();
+    for i in 0..needed {
+        let arrival = if i % 2 == 0 { 50 } else { 0 };
+        assert!(jb.push(make_packet(10 + i as u16, 1, vec![6 + i as u8]), arrival));
+    }
+    assert!(jb.stats().jitter_estimate_ms.is_finite());
+    assert!(matches!(jb.pop(), JitterOutput::Packet(p) if p.sequence == 10));
+}

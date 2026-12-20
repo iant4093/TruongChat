@@ -597,3 +597,146 @@ async fn https_only_link_preview_rejects_http_and_blocks_private_ips() {
     shutdown_daemon(client, task).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn locked_status_and_actions_leak_zero_sensitive_metadata_and_sanitize_voice_config() {
+    use truongchat_daemon::voice_controller::sanitize_voice_config;
+    use truongchat_daemon::{DaemonBackend, LocalDaemonBackend};
+    use truongchat_protocol::{ConnectionHealth, VoiceConfig};
+
+    // 1. Voice config sanitizer rejects NaN / Inf / -Inf / out-of-range ducking.
+    let bad = sanitize_voice_config(VoiceConfig {
+        input_gain: f32::NAN,
+        output_gain: f32::INFINITY,
+        duck_screen_share_pct: 255,
+        bitrate_kbps: 9999,
+        ..VoiceConfig::default()
+    });
+    assert!(bad.input_gain.is_finite() && (0.0..=2.0).contains(&bad.input_gain));
+    assert!(bad.output_gain.is_finite() && (0.0..=2.0).contains(&bad.output_gain));
+    assert_eq!(bad.duck_screen_share_pct, 100);
+    assert!(bad.bitrate_kbps <= 512);
+
+    // 2. P2pDaemonBackend locked GetStatus & voice/group actions leak zero secrets.
+    let dir = unique_temp_dir("locked-zero-leak");
+    let secret_store: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let (endpoint, token, _shutdown_tx, task) = spawn_disk_daemon(&dir, secret_store.clone()).await;
+    let client = IpcClient::with_auth_token(endpoint, token)
+        .await
+        .expect("connect");
+
+    let real_peer_id = match client
+        .request(DaemonRequest::GetIdentity)
+        .await
+        .expect("get identity")
+    {
+        DaemonResponse::Identity(id) => id.peer_id.as_str().to_owned(),
+        other => panic!("expected Identity, got {other:?}"),
+    };
+    let secret_group_name = "SECRET_GROUP_ZERO_LEAK_R8";
+    let secret_channel_name = "secret-voice-room-r8";
+    let group_id = match client
+        .request(DaemonRequest::CreateGroup {
+            name: secret_group_name.into(),
+            description: None,
+        })
+        .await
+        .expect("create group")
+    {
+        DaemonResponse::GroupCreated(group) => group.id,
+        other => panic!("expected GroupCreated, got {other:?}"),
+    };
+    let channel_id = match client
+        .request(DaemonRequest::CreateChannel {
+            group_id: group_id.clone(),
+            name: secret_channel_name.into(),
+            kind: ChannelKind::Voice,
+            topic: None,
+        })
+        .await
+        .expect("create voice channel")
+    {
+        DaemonResponse::ChannelCreated(ch) => ch.id,
+        other => panic!("expected ChannelCreated, got {other:?}"),
+    };
+    let _ = client
+        .request(DaemonRequest::JoinVoiceChannel {
+            group_id: group_id.clone(),
+            channel_id: channel_id.clone(),
+        })
+        .await
+        .expect("join voice");
+    let _ = client
+        .request(DaemonRequest::EnablePasscode {
+            passcode: "246810".into(),
+            auto_lock_minutes: 5,
+        })
+        .await
+        .expect("enable passcode");
+    let _ = client
+        .request(DaemonRequest::LockApp)
+        .await
+        .expect("lock app");
+
+    let locked_status = match client
+        .request(DaemonRequest::GetStatus)
+        .await
+        .expect("locked status")
+    {
+        DaemonResponse::Status(s) => s,
+        other => panic!("expected Status, got {other:?}"),
+    };
+    assert!(locked_status.peer_id.as_str().is_empty());
+    assert!(locked_status.device_id.as_str().is_empty());
+    assert_eq!(locked_status.health, ConnectionHealth::Offline);
+    assert_eq!(locked_status.connected_peers, 0);
+    assert_eq!(locked_status.active_groups, 0);
+    assert!(locked_status.relay_url.is_none());
+
+    let json = serde_json::to_string(&locked_status).expect("serialize status");
+    assert!(!json.contains(&real_peer_id));
+    assert!(!json.contains(secret_group_name));
+    assert!(!json.contains(secret_channel_name));
+    assert!(!json.contains("loopback_ws_token"));
+    assert!(!json.contains("unread"));
+
+    for req in [
+        DaemonRequest::LeaveVoiceChannel,
+        DaemonRequest::SetVoiceState {
+            muted: true,
+            deafened: false,
+        },
+        DaemonRequest::StopScreenShare,
+        DaemonRequest::ListGroups,
+        DaemonRequest::GetIdentity,
+    ] {
+        let resp = client.request(req).await.expect("locked request");
+        assert!(
+            matches!(&resp, DaemonResponse::Error { code, .. } if code == "app_locked"),
+            "expected app_locked, got {resp:?}"
+        );
+    }
+
+    shutdown_daemon(client, task).await;
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 3. LocalDaemonBackend clears busy_reason (voice/transfers) and returns sanitized status on lock.
+    let local_dir = unique_temp_dir("local-locked-zero-leak");
+    let (evt_tx, _evt_rx) = tokio::sync::broadcast::channel(16);
+    let (shut_tx, _shut_rx) = watch::channel(false);
+    let local = LocalDaemonBackend::new(local_dir.clone(), evt_tx, shut_tx);
+    let _ = local
+        .handle_request(DaemonRequest::EnablePasscode {
+            passcode: "135791".into(),
+            auto_lock_minutes: 5,
+        })
+        .await;
+    let _ = local.handle_request(DaemonRequest::LockApp).await;
+    let st = local.status();
+    assert!(st.peer_id.as_str().is_empty());
+    assert!(st.device_id.as_str().is_empty());
+    assert_eq!(st.active_groups, 0);
+    assert_eq!(st.health, ConnectionHealth::Offline);
+    assert!(local.busy_reason().is_none());
+    let _ = std::fs::remove_dir_all(&local_dir);
+}

@@ -17,6 +17,15 @@ pub struct DecodedSoundboardClip {
     pub volume: f32,
 }
 
+#[inline]
+fn sanitize_clip_volume(volume: f32) -> f32 {
+    if volume.is_finite() {
+        volume.clamp(0.0, 2.0)
+    } else {
+        1.0
+    }
+}
+
 impl DecodedSoundboardClip {
     /// Creates a clip from mono 48 kHz PCM samples (upmixed to interleaved stereo).
     #[must_use]
@@ -30,7 +39,7 @@ impl DecodedSoundboardClip {
         Self {
             id: id.into(),
             pcm_stereo_48k: stereo,
-            volume: volume.clamp(0.0, 2.0),
+            volume: sanitize_clip_volume(volume),
         }
     }
 
@@ -43,7 +52,7 @@ impl DecodedSoundboardClip {
                 .iter()
                 .map(|&s| if s.is_finite() { s } else { 0.0 })
                 .collect(),
-            volume: volume.clamp(0.0, 2.0),
+            volume: sanitize_clip_volume(volume),
         }
     }
 
@@ -76,13 +85,14 @@ impl DecodedSoundboardClip {
             let kept = trim.keep(&pkt, &block[..n * channels]);
             if channels == 1 {
                 for &s in kept {
-                    pcm_stereo.push(s);
-                    pcm_stereo.push(s);
+                    let clean = if s.is_finite() { s } else { 0.0 };
+                    pcm_stereo.push(clean);
+                    pcm_stereo.push(clean);
                 }
             } else {
                 for frame in kept.chunks_exact(channels) {
-                    pcm_stereo.push(frame[0]);
-                    pcm_stereo.push(frame[1]);
+                    pcm_stereo.push(if frame[0].is_finite() { frame[0] } else { 0.0 });
+                    pcm_stereo.push(if frame[1].is_finite() { frame[1] } else { 0.0 });
                 }
             }
         }
@@ -90,7 +100,7 @@ impl DecodedSoundboardClip {
         Ok(Self {
             id: id.into(),
             pcm_stereo_48k: pcm_stereo,
-            volume: volume.clamp(0.0, 2.0),
+            volume: sanitize_clip_volume(volume),
         })
     }
 

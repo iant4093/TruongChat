@@ -67,6 +67,73 @@ struct LiveIoHandles {
     capture_accum: Vec<f32>,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_device_change<T, F, G>(
+    ctx: &mut T,
+    live_slot: &mut Option<LiveIoHandles>,
+    live_wanted: bool,
+    live_flag: &AtomicBool,
+    dev_sink: &Option<tokio_mpsc::UnboundedSender<Vec<AudioDeviceInfo>>>,
+    devices: Vec<AudioDeviceInfo>,
+    restart_fn: F,
+    fallback_headless: G,
+) where
+    F: FnOnce(&mut T, Producer<f32>, Consumer<f32>, Arc<AtomicBool>) -> Result<(), String>,
+    G: FnOnce(&mut T),
+{
+    let was_live = live_slot.is_some();
+    let should_attempt_live = was_live || (live_wanted && !devices.is_empty());
+    if should_attempt_live {
+        let (cap_tx, cap_rx) = RingBuffer::<f32>::new(LIVE_RING_CAPACITY);
+        let (pb_tx, pb_rx) = RingBuffer::<f32>::new(LIVE_RING_CAPACITY);
+        let xrun = Arc::new(AtomicBool::new(false));
+        let xrun_clone = Arc::clone(&xrun);
+        let restart_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            restart_fn(ctx, cap_tx, pb_rx, xrun_clone)
+        }));
+        match restart_res {
+            Ok(Ok(())) => {
+                live_flag.store(true, Ordering::Relaxed);
+                *live_slot = Some(LiveIoHandles {
+                    capture_rx: cap_rx,
+                    playback_tx: pb_tx,
+                    _xrun_flag: xrun,
+                    capture_accum: Vec::with_capacity(AUDIO_FRAME_SAMPLES_20MS * 2),
+                });
+                if was_live {
+                    tracing::info!(
+                        devices = devices.len(),
+                        "restarted live audio I/O after OS device change"
+                    );
+                } else {
+                    tracing::info!(
+                        devices = devices.len(),
+                        "recovered live audio I/O after OS device re-plug"
+                    );
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to restart live audio I/O on device change; falling back to headless mode"
+                );
+                *live_slot = None;
+                live_flag.store(false, Ordering::Relaxed);
+                fallback_headless(ctx);
+            }
+            Err(_) => {
+                tracing::warn!("live audio I/O hot-swap panicked; falling back to headless mode");
+                *live_slot = None;
+                live_flag.store(false, Ordering::Relaxed);
+                fallback_headless(ctx);
+            }
+        }
+    }
+    if let Some(tx) = dev_sink {
+        let _ = tx.send(devices);
+    }
+}
+
 /// Thread-safe handle to a real [`VoiceEngine`] instance running on a dedicated worker thread.
 pub struct VoiceController {
     cmd_tx: Sender<VoiceCmd>,
@@ -107,6 +174,7 @@ impl VoiceController {
                 let _ = ptt_tx.send(engine.ptt_controller());
 
                 let mut session_active = false;
+                let mut live_audio_wanted = false;
                 let mut live_io: Option<LiveIoHandles> = None;
                 let mut watcher_rx: Option<tokio_mpsc::Receiver<Vec<AudioDeviceInfo>>> = None;
                 let mut outbound_sink: Option<tokio_mpsc::UnboundedSender<VoiceDatagramPacket>> =
@@ -132,57 +200,23 @@ impl VoiceController {
                 let handle_device_change =
                     |eng: &mut VoiceEngine,
                      live_slot: &mut Option<LiveIoHandles>,
+                     live_wanted: bool,
                      live_flag: &AtomicBool,
                      dev_sink: &Option<tokio_mpsc::UnboundedSender<Vec<AudioDeviceInfo>>>,
                      devices: Vec<AudioDeviceInfo>| {
-                        if live_slot.is_some() {
-                            let (cap_tx, cap_rx) = RingBuffer::<f32>::new(LIVE_RING_CAPACITY);
-                            let (pb_tx, pb_rx) = RingBuffer::<f32>::new(LIVE_RING_CAPACITY);
-                            let xrun = Arc::new(AtomicBool::new(false));
-                            let xrun_clone = Arc::clone(&xrun);
-                            let restart_res = std::panic::catch_unwind(
-                                std::panic::AssertUnwindSafe(|| {
-                                    eng.restart_audio_io(cap_tx, pb_rx, xrun_clone)
-                                }),
-                            );
-                            match restart_res {
-                                Ok(Ok(())) => {
-                                    live_flag.store(true, Ordering::Relaxed);
-                                    *live_slot = Some(LiveIoHandles {
-                                        capture_rx: cap_rx,
-                                        playback_tx: pb_tx,
-                                        _xrun_flag: xrun,
-                                        capture_accum: Vec::with_capacity(
-                                            AUDIO_FRAME_SAMPLES_20MS * 2,
-                                        ),
-                                    });
-                                    tracing::info!(
-                                        devices = devices.len(),
-                                        "restarted live audio I/O after OS device change"
-                                    );
-                                }
-                                Ok(Err(err)) => {
-                                    tracing::warn!(
-                                        error = %err,
-                                        "failed to restart live audio I/O on device change; falling back to headless mode"
-                                    );
-                                    *live_slot = None;
-                                    live_flag.store(false, Ordering::Relaxed);
-                                    eng.start_headless();
-                                }
-                                Err(_) => {
-                                    tracing::warn!(
-                                        "live audio I/O hot-swap panicked; falling back to headless mode"
-                                    );
-                                    *live_slot = None;
-                                    live_flag.store(false, Ordering::Relaxed);
-                                    eng.start_headless();
-                                }
-                            }
-                        }
-                        if let Some(tx) = dev_sink {
-                            let _ = tx.send(devices);
-                        }
+                        apply_device_change(
+                            eng,
+                            live_slot,
+                            live_wanted,
+                            live_flag,
+                            dev_sink,
+                            devices,
+                            |e, cap_tx, pb_rx, xrun| {
+                                e.restart_audio_io(cap_tx, pb_rx, xrun)
+                                    .map_err(|err| err.to_string())
+                            },
+                            |e| e.start_headless(),
+                        );
                     };
 
                 loop {
@@ -208,6 +242,7 @@ impl VoiceController {
                                 engine.set_epoch_id(epoch_id);
                                 live_io = None;
                                 watcher_rx = None;
+                                live_audio_wanted = live_audio;
                                 worker_live.store(false, Ordering::Relaxed);
                                 if live_audio {
                                     let (cap_tx, cap_rx) =
@@ -258,6 +293,7 @@ impl VoiceController {
                                 engine.stop();
                                 live_io = None;
                                 watcher_rx = None;
+                                live_audio_wanted = false;
                                 worker_live.store(false, Ordering::Relaxed);
                                 session_active = false;
                             }
@@ -307,6 +343,7 @@ impl VoiceController {
                                     handle_device_change(
                                         &mut engine,
                                         &mut live_io,
+                                        live_audio_wanted,
                                         &worker_live,
                                         &device_change_sink,
                                         devices,
@@ -350,6 +387,7 @@ impl VoiceController {
                                 handle_device_change(
                                     &mut engine,
                                     &mut live_io,
+                                    live_audio_wanted,
                                     &worker_live,
                                     &device_change_sink,
                                     devices,
@@ -707,5 +745,105 @@ mod tests {
         assert!(vc.outbound_datagram_count() >= 1);
 
         vc.shutdown();
+    }
+
+    #[test]
+    fn headless_fallback_recovers_live_audio_when_device_replugged() {
+        let mut live_slot: Option<LiveIoHandles> = {
+            let (_cap_tx, cap_rx) = RingBuffer::<f32>::new(LIVE_RING_CAPACITY);
+            let (pb_tx, _pb_rx) = RingBuffer::<f32>::new(LIVE_RING_CAPACITY);
+            Some(LiveIoHandles {
+                capture_rx: cap_rx,
+                playback_tx: pb_tx,
+                _xrun_flag: Arc::new(AtomicBool::new(false)),
+                capture_accum: Vec::new(),
+            })
+        };
+        let live_flag = AtomicBool::new(true);
+        let (dev_tx, mut dev_rx) = tokio_mpsc::unbounded_channel();
+        let dev_sink = Some(dev_tx);
+
+        // 1. User unplugs their only headset -> restart fails -> drops to headless mode.
+        let mut fallback_called = false;
+        apply_device_change(
+            &mut fallback_called,
+            &mut live_slot,
+            true,
+            &live_flag,
+            &dev_sink,
+            Vec::new(),
+            |_, _, _, _| Err("no input device available".to_owned()),
+            |called| *called = true,
+        );
+        assert!(fallback_called);
+        assert!(live_slot.is_none());
+        assert!(!live_flag.load(Ordering::Relaxed));
+        assert_eq!(dev_rx.blocking_recv().expect("empty device list"), vec![]);
+
+        // 2. While headless with no devices, do not attempt unnecessary restart.
+        let mut restart_called = false;
+        apply_device_change(
+            &mut restart_called,
+            &mut live_slot,
+            true,
+            &live_flag,
+            &dev_sink,
+            Vec::new(),
+            |called, _, _, _| {
+                *called = true;
+                Ok(())
+            },
+            |_| {},
+        );
+        assert!(!restart_called);
+        assert!(live_slot.is_none());
+        assert!(!live_flag.load(Ordering::Relaxed));
+        let _ = dev_rx.blocking_recv().expect("empty device list");
+
+        // 3. Explicit headless-only sessions (live_wanted = false) must never open OS audio.
+        let replugged = vec![AudioDeviceInfo {
+            id: "usb-mic-replugged".into(),
+            name: "USB Headset".into(),
+            is_input: true,
+            is_default: true,
+            is_bluetooth_hfp: false,
+            sample_rate_hz: 48_000,
+            channels: 1,
+        }];
+        apply_device_change(
+            &mut restart_called,
+            &mut live_slot,
+            false,
+            &live_flag,
+            &dev_sink,
+            replugged.clone(),
+            |called, _, _, _| {
+                *called = true;
+                Ok(())
+            },
+            |_| {},
+        );
+        assert!(!restart_called);
+        assert!(live_slot.is_none());
+        assert_eq!(dev_rx.blocking_recv().expect("device list"), replugged);
+
+        // 4. User re-plugs headset during live call -> automatically recovers live OS audio!
+        apply_device_change(
+            &mut restart_called,
+            &mut live_slot,
+            true,
+            &live_flag,
+            &dev_sink,
+            replugged.clone(),
+            |called, _, _, _| {
+                *called = true;
+                Ok(())
+            },
+            |_| panic!("must not fall back when restart succeeds"),
+        );
+        assert!(restart_called);
+        assert!(live_slot.is_some());
+        assert!(live_flag.load(Ordering::Relaxed));
+        assert_eq!(dev_rx.blocking_recv().expect("device list"), replugged);
     }
 }

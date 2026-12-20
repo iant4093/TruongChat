@@ -318,6 +318,9 @@ fn pull_stereo_to_device_rt<T>(
             }
         };
 
+        let left = if left.is_finite() { left } else { 0.0 };
+        let right = if right.is_finite() { right } else { 0.0 };
+
         if channels == 1 {
             data[i] = T::from_sample((0.5 * (left + right)).clamp(-1.0, 1.0));
         } else {

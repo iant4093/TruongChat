@@ -1660,7 +1660,11 @@ impl LocalDaemonBackend {
                 }
                 self.video.stop_share();
                 self.video.clear_media_security();
-                self.state.write().voice = None;
+                {
+                    let mut state = self.state.write();
+                    state.voice = None;
+                    state.active_transfers = 0;
+                }
                 self.locked.store(true, Ordering::Relaxed);
                 let _ = self.events.send(DaemonEvent::AppLocked);
                 DaemonResponse::LockStatus(self.current_lock_status())
@@ -1870,7 +1874,11 @@ impl DaemonBackend for LocalDaemonBackend {
             if unix_now_ms().saturating_sub(last) >= timeout_ms {
                 self.video.stop_share();
                 self.video.clear_media_security();
-                self.state.write().voice = None;
+                {
+                    let mut state = self.state.write();
+                    state.voice = None;
+                    state.active_transfers = 0;
+                }
                 self.locked.store(true, Ordering::Relaxed);
                 let _ = self.events.send(DaemonEvent::AppLocked);
             }

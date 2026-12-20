@@ -112,6 +112,7 @@ const MUTED_CHANNELS_STORAGE_KEY = 'truongchat.mutedChannels.v1';
 const DRAFT_PERSIST_DEBOUNCE_MS = 250;
 const MAX_STORED_DRAFTS = 50;
 const MAX_DRAFT_CHARS = 8_000;
+const MAX_IN_MEMORY_DRAFT_CHARS = 64_000;
 const MAX_TOTAL_DRAFT_CHARS = 64_000;
 
 let draftPersistTimerId: ReturnType<typeof setTimeout> | null = null;
@@ -1657,7 +1658,10 @@ export const useChatStore = create<ChatStore>((set, get) => ({
 
   setChannelDraft: (channelId, draft) =>
     set((s) => {
-      const bounded = draft.length > MAX_DRAFT_CHARS ? draft.slice(0, MAX_DRAFT_CHARS) : draft;
+      const bounded =
+        draft.length > MAX_IN_MEMORY_DRAFT_CHARS
+          ? draft.slice(0, MAX_IN_MEMORY_DRAFT_CHARS)
+          : draft;
       const prev = s.draftByChannel[channelId] ?? '';
       if (prev === bounded) return s;
       const next = { ...s.draftByChannel };

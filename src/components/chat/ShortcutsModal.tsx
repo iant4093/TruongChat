@@ -14,6 +14,8 @@ const SHORTCUTS: ReadonlyArray<ShortcutEntry> = [
   { keys: [MOD, '/'], label: 'Keyboard shortcuts' },
   { keys: [MOD, 'K'], label: 'Quick Switcher' },
   { keys: [MOD, 'F'], label: 'Search messages' },
+  { keys: [isMac ? '⌥' : 'Alt', '↑ / ↓'], label: 'Previous / next text channel' },
+  { keys: [isMac ? '⌥' : 'Alt', 'Shift', '↑ / ↓'], label: 'Previous / next unread channel' },
   { keys: [MOD, ','], label: 'Open Settings' },
   { keys: ['↑'], label: 'Edit last message' },
   { keys: ['Shift', 'Esc'], label: 'Mark group as read' },

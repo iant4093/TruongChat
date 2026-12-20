@@ -302,6 +302,9 @@ impl VaultKdfParams {
     }
 }
 
+/// Maximum brute-force cooldown duration (60 seconds). Also caps backward clock-skew lockouts.
+pub const MAX_COOLDOWN_MS: u64 = 60_000;
+
 /// Progressive brute-force cooldown after consecutive failed passcode attempts.
 ///
 /// - 0..=2 failures: `0 ms`
@@ -315,7 +318,7 @@ pub const fn brute_force_cooldown_ms(failed_attempts: u32) -> u64 {
         6 => 8_000,
         7 => 15_000,
         8 => 30_000,
-        _ => 60_000,
+        _ => MAX_COOLDOWN_MS,
     }
 }
 
@@ -430,7 +433,7 @@ impl AppVault {
         let retry_after_ms = self
             .file
             .cooldown_until_ms
-            .map(|until| until.saturating_sub(now))
+            .map(|until| until.saturating_sub(now).min(MAX_COOLDOWN_MS))
             .unwrap_or(0);
         AppLockStatus {
             enabled: self.file.passcode_enabled,
@@ -545,6 +548,7 @@ impl AppVault {
                 "Passcode lock is not enabled.".into(),
             ));
         }
+        self.clamp_backward_clock_cooldown(now)?;
         self.check_cooldown(now)?;
 
         let wrapped =
@@ -601,6 +605,7 @@ impl AppVault {
                 "Passcode lock is not enabled.".into(),
             ));
         }
+        self.clamp_backward_clock_cooldown(now)?;
         self.check_cooldown(now)?;
         validate_passcode(new_passcode)?;
 
@@ -651,11 +656,22 @@ impl AppVault {
         self.persist()
     }
 
+    fn clamp_backward_clock_cooldown(&mut self, now: u64) -> Result<(), StateCrdtError> {
+        if let Some(until) = self.file.cooldown_until_ms {
+            let max_until = now.saturating_add(MAX_COOLDOWN_MS);
+            if until > max_until {
+                self.file.cooldown_until_ms = Some(max_until);
+                self.persist()?;
+            }
+        }
+        Ok(())
+    }
+
     fn check_cooldown(&self, now: u64) -> Result<(), StateCrdtError> {
         if let Some(until) = self.file.cooldown_until_ms
             && now < until
         {
-            let remaining_ms = until - now;
+            let remaining_ms = until.saturating_sub(now).min(MAX_COOLDOWN_MS);
             let secs = remaining_ms.div_ceil(1_000);
             return Err(StateCrdtError::Unauthorized(format!(
                 "Too many failed attempts. Try again in {secs} seconds."

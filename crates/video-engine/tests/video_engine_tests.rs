@@ -273,3 +273,94 @@ fn dual_rung_encoder_roundtrips_tcv1_loopback_packets_and_pli() {
 fn enumerate_capture_sources_does_not_panic() {
     let _sources = enumerate_capture_sources();
 }
+
+#[test]
+fn tonemap_sanitizes_nan_inf_negative_and_extreme_hdr_pixels() {
+    let width = 4usize;
+    let height = 2usize;
+    // 8 HDR RGBA pixels exercising NaN, +Inf, -Inf, negative scRGB, zero, and huge finite values.
+    let pixels: Vec<f32> = vec![
+        f32::NAN,
+        f32::NAN,
+        f32::NAN,
+        1.0,
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::INFINITY,
+        1.0,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+        1.0,
+        -5.0,
+        -0.25,
+        -100.0,
+        1.0,
+        1e30,
+        1e30,
+        1e30,
+        1.0,
+        f32::NAN,
+        f32::INFINITY,
+        -2.0,
+        f32::NAN,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        10.0,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        1.0,
+    ];
+
+    for params in [
+        TonemapParams::default(),
+        TonemapParams {
+            sdr_white_nits: f32::NAN,
+            exposure: f32::NAN,
+            apply_bt709_oetf: true,
+        },
+        TonemapParams {
+            sdr_white_nits: 0.0,
+            exposure: f32::INFINITY,
+            apply_bt709_oetf: false,
+        },
+        TonemapParams {
+            sdr_white_nits: -200.0,
+            exposure: f32::NEG_INFINITY,
+            apply_bt709_oetf: true,
+        },
+    ] {
+        let nv12 = tonemap_hdr_rgba_to_nv12(&pixels, width, height, &params)
+            .expect("non-finite HDR pixels must sanitize cleanly");
+        assert_eq!(nv12.len(), width * height * 3 / 2);
+        let (y_plane, uv_plane) = nv12.split_at(width * height);
+        for &y in y_plane {
+            assert!((16..=235).contains(&y), "Y sample out of [16, 235]: {y}");
+        }
+        for &uv in uv_plane {
+            assert!((16..=240).contains(&uv), "UV sample out of [16, 240]: {uv}");
+        }
+    }
+
+    // Verify specific ACES edge outputs stay finite and ordered.
+    assert_eq!(aces_filmic_channel(f32::NAN), 0.0);
+    assert_eq!(aces_filmic_channel(f32::NEG_INFINITY), 0.0);
+    assert_eq!(aces_filmic_channel(-10.0), 0.0);
+    assert_eq!(aces_filmic_channel(f32::INFINITY), 1.0);
+    assert_eq!(aces_filmic_channel(1e30), 1.0);
+}
+
+#[test]
+fn frame_pacer_clamps_zero_target_fps_safely() {
+    let mut pacer = FramePacer::new(0);
+    assert!(pacer.target_fps() >= 1);
+    assert_eq!(pacer.target_fps(), 15);
+    assert_eq!(pacer.frame_interval_us(), 1_000_000 / 15);
+
+    pacer.submit_source_frame(0, 640, 480, vec![0x11; 4]);
+    let f0 = pacer.tick(0).expect("first frame emitted without panic");
+    assert_eq!(f0.frame_index, 0);
+    assert!(!f0.is_repeat);
+}

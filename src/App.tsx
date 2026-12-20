@@ -291,6 +291,8 @@ export const App: React.FC = () => {
   // - Cmd/Ctrl + Shift + L : Lock App (when passcode lock is enabled)
   // - Cmd/Ctrl + Shift + M : Toggle Mute
   // - Cmd/Ctrl + Shift + D : Toggle Deafen
+  // - Alt + ArrowUp / ArrowDown : Step between text channels in active group
+  // - Alt + Shift + ArrowUp / ArrowDown : Jump to previous / next unread unmuted text channel
   // - Shift + Escape (when no modal/input focused): mark all channels in active group as read
   // - Escape (when no modal/popover owns it): clear unread / NEW divider on active channel
   useEffect(() => {
@@ -360,6 +362,78 @@ export const App: React.FC = () => {
       if (mod && e.shiftKey && !e.altKey && key === 'd') {
         e.preventDefault();
         void st.toggleDeafen();
+        return;
+      }
+
+      if (
+        e.altKey &&
+        !mod &&
+        !e.defaultPrevented &&
+        (e.key === 'ArrowUp' || e.key === 'ArrowDown')
+      ) {
+        const isInputOrPopover = (el: EventTarget | null): boolean => {
+          if (!(el instanceof HTMLElement)) return false;
+          const tag = el.tagName;
+          if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable) {
+            return true;
+          }
+          return Boolean(
+            el.closest(
+              '[role="menu"], [role="menuitem"], [role="listbox"], [role="option"], [role="combobox"], [aria-expanded="true"]',
+            ),
+          );
+        };
+        const hasModal =
+          st.activeModal !== null ||
+          st.quickSwitcherOpen ||
+          st.shortcutsModalOpen ||
+          st.screenShareModalOpen ||
+          st.safetyNumberPeerId !== null ||
+          useAppStore.getState().page === 'settings' ||
+          Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'));
+        if (!isInputOrPopover(e.target) && !isInputOrPopover(document.activeElement) && !hasModal) {
+          const textChannels = st.activeGroupId
+            ? (st.channelsByGroup[st.activeGroupId] ?? []).filter((c) => c.kind === 'Text')
+            : [];
+          const dir = e.key === 'ArrowDown' ? 1 : -1;
+          if (e.shiftKey) {
+            const len = textChannels.length;
+            if (len > 0) {
+              const curIdx = textChannels.findIndex((c) => c.id === st.activeChannelId);
+              const startIdx =
+                curIdx < 0 ? (dir === 1 ? 0 : len - 1) : (curIdx + dir + len) % len;
+              let target: (typeof textChannels)[number] | undefined;
+              for (let i = 0; i < len; i += 1) {
+                const idx = (((startIdx + i * dir) % len) + len) % len;
+                const candidate = textChannels[idx];
+                if (
+                  candidate.id !== st.activeChannelId &&
+                  !st.mutedChannelIds[candidate.id] &&
+                  (st.unreadByChannel[candidate.id] ?? 0) > 0
+                ) {
+                  target = candidate;
+                  break;
+                }
+              }
+              if (target) {
+                e.preventDefault();
+                void st.selectChannel(target.id);
+              }
+            }
+          } else if (textChannels.length > 1) {
+            e.preventDefault();
+            const curIdx = textChannels.findIndex((c) => c.id === st.activeChannelId);
+            const nextIdx =
+              dir === 1
+                ? curIdx < 0
+                  ? 0
+                  : (curIdx + 1) % textChannels.length
+                : curIdx < 0
+                  ? textChannels.length - 1
+                  : (curIdx - 1 + textChannels.length) % textChannels.length;
+            void st.selectChannel(textChannels[nextIdx].id);
+          }
+        }
         return;
       }
 

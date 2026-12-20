@@ -161,15 +161,23 @@ impl TonemapParams {
     /// Returns the Windows scRGB white-level scaling factor (`sdr_white_nits / 80.0`).
     #[must_use]
     pub fn sdr_white_scale(&self) -> f32 {
-        (self.sdr_white_nits / SCRGB_UNIT_NITS).max(0.001)
+        let nits = if self.sdr_white_nits.is_finite() && self.sdr_white_nits > 0.0 {
+            self.sdr_white_nits
+        } else {
+            DEFAULT_SDR_WHITE_NITS
+        };
+        (nits / SCRGB_UNIT_NITS).max(0.001)
     }
 }
 
 /// Narkowicz ACES filmic tone-mapping operator clamped to `[0.0, 1.0]`.
 #[must_use]
 pub fn aces_filmic_channel(x: f32) -> f32 {
-    if !x.is_finite() || x <= 0.0 {
+    if x.is_nan() || x <= 0.0 {
         return 0.0;
+    }
+    if x.is_infinite() {
+        return 1.0;
     }
     const A: f32 = 2.51;
     const B: f32 = 0.03;
@@ -178,12 +186,23 @@ pub fn aces_filmic_channel(x: f32) -> f32 {
     const E: f32 = 0.14;
     let num = x * (A * x + B);
     let den = x * (C * x + D) + E;
-    (num / den).clamp(0.0, 1.0)
+    let mapped = num / den;
+    if !mapped.is_finite() {
+        return 1.0;
+    }
+    mapped.clamp(0.0, 1.0)
 }
 
 /// ITU-R BT.709 opto-electronic transfer function (linear -> non-linear `[0.0, 1.0]`).
 #[must_use]
 pub fn linear_to_bt709_oetf(linear: f32) -> f32 {
+    if !linear.is_finite() {
+        return if linear.is_infinite() && linear.is_sign_positive() {
+            1.0
+        } else {
+            0.0
+        };
+    }
     let c = linear.clamp(0.0, 1.0);
     if c < 0.018 {
         4.5 * c
@@ -195,11 +214,25 @@ pub fn linear_to_bt709_oetf(linear: f32) -> f32 {
 /// Tone-maps a single linear scRGB HDR pixel into `[0.0, 1.0]` SDR RGB.
 #[must_use]
 pub fn tonemap_hdr_pixel_to_rgb(r: f32, g: f32, b: f32, params: &TonemapParams) -> [f32; 3] {
-    let inv_white = params.exposure.max(0.0) / params.sdr_white_scale();
+    let exposure = if params.exposure.is_finite() {
+        params.exposure.max(0.0)
+    } else {
+        1.0
+    };
+    let inv_white = exposure / params.sdr_white_scale();
+    let scale_channel = |ch: f32| -> f32 {
+        if ch.is_nan() || ch <= 0.0 {
+            0.0
+        } else if ch.is_infinite() {
+            f32::INFINITY
+        } else {
+            ch * inv_white
+        }
+    };
     let mut rgb = [
-        aces_filmic_channel(r * inv_white),
-        aces_filmic_channel(g * inv_white),
-        aces_filmic_channel(b * inv_white),
+        aces_filmic_channel(scale_channel(r)),
+        aces_filmic_channel(scale_channel(g)),
+        aces_filmic_channel(scale_channel(b)),
     ];
     if params.apply_bt709_oetf {
         rgb = [

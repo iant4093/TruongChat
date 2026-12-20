@@ -11,6 +11,7 @@ export const LockScreen: React.FC = () => {
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const inputRef = useRef<HTMLInputElement>(null);
+  const submittingRef = useRef(false);
   const lockStatus = useChatStore((s) => s.lockStatus);
   const unlockApp = useChatStore((s) => s.unlockApp);
 
@@ -42,28 +43,32 @@ export const LockScreen: React.FC = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (submitting || isCoolingDown) return;
-    if (!passcode) {
+    if (submittingRef.current || submitting || isCoolingDown) return;
+    if (!passcode.trim()) {
       setError('Enter your passcode to unlock.');
       inputRef.current?.focus();
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
     setError(null);
-    const res = await unlockApp(passcode);
-    setSubmitting(false);
+    try {
+      const res = await unlockApp(passcode);
+      if (res.ok) {
+        setPasscode('');
+        setShowPasscode(false);
+        setError(null);
+        return;
+      }
 
-    if (res.ok) {
+      setError(res.error ?? 'Incorrect passcode.');
       setPasscode('');
-      setShowPasscode(false);
-      setError(null);
-      return;
+      inputRef.current?.focus();
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
     }
-
-    setError(res.error ?? 'Incorrect passcode.');
-    setPasscode('');
-    inputRef.current?.focus();
   };
 
   return (
@@ -130,7 +135,7 @@ export const LockScreen: React.FC = () => {
           <button
             type="submit"
             className="button button-primary chat-lock-submit"
-            disabled={submitting || isCoolingDown || passcode.length === 0}
+            disabled={submitting || isCoolingDown || passcode.trim().length === 0}
           >
             {submitting ? 'Unlocking…' : 'Unlock'}
           </button>

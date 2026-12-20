@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ArrowRight, Check, MessageSquarePlus, UserPlus } from 'lucide-react';
 import { INVITE_TICKET_PREFIX } from '../../types/ipc';
 import { extractInviteTicket } from '../../lib/inviteUtils';
@@ -24,6 +24,10 @@ export const WelcomeView: React.FC = () => {
   const [joining, setJoining] = useState(false);
   const [joinError, setJoinError] = useState<string | null>(null);
 
+  const creatingRef = useRef(false);
+  const joiningRef = useRef(false);
+  const savingNameRef = useRef(false);
+
   useEffect(() => {
     if (currentName && !displayName) {
       setDisplayName(currentName);
@@ -31,40 +35,53 @@ export const WelcomeView: React.FC = () => {
   }, [currentName, displayName]);
 
   const handleSaveName = async () => {
+    if (savingNameRef.current || savingName) return;
     const trimmed = displayName.trim();
     if (!trimmed || trimmed === currentName) return;
+    savingNameRef.current = true;
     setSavingName(true);
-    const res = await updateProfile({ display_name: trimmed });
-    setSavingName(false);
-    if (!res.ok) {
-      toast.error(res.error ?? 'Could not save your name.');
-      return;
+    try {
+      const res = await updateProfile({ display_name: trimmed });
+      if (!res.ok) {
+        toast.error(res.error ?? 'Could not save your name.');
+        return;
+      }
+      setNameSaved(true);
+      window.setTimeout(() => setNameSaved(false), 2000);
+    } finally {
+      savingNameRef.current = false;
+      setSavingName(false);
     }
-    setNameSaved(true);
-    window.setTimeout(() => setNameSaved(false), 2000);
   };
 
   const handleCreateGroup = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (creatingRef.current || creating) return;
     const trimmed = groupName.trim();
     if (!trimmed) {
       setCreateError('Give your group a name to get started.');
       return;
     }
+    creatingRef.current = true;
     setCreateError(null);
     setCreating(true);
-    const res = await createGroup(trimmed, null);
-    setCreating(false);
-    if (!res.ok) {
-      setCreateError(res.error ?? 'Could not create group. Please try again.');
-      return;
+    try {
+      const res = await createGroup(trimmed, null);
+      if (!res.ok) {
+        setCreateError(res.error ?? 'Could not create group. Please try again.');
+        return;
+      }
+      setGroupName('');
+      toast.success(`Created ${trimmed}! Invite your friends anytime.`);
+    } finally {
+      creatingRef.current = false;
+      setCreating(false);
     }
-    setGroupName('');
-    toast.success(`Created ${trimmed}! Invite your friends anytime.`);
   };
 
   const handleJoinGroup = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (joiningRef.current || joining) return;
     const raw = inviteCode.trim();
     if (!raw) {
       setJoinError('Paste an invite code from your friend.');
@@ -78,16 +95,21 @@ export const WelcomeView: React.FC = () => {
     if (extracted !== inviteCode) {
       setInviteCode(extracted);
     }
+    joiningRef.current = true;
     setJoinError(null);
     setJoining(true);
-    const res = await joinGroupByTicket(extracted);
-    setJoining(false);
-    if (!res.ok) {
-      setJoinError(res.error ?? 'That invite code may be expired or invalid.');
-      return;
+    try {
+      const res = await joinGroupByTicket(extracted);
+      if (!res.ok) {
+        setJoinError(res.error ?? 'That invite code may be expired or invalid.');
+        return;
+      }
+      setInviteCode('');
+      toast.success('Joined group!');
+    } finally {
+      joiningRef.current = false;
+      setJoining(false);
     }
-    setInviteCode('');
-    toast.success('Joined group!');
   };
 
   return (
