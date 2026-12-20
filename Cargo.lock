@@ -7105,6 +7105,13 @@ dependencies = [
 name = "truongchat-daemon"
 version = "1.0.0"
 dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "parking_lot",
+ "rand 0.10.5",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -7112,6 +7119,8 @@ dependencies = [
  "truongchat-net-p2p",
  "truongchat-protocol",
  "truongchat-state-crdt",
+ "uuid",
+ "windows",
 ]
 
 [[package]]
@@ -7134,6 +7143,8 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "truongchat-daemon",
+ "truongchat-ipc",
  "truongchat-protocol",
  "windows",
 ]
@@ -7154,20 +7165,21 @@ dependencies = [
 name = "truongchat-net-p2p"
 version = "1.0.0"
 dependencies = [
- "argon2",
  "blake3",
- "chacha20poly1305",
- "ed25519-dalek",
+ "bytes",
+ "futures-lite",
  "iroh",
  "iroh-blobs",
  "iroh-gossip",
- "keyring",
- "rand 0.10.5",
+ "parking_lot",
+ "postcard",
+ "serde",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "truongchat-protocol",
- "x25519-dalek",
+ "truongchat-state-crdt",
+ "uuid",
 ]
 
 [[package]]
@@ -7186,15 +7198,25 @@ dependencies = [
 name = "truongchat-state-crdt"
 version = "1.0.0"
 dependencies = [
+ "argon2",
+ "base64 0.22.1",
  "blake3",
  "chacha20poly1305",
+ "ed25519-dalek",
  "flate2",
+ "keyring",
  "loro",
+ "parking_lot",
+ "postcard",
+ "rand 0.10.5",
  "rusqlite",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
  "truongchat-protocol",
+ "uuid",
+ "x25519-dalek",
 ]
 
 [[package]]

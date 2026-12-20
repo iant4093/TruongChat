@@ -31,6 +31,11 @@
     "allow-install-native-update",
     "allow-get-auto-update",
     "allow-set-auto-update",
-    "allow-set-auto-update-busy"
+    "allow-set-auto-update-busy",
+    "allow-daemon-request",
+    "allow-get-daemon-status",
+    "allow-open-external-url",
+    "allow-pick-attachment-files",
+    "allow-tray-quick-action"
   ]
 }

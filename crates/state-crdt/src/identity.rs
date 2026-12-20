@@ -1,0 +1,480 @@
+//! Persistent Ed25519/X25519 node identity, injectable OS secret storage,
+//! Argon2id + ChaCha20-Poly1305 recovery bundles, and multi-device authorization helpers.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use argon2::{Algorithm, Argon2, Params, Version};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use parking_lot::Mutex;
+use rand::Rng as _;
+use serde::{Deserialize, Serialize};
+use truongchat_protocol::{
+    DeviceId, DeviceRecord, IdentityRecoveryBundle, PROTOCOL_VERSION, PeerId, SignatureHex,
+    X25519PublicKey,
+};
+use x25519_dalek::{PublicKey as X25519Pub, StaticSecret};
+
+use crate::StateCrdtError;
+
+/// Default OS keychain service name used by TruongChat.
+pub const DEFAULT_KEYRING_SERVICE: &str = "com.truongchat.identity";
+
+/// Default Argon2id parameters for production recovery bundle export (64 MiB, 3 passes, 1 lane).
+pub const DEFAULT_ARGON2_M_COST_KIB: u32 = 64 * 1024;
+pub const DEFAULT_ARGON2_T_COST: u32 = 3;
+pub const DEFAULT_ARGON2_P_COST: u32 = 1;
+
+/// Domain separation label for deriving the static X25519 secret from the Ed25519 seed.
+const X25519_DERIVE_CONTEXT: &str = "truongchat-x25519-static-v1";
+
+/// Domain separation label for signing multi-device records.
+const DEVICE_RECORD_SIGN_PREFIX: &[u8] = b"truongchat-device-record-v1\0";
+
+/// Injectable secret storage backend so tests never touch OS keychain dialogs.
+pub trait SecretStore: Send + Sync {
+    fn get(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, StateCrdtError>;
+    fn set(&self, service: &str, account: &str, secret: &[u8]) -> Result<(), StateCrdtError>;
+    fn delete(&self, service: &str, account: &str) -> Result<(), StateCrdtError>;
+}
+
+type SecretMap = BTreeMap<(String, String), Vec<u8>>;
+
+/// Thread-safe in-memory [`SecretStore`] for headless tests and ephemeral nodes.
+#[derive(Debug, Default, Clone)]
+pub struct MemorySecretStore {
+    entries: Arc<Mutex<SecretMap>>,
+}
+
+impl MemorySecretStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl SecretStore for MemorySecretStore {
+    fn get(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, StateCrdtError> {
+        Ok(self
+            .entries
+            .lock()
+            .get(&(service.to_owned(), account.to_owned()))
+            .cloned())
+    }
+
+    fn set(&self, service: &str, account: &str, secret: &[u8]) -> Result<(), StateCrdtError> {
+        self.entries
+            .lock()
+            .insert((service.to_owned(), account.to_owned()), secret.to_vec());
+        Ok(())
+    }
+
+    fn delete(&self, service: &str, account: &str) -> Result<(), StateCrdtError> {
+        self.entries
+            .lock()
+            .remove(&(service.to_owned(), account.to_owned()));
+        Ok(())
+    }
+}
+
+/// OS Keychain / Credential Manager / Secret Service backend via `keyring 4.2`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct KeyringSecretStore;
+
+impl KeyringSecretStore {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl SecretStore for KeyringSecretStore {
+    fn get(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, StateCrdtError> {
+        let entry = keyring::v1::Entry::new(service, account)
+            .map_err(|e| StateCrdtError::SecretStore(e.to_string()))?;
+        match entry.get_password() {
+            Ok(encoded) => {
+                let bytes = BASE64_STD
+                    .decode(encoded.trim())
+                    .map_err(|e| StateCrdtError::SecretStore(format!("corrupt secret: {e}")))?;
+                Ok(Some(bytes))
+            }
+            Err(keyring::v1::Error::NoEntry) => Ok(None),
+            Err(e) => Err(StateCrdtError::SecretStore(e.to_string())),
+        }
+    }
+
+    fn set(&self, service: &str, account: &str, secret: &[u8]) -> Result<(), StateCrdtError> {
+        let entry = keyring::v1::Entry::new(service, account)
+            .map_err(|e| StateCrdtError::SecretStore(e.to_string()))?;
+        let encoded = BASE64_STD.encode(secret);
+        entry
+            .set_password(&encoded)
+            .map_err(|e| StateCrdtError::SecretStore(e.to_string()))
+    }
+
+    fn delete(&self, service: &str, account: &str) -> Result<(), StateCrdtError> {
+        let entry = keyring::v1::Entry::new(service, account)
+            .map_err(|e| StateCrdtError::SecretStore(e.to_string()))?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::v1::Error::NoEntry) => Ok(()),
+            Err(e) => Err(StateCrdtError::SecretStore(e.to_string())),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredIdentityRecord {
+    version: u32,
+    ed25519_seed: [u8; 32],
+    device_id: DeviceId,
+}
+
+/// Deterministically derives a 32-byte X25519 static secret scalar from an Ed25519 seed
+/// via BLAKE3 domain-separated key derivation.
+pub fn derive_x25519_secret_bytes(ed25519_seed: &[u8; 32]) -> [u8; 32] {
+    blake3::derive_key(X25519_DERIVE_CONTEXT, ed25519_seed)
+}
+
+/// Active local cryptographic identity (Ed25519 signing key + derived X25519 keypair + device ID).
+#[derive(Clone)]
+pub struct LocalIdentity {
+    signing_key: SigningKey,
+    x25519_secret: StaticSecret,
+    device_id: DeviceId,
+}
+
+impl std::fmt::Debug for LocalIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalIdentity")
+            .field("peer_id", &self.peer_id())
+            .field("x25519_pubkey", &self.x25519_pubkey())
+            .field("device_id", &self.device_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LocalIdentity {
+    /// Generates a brand-new random identity for the given `device_id`.
+    pub fn generate(device_id: DeviceId) -> Self {
+        let mut seed = [0u8; 32];
+        rand::rng().fill_bytes(&mut seed);
+        Self::from_seed(seed, device_id)
+    }
+
+    /// Reconstructs an identity deterministically from a 32-byte Ed25519 seed.
+    pub fn from_seed(ed25519_seed: [u8; 32], device_id: DeviceId) -> Self {
+        let signing_key = SigningKey::from_bytes(&ed25519_seed);
+        let x25519_secret = StaticSecret::from(derive_x25519_secret_bytes(&ed25519_seed));
+        Self {
+            signing_key,
+            x25519_secret,
+            device_id,
+        }
+    }
+
+    /// Loads an existing identity from `store`, or generates and persists a new one.
+    pub fn load_or_create(store: &dyn SecretStore, account: &str) -> Result<Self, StateCrdtError> {
+        Self::load_or_create_in_service(store, DEFAULT_KEYRING_SERVICE, account)
+    }
+
+    /// Loads or creates an identity under an explicit `service` namespace.
+    pub fn load_or_create_in_service(
+        store: &dyn SecretStore,
+        service: &str,
+        account: &str,
+    ) -> Result<Self, StateCrdtError> {
+        if let Some(raw) = store.get(service, account)? {
+            let stored: StoredIdentityRecord = postcard::from_bytes(&raw)
+                .map_err(|e| StateCrdtError::SecretStore(format!("decode identity: {e}")))?;
+            if stored.version != PROTOCOL_VERSION {
+                return Err(StateCrdtError::SecretStore(format!(
+                    "unsupported stored identity version {}",
+                    stored.version
+                )));
+            }
+            return Ok(Self::from_seed(stored.ed25519_seed, stored.device_id));
+        }
+
+        let id = Self::generate(DeviceId::generate());
+        id.persist_in_service(store, service, account)?;
+        Ok(id)
+    }
+
+    /// Saves this identity's Ed25519 seed and device ID into `store`.
+    pub fn persist(&self, store: &dyn SecretStore, account: &str) -> Result<(), StateCrdtError> {
+        self.persist_in_service(store, DEFAULT_KEYRING_SERVICE, account)
+    }
+
+    /// Saves this identity into `store` under an explicit `service` namespace.
+    pub fn persist_in_service(
+        &self,
+        store: &dyn SecretStore,
+        service: &str,
+        account: &str,
+    ) -> Result<(), StateCrdtError> {
+        let record = StoredIdentityRecord {
+            version: PROTOCOL_VERSION,
+            ed25519_seed: self.ed25519_seed(),
+            device_id: self.device_id.clone(),
+        };
+        let bytes =
+            postcard::to_allocvec(&record).map_err(|e| StateCrdtError::Codec(e.to_string()))?;
+        store.set(service, account, &bytes)
+    }
+
+    /// Raw 32-byte Ed25519 signing seed.
+    pub fn ed25519_seed(&self) -> [u8; 32] {
+        self.signing_key.to_bytes()
+    }
+
+    /// Public Ed25519 identity encoded as [`PeerId`].
+    pub fn peer_id(&self) -> PeerId {
+        PeerId::from_bytes(self.signing_key.verifying_key().to_bytes())
+    }
+
+    /// Public derived X25519 key encoded as [`X25519PublicKey`].
+    pub fn x25519_pubkey(&self) -> X25519PublicKey {
+        X25519PublicKey::from_bytes(X25519Pub::from(&self.x25519_secret).to_bytes())
+    }
+
+    /// Reference to the static X25519 secret key for pairwise ECDH unwrapping.
+    pub fn x25519_secret(&self) -> &StaticSecret {
+        &self.x25519_secret
+    }
+
+    /// Reference to the underlying Ed25519 signing key (e.g., for `iroh` node identity).
+    pub fn signing_key(&self) -> &SigningKey {
+        &self.signing_key
+    }
+
+    /// Local paired device identifier.
+    pub fn device_id(&self) -> &DeviceId {
+        &self.device_id
+    }
+
+    /// Signs arbitrary bytes with this node's Ed25519 private key.
+    pub fn sign(&self, message: &[u8]) -> SignatureHex {
+        let sig: Signature = self.signing_key.sign(message);
+        SignatureHex::from_bytes(sig.to_bytes())
+    }
+
+    /// Exports an Argon2id + ChaCha20-Poly1305 passphrase-encrypted recovery bundle
+    /// using OWASP-recommended default parameters.
+    pub fn export_recovery_bundle(
+        &self,
+        passphrase: &str,
+        created_at_ms: u64,
+    ) -> Result<IdentityRecoveryBundle, StateCrdtError> {
+        self.export_recovery_bundle_with_params(
+            passphrase,
+            created_at_ms,
+            DEFAULT_ARGON2_M_COST_KIB,
+            DEFAULT_ARGON2_T_COST,
+            DEFAULT_ARGON2_P_COST,
+        )
+    }
+
+    /// Exports a recovery bundle with explicit Argon2id cost parameters.
+    pub fn export_recovery_bundle_with_params(
+        &self,
+        passphrase: &str,
+        created_at_ms: u64,
+        m_cost_kib: u32,
+        t_cost: u32,
+        p_cost: u32,
+    ) -> Result<IdentityRecoveryBundle, StateCrdtError> {
+        if passphrase.is_empty() {
+            return Err(StateCrdtError::InvalidArgument(
+                "recovery passphrase must not be empty".into(),
+            ));
+        }
+
+        let mut kdf_salt = vec![0u8; 16];
+        let mut nonce = [0u8; 12];
+        rand::rng().fill_bytes(&mut kdf_salt);
+        rand::rng().fill_bytes(&mut nonce);
+
+        let key_bytes = derive_recovery_key(passphrase, &kdf_salt, m_cost_kib, t_cost, p_cost)?;
+        let peer_id = self.peer_id();
+        let aad = recovery_aad(PROTOCOL_VERSION, &peer_id);
+        let cipher = ChaCha20Poly1305::new(&Key::from(key_bytes));
+        let seed = self.ed25519_seed();
+        let ciphertext = cipher
+            .encrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: &seed,
+                    aad: &aad,
+                },
+            )
+            .map_err(|e| StateCrdtError::Crypto(format!("encrypt recovery bundle: {e}")))?;
+
+        Ok(IdentityRecoveryBundle {
+            version: PROTOCOL_VERSION,
+            peer_id,
+            kdf_salt,
+            kdf_m_cost_kib: m_cost_kib,
+            kdf_t_cost: t_cost,
+            kdf_p_cost: p_cost,
+            nonce,
+            ciphertext,
+            created_at_ms,
+        })
+    }
+
+    /// Decrypts and verifies a passphrase-protected [`IdentityRecoveryBundle`].
+    pub fn import_recovery_bundle(
+        bundle: &IdentityRecoveryBundle,
+        passphrase: &str,
+        device_id: DeviceId,
+    ) -> Result<Self, StateCrdtError> {
+        if bundle.version != PROTOCOL_VERSION {
+            return Err(StateCrdtError::Crypto(format!(
+                "unsupported recovery bundle version {}",
+                bundle.version
+            )));
+        }
+        let key_bytes = derive_recovery_key(
+            passphrase,
+            &bundle.kdf_salt,
+            bundle.kdf_m_cost_kib,
+            bundle.kdf_t_cost,
+            bundle.kdf_p_cost,
+        )?;
+        let aad = recovery_aad(bundle.version, &bundle.peer_id);
+        let cipher = ChaCha20Poly1305::new(&Key::from(key_bytes));
+        let plaintext = cipher
+            .decrypt(
+                &Nonce::from(bundle.nonce),
+                Payload {
+                    msg: &bundle.ciphertext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| {
+                StateCrdtError::Crypto(
+                    "failed to decrypt recovery bundle (wrong passphrase or corrupted data)".into(),
+                )
+            })?;
+
+        let seed: [u8; 32] = plaintext.try_into().map_err(|_| {
+            StateCrdtError::Crypto("decrypted recovery seed has invalid length".into())
+        })?;
+        let identity = Self::from_seed(seed, device_id);
+        if identity.peer_id() != bundle.peer_id {
+            return Err(StateCrdtError::Crypto(
+                "recovered Ed25519 key does not match bundle peer_id".into(),
+            ));
+        }
+        Ok(identity)
+    }
+
+    /// Creates a root-identity-signed [`DeviceRecord`] binding a device keypair to this user.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_device_record(
+        &self,
+        device_id: DeviceId,
+        device_name: String,
+        platform: String,
+        ed25519_pubkey: PeerId,
+        x25519_pubkey: X25519PublicKey,
+        added_at_ms: u64,
+        last_seen_ms: u64,
+        revoked: bool,
+    ) -> Result<DeviceRecord, StateCrdtError> {
+        let mut record = DeviceRecord {
+            device_id,
+            device_name,
+            platform,
+            ed25519_pubkey,
+            x25519_pubkey,
+            added_at_ms,
+            last_seen_ms,
+            revoked,
+            owner_signature: SignatureHex::from_bytes([0u8; 64]),
+        };
+        let payload = device_record_signing_bytes(&record)?;
+        record.owner_signature = self.sign(&payload);
+        Ok(record)
+    }
+}
+
+/// Verifies an Ed25519 signature produced by `peer_id`.
+pub fn verify_peer_signature(
+    peer_id: &PeerId,
+    message: &[u8],
+    signature: &SignatureHex,
+) -> Result<(), StateCrdtError> {
+    let pk_bytes = peer_id.to_bytes()?;
+    let verifying_key = VerifyingKey::from_bytes(&pk_bytes)
+        .map_err(|e| StateCrdtError::Crypto(format!("invalid Ed25519 public key: {e}")))?;
+    let sig_bytes = signature.to_bytes()?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    verifying_key
+        .verify(message, &sig)
+        .map_err(|_| StateCrdtError::Crypto(format!("invalid signature from peer {peer_id}")))
+}
+
+/// Verifies that a [`DeviceRecord`] was signed by `owner_peer_id`.
+pub fn verify_device_record(
+    owner_peer_id: &PeerId,
+    record: &DeviceRecord,
+) -> Result<(), StateCrdtError> {
+    let payload = device_record_signing_bytes(record)?;
+    verify_peer_signature(owner_peer_id, &payload, &record.owner_signature)
+}
+
+fn derive_recovery_key(
+    passphrase: &str,
+    salt: &[u8],
+    m_cost_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+) -> Result<[u8; 32], StateCrdtError> {
+    let params = Params::new(m_cost_kib, t_cost, p_cost, Some(32))
+        .map_err(|e| StateCrdtError::Crypto(format!("invalid Argon2id params: {e}")))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut out = [0u8; 32];
+    argon2
+        .hash_password_into(passphrase.as_bytes(), salt, &mut out)
+        .map_err(|e| StateCrdtError::Crypto(format!("Argon2id derivation failed: {e}")))?;
+    Ok(out)
+}
+
+fn recovery_aad(version: u32, peer_id: &PeerId) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(64);
+    aad.extend_from_slice(b"truongchat-recovery-v1\0");
+    aad.extend_from_slice(&version.to_le_bytes());
+    aad.extend_from_slice(peer_id.as_str().as_bytes());
+    aad
+}
+
+fn device_record_signing_bytes(record: &DeviceRecord) -> Result<Vec<u8>, StateCrdtError> {
+    #[derive(Serialize)]
+    struct Signable<'a> {
+        device_id: &'a DeviceId,
+        device_name: &'a str,
+        platform: &'a str,
+        ed25519_pubkey: &'a PeerId,
+        x25519_pubkey: &'a X25519PublicKey,
+        added_at_ms: u64,
+        revoked: bool,
+    }
+    let signable = Signable {
+        device_id: &record.device_id,
+        device_name: &record.device_name,
+        platform: &record.platform,
+        ed25519_pubkey: &record.ed25519_pubkey,
+        x25519_pubkey: &record.x25519_pubkey,
+        added_at_ms: record.added_at_ms,
+        revoked: record.revoked,
+    };
+    let mut out = DEVICE_RECORD_SIGN_PREFIX.to_vec();
+    let encoded =
+        postcard::to_allocvec(&signable).map_err(|e| StateCrdtError::Codec(e.to_string()))?;
+    out.extend_from_slice(&encoded);
+    Ok(out)
+}

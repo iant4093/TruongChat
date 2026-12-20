@@ -5,18 +5,28 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-description = "Loro CRDT monthly-sharded state store and SQLite FTS5 search index for TruongChat"
+description = "Loro CRDT monthly-sharded state store, crypto/identity, media guards, and SQLite FTS5 search index for TruongChat"
 
 [lints]
 workspace = true
 
 [dependencies]
+argon2.workspace = true
+base64.workspace = true
 blake3.workspace = true
 chacha20poly1305.workspace = true
+ed25519-dalek.workspace = true
 flate2.workspace = true
+keyring.workspace = true
 loro.workspace = true
+parking_lot.workspace = true
+postcard.workspace = true
+rand.workspace = true
 rusqlite.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 truongchat-protocol.workspace = true
+uuid.workspace = true
+x25519-dalek = { workspace = true, features = ["static_secrets"] }

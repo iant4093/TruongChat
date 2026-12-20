@@ -19,6 +19,11 @@ const APP_COMMANDS: &[&str] = &[
     "set_auto_update",
     "set_auto_update_busy",
     "show_main_window",
+    "daemon_request",
+    "get_daemon_status",
+    "open_external_url",
+    "pick_attachment_files",
+    "tray_quick_action",
 ];
 
 fn main() {

@@ -5,23 +5,24 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-description = "Iroh QUIC transport, gossip mesh, blob transfer, and identity/epoch cryptography for TruongChat"
+description = "Iroh QUIC transport, gossip mesh, blob transfer, sync RPC, and TruongP2pService facade for TruongChat"
 
 [lints]
 workspace = true
 
 [dependencies]
-argon2.workspace = true
 blake3.workspace = true
-chacha20poly1305.workspace = true
-ed25519-dalek.workspace = true
+bytes = "1.12"
+futures-lite = "2.7"
 iroh.workspace = true
 iroh-blobs.workspace = true
 iroh-gossip.workspace = true
-keyring.workspace = true
-rand.workspace = true
+parking_lot.workspace = true
+postcard.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 truongchat-protocol.workspace = true
-x25519-dalek.workspace = true
+truongchat-state-crdt.workspace = true
+uuid.workspace = true

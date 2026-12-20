@@ -6,8 +6,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use parking_lot::Mutex;
 use tauri::{AppHandle, Manager};
+use tauri_plugin_dialog::DialogExt;
+use truongchat_protocol::{DaemonRequest, DaemonResponse, DaemonStatus};
 
+use crate::daemon_client::DaemonBridge;
 use crate::updater::{self, UpdateLockGuard, UpdaterAppState};
 
 pub struct AppState {
@@ -15,6 +19,7 @@ pub struct AppState {
     update_flag: Arc<AtomicBool>,
     quiesce_flag: Arc<AtomicBool>,
     shutting_down: AtomicBool,
+    daemon: Mutex<Option<Arc<DaemonBridge>>>,
 }
 
 impl AppState {
@@ -24,7 +29,12 @@ impl AppState {
             update_flag: Arc::new(AtomicBool::new(false)),
             quiesce_flag: Arc::new(AtomicBool::new(false)),
             shutting_down: AtomicBool::new(false),
+            daemon: Mutex::new(None),
         }
+    }
+
+    pub fn attach_daemon(&self, bridge: Arc<DaemonBridge>) {
+        *self.daemon.lock() = Some(bridge);
     }
 
     /// True while the app is downloading or installing its own update.
@@ -32,10 +42,13 @@ impl AppState {
         self.update_flag.load(Ordering::SeqCst)
     }
 
-    /// What quitting or an automatic update would cut short right now ("A sync is running"),
-    /// or `None`. Add the app's own long jobs here.
+    /// What quitting or an automatic update would cut short right now ("You are in a voice call"),
+    /// or `None`.
     pub fn busy_reason(&self) -> Option<String> {
-        None
+        self.daemon
+            .lock()
+            .as_ref()
+            .and_then(|bridge| bridge.busy_reason())
     }
 }
 
@@ -50,7 +63,9 @@ impl UpdaterAppState for AppState {
         self.shutting_down.store(true, Ordering::SeqCst);
     }
     fn cancel_all_and_wait(&self, _timeout: std::time::Duration) {
-        // Stop the app's own background work here before an update replaces the app.
+        if let Some(bridge) = self.daemon.lock().as_ref() {
+            bridge.close();
+        }
     }
     fn data_dir(&self) -> &std::path::Path {
         &self.data_dir
@@ -81,4 +96,111 @@ pub async fn install_update(app: AppHandle, auto: bool) -> Result<(), String> {
 #[tauri::command]
 pub fn show_main_window(app: AppHandle) {
     crate::main_window::show(&app);
+}
+
+/// Sends any [`DaemonRequest`] to `truongchat-daemon` over local IPC.
+#[tauri::command]
+pub async fn daemon_request(
+    app: AppHandle,
+    request: DaemonRequest,
+) -> Result<DaemonResponse, String> {
+    let bridge = daemon_bridge(&app)?;
+    bridge.request(&app, request).await
+}
+
+/// Queries live health and identity status from `truongchat-daemon`.
+#[tauri::command]
+pub async fn get_daemon_status(app: AppHandle) -> Result<DaemonStatus, String> {
+    let bridge = daemon_bridge(&app)?;
+    bridge.get_status(&app).await
+}
+
+/// Opens a strictly validated `http://` or `https://` URL using the OS default browser.
+///
+/// Does not widen `plugins.shell.open` regex in `tauri.conf.json`.
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    validate_external_url(&url)?;
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(target_os = "windows")]
+    let program = "explorer";
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let program = "xdg-open";
+
+    std::process::Command::new(program)
+        .arg(&url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("failed to open external URL: {err}"))
+}
+
+/// Opens a native multi-file picker dialog and returns selected local file paths.
+///
+/// Returns an empty vector cleanly if the user cancels the dialog.
+#[tauri::command]
+pub async fn pick_attachment_files(app: AppHandle) -> Result<Vec<String>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().pick_files(move |selection| {
+        let paths = selection
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|fp| fp.into_path().ok())
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let _ = tx.send(paths);
+    });
+    rx.await
+        .map_err(|_| "file picker dialog closed unexpectedly".into())
+}
+
+/// Executes a voice/screen-share quick action from the tray mini view or menu.
+#[tauri::command]
+pub async fn tray_quick_action(app: AppHandle, action: String) -> Result<DaemonStatus, String> {
+    let bridge = daemon_bridge(&app)?;
+    bridge.tray_quick_action(&app, &action).await
+}
+
+fn daemon_bridge(app: &AppHandle) -> Result<Arc<DaemonBridge>, String> {
+    app.try_state::<Arc<DaemonBridge>>()
+        .map(|s| Arc::clone(s.inner()))
+        .ok_or_else(|| "daemon bridge is not initialized".into())
+}
+
+/// Validates that `url` is a well-formed `http://` or `https://` URL with a non-empty host.
+pub(crate) fn validate_external_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("URL cannot be empty".into());
+    }
+    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("URL contains invalid whitespace or control characters".into());
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(|| "Only http:// and https:// URLs are allowed".to_string())?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.starts_with(':') {
+        return Err("URL must include a valid host".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_external_url;
+
+    #[test]
+    fn external_url_validation_allows_only_http_and_https() {
+        assert!(validate_external_url("https://example.com/path?a=1#b").is_ok());
+        assert!(validate_external_url("http://localhost:8080/test").is_ok());
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("file:///etc/passwd").is_err());
+        assert!(validate_external_url("data:text/html,<script>").is_err());
+        assert!(validate_external_url("https://").is_err());
+        assert!(validate_external_url("https://example.com/a b").is_err());
+        assert!(validate_external_url("https://example.com/\r\ninjected").is_err());
+        assert!(validate_external_url("HTTPS://example.com").is_err());
+    }
 }

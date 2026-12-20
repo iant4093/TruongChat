@@ -10,11 +10,22 @@ description = "Headless background P2P & media daemon for TruongChat"
 [lints]
 workspace = true
 
+[lib]
+name = "truongchat_daemon"
+path = "src/lib.rs"
+
 [[bin]]
 name = "truongchat-daemon"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
+blake3.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -22,3 +33,7 @@ truongchat-ipc.workspace = true
 truongchat-net-p2p.workspace = true
 truongchat-protocol.workspace = true
 truongchat-state-crdt.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

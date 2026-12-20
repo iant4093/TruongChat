@@ -1,24 +1,19 @@
-//! Headless background P2P daemon for TruongChat.
-//!
-//! Hosts the `iroh` mesh endpoint, Loro CRDT store, SQLite FTS5 index, voice/media engine,
-//! and local `interprocess` IPC server (implemented across Phases 2–4).
+//! Standalone headless `truongchat-daemon` binary.
 
-use truongchat_protocol::PROTOCOL_VERSION;
+use truongchat_daemon::{DaemonConfig, run_daemon};
 
 #[tokio::main]
 async fn main() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "truongchat_daemon=info".into()),
+                .unwrap_or_else(|_| "truongchat_daemon=info,truongchat_ipc=info".into()),
         )
         .try_init();
 
-    tracing::info!(
-        protocol_version = PROTOCOL_VERSION,
-        max_group_members = truongchat_state_crdt::max_group_members(),
-        net_protocol = truongchat_net_p2p::supported_protocol_version(),
-        ipc_socket = truongchat_ipc::DEFAULT_IPC_SOCKET_NAME,
-        "truongchat-daemon stub initialized"
-    );
+    let config = DaemonConfig::from_args(std::env::args().skip(1));
+    if let Err(err) = run_daemon(config).await {
+        tracing::error!(error = %err, "truongchat-daemon exited with error");
+        std::process::exit(1);
+    }
 }

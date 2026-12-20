@@ -1,0 +1,369 @@
+//! Headless background P2P & media daemon runtime for TruongChat.
+//!
+//! Can run either as the standalone `truongchat-daemon` binary or embedded in the single-binary
+//! desktop executable when launched with `--daemon`.
+
+pub mod backend;
+pub mod local_backend;
+pub mod loopback_ws;
+pub mod p2p_backend;
+pub mod power;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use thiserror::Error;
+use tokio::sync::{broadcast, oneshot, watch};
+use truongchat_ipc::{IpcEndpoint, IpcError, IpcServer};
+use truongchat_protocol::{DaemonEvent, PROTOCOL_VERSION};
+
+pub use backend::{BackendFuture, DaemonBackend};
+pub use local_backend::LocalDaemonBackend;
+pub use loopback_ws::{LoopbackWsHandle, LoopbackWsServer};
+pub use p2p_backend::{P2pBackendOptions, P2pDaemonBackend};
+pub use power::DaemonWakeLock;
+
+/// Configuration for launching the TruongChat daemon runtime.
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    /// Directory where the daemon stores identity metadata, local blobs, and future CRDT shards.
+    pub data_dir: PathBuf,
+    /// Local IPC endpoint (`Unix` socket path or Windows named pipe).
+    pub ipc_endpoint: IpcEndpoint,
+}
+
+impl DaemonConfig {
+    /// Builds the default per-user configuration matching `src-tauri/src/data_home.rs`.
+    pub fn default_for_user() -> Self {
+        let data_dir = default_daemon_data_dir();
+        let ipc_endpoint = IpcEndpoint::default_for_user();
+        Self {
+            data_dir,
+            ipc_endpoint,
+        }
+    }
+
+    /// Parses optional `--data-dir <path>` and `--ipc-socket <path>` flags from CLI args.
+    pub fn from_args<I: IntoIterator<Item = String>>(args: I) -> Self {
+        let mut cfg = Self::default_for_user();
+        let mut iter = args.into_iter();
+        while let Some(arg) = iter.next() {
+            if arg == "--data-dir" {
+                if let Some(dir) = iter.next() {
+                    cfg.data_dir = PathBuf::from(dir);
+                }
+            } else if arg == "--ipc-socket"
+                && let Some(path) = iter.next()
+            {
+                cfg.ipc_endpoint = IpcEndpoint::from_path(path);
+            }
+        }
+        cfg
+    }
+}
+
+/// Information reported once the daemon has bound its IPC and loopback WebSocket listeners.
+#[derive(Debug, Clone)]
+pub struct DaemonReadyInfo {
+    pub ipc_endpoint: IpcEndpoint,
+    pub loopback_ws_url: String,
+    pub loopback_ws_token: String,
+}
+
+/// Errors returned while booting or running the daemon.
+#[derive(Debug, Error)]
+pub enum DaemonError {
+    #[error("IPC error: {0}")]
+    Ipc(#[from] IpcError),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("P2P error: {0}")]
+    P2p(#[from] truongchat_net_p2p::NetP2pError),
+    #[error("state/identity error: {0}")]
+    State(#[from] truongchat_state_crdt::StateCrdtError),
+}
+
+/// Runs the headless daemon using the real P2P/CRDT [`P2pDaemonBackend`] until shutdown or Ctrl+C.
+pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let signal_tx = shutdown_tx.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            tracing::info!("received ctrl-c; shutting down truongchat-daemon");
+            let _ = signal_tx.send(true);
+        }
+    });
+    run_daemon_with_ready(config, shutdown_tx, shutdown_rx, None).await
+}
+
+/// Runs the daemon using persistent [`P2pDaemonBackend`] with caller-supplied shutdown channels
+/// and optional readiness notification.
+pub async fn run_daemon_with_ready(
+    config: DaemonConfig,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+    ready_tx: Option<oneshot::Sender<DaemonReadyInfo>>,
+) -> Result<(), DaemonError> {
+    let options = P2pBackendOptions::persistent(config.data_dir.clone());
+    run_daemon_with_p2p_options(config, options, shutdown_tx, shutdown_rx, ready_tx).await
+}
+
+/// Runs the daemon using [`P2pDaemonBackend`] configured with explicit [`P2pBackendOptions`]
+/// (e.g. [`P2pBackendOptions::ephemeral`] in headless tests so macOS Keychain is never prompted).
+pub async fn run_daemon_with_p2p_options(
+    config: DaemonConfig,
+    options: P2pBackendOptions,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+    ready_tx: Option<oneshot::Sender<DaemonReadyInfo>>,
+) -> Result<(), DaemonError> {
+    std::fs::create_dir_all(&config.data_dir)?;
+    let server = IpcServer::bind(config.ipc_endpoint.clone())?;
+    let events = server.event_sender();
+    let backend: Arc<dyn DaemonBackend> =
+        Arc::new(P2pDaemonBackend::start(options, events, shutdown_tx.clone()).await?);
+    run_daemon_with_backend(server, backend, shutdown_tx, shutdown_rx, ready_tx).await
+}
+
+/// Runs the daemon with an already-bound [`IpcServer`] and any [`DaemonBackend`] implementation.
+///
+/// Integrators swap Lane B's real `net-p2p` + `state-crdt` backend directly into this entry point.
+pub async fn run_daemon_with_backend(
+    server: IpcServer,
+    backend: Arc<dyn DaemonBackend>,
+    _shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+    ready_tx: Option<oneshot::Sender<DaemonReadyInfo>>,
+) -> Result<(), DaemonError> {
+    let ws = LoopbackWsServer::bind().await?;
+    let ws_handle = ws.handle();
+    backend.set_loopback_ws(ws_handle.url().to_string(), ws_handle.token().to_string());
+
+    let ready = DaemonReadyInfo {
+        ipc_endpoint: server.endpoint().clone(),
+        loopback_ws_url: ws_handle.url().to_string(),
+        loopback_ws_token: ws_handle.token().to_string(),
+    };
+
+    tracing::info!(
+        protocol_version = PROTOCOL_VERSION,
+        ipc_endpoint = %ready.ipc_endpoint.path,
+        loopback_ws_url = %ready.loopback_ws_url,
+        "truongchat-daemon started"
+    );
+
+    if let Some(tx) = ready_tx {
+        let _ = tx.send(ready);
+    }
+
+    let ws_task = tokio::spawn(ws.serve(shutdown_rx.clone()));
+    let wake_task = tokio::spawn(supervise_wake_lock(
+        Arc::clone(&backend),
+        shutdown_rx.clone(),
+    ));
+
+    let handler_backend = Arc::clone(&backend);
+    let ipc_res = server
+        .serve(
+            move |req| {
+                let backend = Arc::clone(&handler_backend);
+                async move { backend.handle_request(req).await }
+            },
+            shutdown_rx,
+        )
+        .await;
+
+    backend.shutdown().await;
+    wake_task.abort();
+    let _ = ws_task.await;
+    ipc_res.map_err(DaemonError::Ipc)
+}
+
+/// Convenience helper for creating a standalone event broadcast channel matching [`IpcServer`].
+pub fn event_channel() -> (
+    broadcast::Sender<DaemonEvent>,
+    broadcast::Receiver<DaemonEvent>,
+) {
+    broadcast::channel(512)
+}
+
+async fn supervise_wake_lock(backend: Arc<dyn DaemonBackend>, mut shutdown: watch::Receiver<bool>) {
+    let mut guard: Option<DaemonWakeLock> = None;
+    let mut interval = tokio::time::interval(Duration::from_secs(2));
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            _ = interval.tick() => {
+                match backend.busy_reason() {
+                    Some(reason) if guard.is_none() => {
+                        tracing::debug!(%reason, "acquiring daemon wake lock");
+                        guard = Some(DaemonWakeLock::acquire(&reason));
+                    }
+                    None if guard.is_some() => {
+                        tracing::debug!("releasing daemon wake lock");
+                        guard = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    drop(guard);
+}
+
+fn default_daemon_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("TruongChat")
+            .join("data")
+            .join("daemon");
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local)
+            .join("TruongChat")
+            .join("data")
+            .join("daemon");
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg)
+                .join("TruongChat")
+                .join("data")
+                .join("daemon");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("TruongChat")
+                .join("data")
+                .join("daemon");
+        }
+    }
+    std::env::temp_dir().join("truongchat-daemon")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use truongchat_ipc::IpcClient;
+    use truongchat_protocol::{ChannelKind, DaemonRequest, DaemonResponse};
+
+    #[tokio::test]
+    async fn daemon_ipc_and_loopback_ws_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("tc-daemon-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let endpoint = IpcEndpoint::for_dir(&dir);
+        let config = DaemonConfig {
+            data_dir: dir.clone(),
+            ipc_endpoint: endpoint.clone(),
+        };
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let daemon_task = tokio::spawn(run_daemon_with_p2p_options(
+            config,
+            P2pBackendOptions::ephemeral(),
+            shutdown_tx,
+            shutdown_rx,
+            Some(ready_tx),
+        ));
+
+        let ready = tokio::time::timeout(Duration::from_secs(5), ready_rx)
+            .await
+            .expect("daemon ready timeout")
+            .expect("daemon ready info");
+        assert!(ready.loopback_ws_url.starts_with("ws://127.0.0.1:"));
+        assert_eq!(ready.loopback_ws_token.len(), 64);
+
+        let client = IpcClient::connect(endpoint).await.expect("connect daemon");
+        let mut events = client.subscribe_events();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        assert!(matches!(
+            client.request(DaemonRequest::Ping).await.unwrap(),
+            DaemonResponse::Pong {
+                protocol_version: PROTOCOL_VERSION,
+                ..
+            }
+        ));
+
+        let DaemonResponse::GroupCreated(group) = client
+            .request(DaemonRequest::CreateGroup {
+                name: "E2E Crew".into(),
+                description: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected GroupCreated");
+        };
+
+        let evt = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let evt = events.recv().await.expect("event received");
+                if matches!(&evt, DaemonEvent::GroupUpdated(g) if g.id == group.id) {
+                    return evt;
+                }
+            }
+        })
+        .await
+        .expect("event timeout");
+        assert!(matches!(evt, DaemonEvent::GroupUpdated(g) if g.id == group.id));
+
+        let DaemonResponse::Channels(channels) = client
+            .request(DaemonRequest::ListChannels {
+                group_id: group.id.clone(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Channels");
+        };
+        let voice = channels
+            .iter()
+            .find(|c| c.kind == ChannelKind::Voice)
+            .unwrap();
+        let DaemonResponse::VoiceJoined(snap) = client
+            .request(DaemonRequest::JoinVoiceChannel {
+                group_id: group.id,
+                channel_id: voice.id.clone(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected VoiceJoined");
+        };
+        assert_eq!(
+            snap.loopback_ws_url.as_deref(),
+            Some(ready.loopback_ws_url.as_str())
+        );
+        assert_eq!(
+            snap.loopback_ws_token.as_deref(),
+            Some(ready.loopback_ws_token.as_str())
+        );
+
+        assert_eq!(
+            client.request(DaemonRequest::Shutdown).await.unwrap(),
+            DaemonResponse::Ack
+        );
+        client.close();
+        tokio::time::timeout(Duration::from_secs(5), daemon_task)
+            .await
+            .expect("daemon shutdown timeout")
+            .expect("daemon join")
+            .expect("daemon clean exit");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

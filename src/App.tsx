@@ -1,36 +1,57 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Home } from 'lucide-react';
-import { useAppStore, type Page } from './store/useAppStore';
-import { Sidebar } from './components/Sidebar';
+import { Columns2, Hash, MessageSquare, Monitor, Volume2 } from 'lucide-react';
+import { useAppStore } from './store/useAppStore';
+import { useChatStore } from './store/useChatStore';
 import { FeedbackHost } from './components/Feedback';
 import { ContextMenuHost } from './components/ContextMenu';
 import { UpdateNotice } from './components/UpdateNotice';
 import { WhatsNewNotice } from './components/WhatsNewNotice';
 import {
-  WindowsCaptionButtons,
   ensureWindowStateWatcher,
   isWindowsPlatform,
 } from './components/WindowControls';
 import { toast } from './store/feedback';
-import { HomePage } from './pages/HomePage';
-import { SettingsPage } from './pages/SettingsPage';
+import { Titlebar } from './components/chat/Titlebar';
+import { GroupRail } from './components/chat/GroupRail';
+import { ChannelSidebar } from './components/chat/ChannelSidebar';
+import { MessageList } from './components/chat/MessageList';
+import { MessageComposer } from './components/chat/MessageComposer';
+import { SearchDrawer } from './components/chat/SearchDrawer';
+import { VoiceStage } from './components/chat/VoiceStage';
+import { RightInspector } from './components/chat/RightInspector';
+import { GroupModals } from './components/chat/GroupModals';
+import { SettingsModal } from './components/chat/SettingsModal';
 
 const inTauri = () => '__TAURI_INTERNALS__' in window;
 const nativeMacTitlebar = typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
 const windowsCaption = !nativeMacTitlebar && isWindowsPlatform();
 
-const TITLES: Record<Page, string> = { home: 'Home', settings: 'Settings' };
-
-/** Background check for a newer version; Settings has the Install button. */
 async function checkUpdate(): Promise<string | null> {
   const status = await invoke<{ available: boolean; version: string | null }>('check_update_feed');
   return status.available && status.version ? status.version : null;
 }
 
 export const App: React.FC = () => {
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
+
   const page = useAppStore((s) => s.page);
   const setPage = useAppStore((s) => s.setPage);
+
+  const bootstrap = useChatStore((s) => s.bootstrap);
+  const activeGroupId = useChatStore((s) => s.activeGroupId);
+  const activeChannelId = useChatStore((s) => s.activeChannelId);
+  const channelsByGroup = useChatStore((s) => s.channelsByGroup);
+  const stageMode = useChatStore((s) => s.stageMode);
+  const setStageMode = useChatStore((s) => s.setStageMode);
+  const inspectorOpen = useChatStore((s) => s.inspectorOpen);
+  const sidebarWidth = useChatStore((s) => s.sidebarWidth);
+  const selectChannel = useChatStore((s) => s.selectChannel);
+  const closeSearch = useChatStore((s) => s.closeSearch);
+
+  useEffect(() => {
+    void bootstrap();
+  }, [bootstrap]);
 
   useEffect(() => {
     if (!inTauri()) return;
@@ -41,7 +62,7 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  // Command+comma on a Mac, Ctrl+comma on Windows: opens Settings, like other desktop apps.
+  // Command+comma on Mac, Ctrl+comma on Windows: opens Settings.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== ',' || e.repeat || e.altKey || e.shiftKey || !(e.metaKey || e.ctrlKey)) return;
@@ -52,37 +73,111 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
+  const channels = activeGroupId ? (channelsByGroup[activeGroupId] ?? []) : [];
+  const activeChannel = channels.find((c) => c.id === activeChannelId);
+
+  const jumpToMessage = (channelId: string, messageId: string) => {
+    closeSearch();
+    if (channelId !== activeChannelId) {
+      void selectChannel(channelId).then(() => {
+        setHighlightedMessageId(messageId);
+        window.setTimeout(() => setHighlightedMessageId(null), 2200);
+      });
+    } else {
+      setStageMode('text');
+      setHighlightedMessageId(messageId);
+      window.setTimeout(() => setHighlightedMessageId(null), 2200);
+    }
+  };
+
   const frameClass = [
-    'app-window-frame studio-shell',
+    'app-window-frame chat-app-shell',
     nativeMacTitlebar ? 'native-titlebar' : '',
     windowsCaption ? 'windows-caption' : '',
   ]
     .filter(Boolean)
     .join(' ');
 
+  const gridStyle = {
+    ['--chat-channel-sidebar-width' as string]: `${sidebarWidth}px`,
+  } as React.CSSProperties;
+
   return (
     <div className={frameClass}>
-      <Sidebar
-        appName="TruongChat"
-        active={page}
-        onSelect={setPage}
-        pages={[{ key: 'home', label: 'Home', icon: Home }]}
-      />
-      <main className="workspace">
-        <header className="workspace-header" data-tauri-drag-region>
-          <span className="workspace-title" data-tauri-drag-region>
-            {TITLES[page]}
-          </span>
-          {inTauri() && windowsCaption && <WindowsCaptionButtons />}
-        </header>
-        <div className="workspace-body">
-          <div className="content-viewport">
-            {page === 'home' && <HomePage />}
-            {page === 'settings' && <SettingsPage />}
+      <Titlebar inTauri={inTauri()} windowsCaption={windowsCaption} />
+
+      <div
+        className={`chat-workspace-grid${inspectorOpen ? '' : ' is-members-hidden'}`}
+        style={gridStyle}
+      >
+        <GroupRail />
+        <ChannelSidebar />
+
+        <main className="chat-main-pane">
+          {/* Channel / stage sub-header */}
+          <div className="chat-stage-header">
+            <div className="chat-stage-title-wrap">
+              {activeChannel?.kind === 'Voice' ? <Volume2 size={16} /> : <Hash size={16} />}
+              <h2 className="chat-stage-title">{activeChannel?.name ?? 'general'}</h2>
+              {activeChannel?.topic && (
+                <span className="chat-stage-topic muted" title={activeChannel.topic}>
+                  {activeChannel.topic}
+                </span>
+              )}
+            </div>
+
+            <div className="segmented-control chat-mode-switch" role="group" aria-label="Stage mode">
+              <button
+                type="button"
+                className="button"
+                aria-pressed={stageMode === 'text'}
+                onClick={() => setStageMode('text')}
+              >
+                <MessageSquare size={13} />
+                <span>Text</span>
+              </button>
+              <button
+                type="button"
+                className="button"
+                aria-pressed={stageMode === 'split'}
+                onClick={() => setStageMode('split')}
+              >
+                <Columns2 size={13} />
+                <span>Split</span>
+              </button>
+              <button
+                type="button"
+                className="button"
+                aria-pressed={stageMode === 'voice'}
+                onClick={() => setStageMode('voice')}
+              >
+                <Monitor size={13} />
+                <span>Stage</span>
+              </button>
+            </div>
           </div>
-        </div>
-      </main>
-      <FeedbackHost floatingToasts={false} />
+
+          <SearchDrawer onJumpToMessage={jumpToMessage} />
+
+          <div className={`chat-stage-content is-mode-${stageMode}`}>
+            {(stageMode === 'voice' || stageMode === 'split') && <VoiceStage />}
+
+            {(stageMode === 'text' || stageMode === 'split') && (
+              <div className="chat-text-pane">
+                <MessageList highlightedMessageId={highlightedMessageId} />
+                <MessageComposer />
+              </div>
+            )}
+          </div>
+        </main>
+
+        <RightInspector onJumpToMessage={jumpToMessage} />
+      </div>
+
+      <GroupModals />
+      <SettingsModal open={page === 'settings'} onClose={() => setPage('home')} />
+
+      <FeedbackHost floatingToasts={true} />
       <ContextMenuHost onError={(err, title) => toast.error(err, title)} />
       <WhatsNewNotice appName="TruongChat" />
       <UpdateNotice

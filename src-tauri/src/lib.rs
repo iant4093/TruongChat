@@ -29,6 +29,7 @@ mod tray_popover;
 mod updater;
 
 mod commands;
+mod daemon_client;
 
 use std::sync::Arc;
 use tauri::Manager;
@@ -63,7 +64,13 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     app.manage(settings_file::Settings::load(home.settings_file()));
     app.manage(Arc::clone(&log));
     app.manage(data_home::DataFolder(home.root.clone()));
-    app.manage(commands::AppState::new(home.root.clone()));
+
+    let daemon_bridge = daemon_client::DaemonBridge::new(home.data().join("daemon"));
+    let app_state = commands::AppState::new(home.root.clone());
+    app_state.attach_daemon(Arc::clone(&daemon_bridge));
+    app.manage(Arc::clone(&daemon_bridge));
+    app.manage(app_state);
+    daemon_bridge.start_background(app.handle().clone());
 
     let relaunch = updater::take_post_update_marker(&home.root);
 
@@ -135,6 +142,11 @@ pub fn run() {
             auto_update::set_auto_update,
             auto_update::set_auto_update_busy,
             commands::show_main_window,
+            commands::daemon_request,
+            commands::get_daemon_status,
+            commands::open_external_url,
+            commands::pick_attachment_files,
+            commands::tray_quick_action,
         ])
         .build(tauri::generate_context!())
         .expect("error while building TruongChat");
