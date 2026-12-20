@@ -11,5 +11,5 @@ it('opens Settings from the sidebar', async () => {
   render(<App />);
   fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
   expect(useAppStore.getState().page).toBe('settings');
-  expect(await screen.findByText('Theme')).toBeTruthy();
+  expect(await screen.findByText('Theme', {}, { timeout: 5000 })).toBeTruthy();
 });

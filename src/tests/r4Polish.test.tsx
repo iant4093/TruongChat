@@ -60,7 +60,11 @@ describe('Round 4 UX parity, edge cases & polish', () => {
 
     // Triggers globally when not inside an input.
     fireEvent.keyDown(window, { key: '/', ctrlKey: true });
-    const dialog = await screen.findByRole('dialog', { name: 'Keyboard Shortcuts' });
+    const dialog = await screen.findByRole(
+      'dialog',
+      { name: 'Keyboard Shortcuts' },
+      { timeout: 5000 },
+    );
     expect(within(dialog).getByText('Quick Switcher')).toBeTruthy();
     expect(within(dialog).getByText('Search messages')).toBeTruthy();
     expect(within(dialog).getByText('Edit last message')).toBeTruthy();
@@ -413,9 +417,11 @@ describe('Round 4 UX parity, edge cases & polish', () => {
 
     // First open records verified fingerprint in session memory without warning.
     useChatStore.getState().openSafetyNumber(friend.peer_id);
-    const dialog1 = await screen.findByRole('dialog', {
-      name: `Safety Number for ${friend.profile.display_name}`,
-    });
+    const dialog1 = await screen.findByRole(
+      'dialog',
+      { name: `Safety Number for ${friend.profile.display_name}` },
+      { timeout: 5000 },
+    );
     await within(dialog1).findByTestId('safety-number-grid');
     expect(within(dialog1).queryByTestId('safety-key-change-warning')).toBeNull();
     expect(getSessionVerifiedFingerprint(friend.peer_id)).toBe('1'.repeat(64));

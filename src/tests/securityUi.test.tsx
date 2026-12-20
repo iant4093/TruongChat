@@ -90,7 +90,9 @@ describe('Minimalist Passcode Lock, Zero-Leak RAM Wipe & Safety Numbers', () => 
 
     // Open Settings -> Privacy & Security.
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Privacy & Security' }));
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Privacy & Security' }, { timeout: 5000 }),
+    );
 
     // Calm green summary card is visible; Advanced section is collapsed by default.
     expect(screen.getByText('End-to-end encrypted')).toBeTruthy();

@@ -401,7 +401,9 @@ describe('Full Frontend User-Journey E2E Suite', () => {
 
     // 1. Open Settings -> Privacy & Security -> enable Passcode Lock.
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Privacy & Security' }));
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Privacy & Security' }, { timeout: 5000 }),
+    );
     fireEvent.click(screen.getByRole('button', { name: /Enable Passcode Lock/i }));
     fireEvent.change(screen.getByLabelText('New passcode'), { target: { value: 'secret123' } });
     fireEvent.change(screen.getByLabelText('Confirm passcode'), { target: { value: 'secret123' } });

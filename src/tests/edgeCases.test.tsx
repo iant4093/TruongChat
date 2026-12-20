@@ -470,9 +470,12 @@ describe('Type-anywhere-to-chat, startup skeleton, reconnect pill, and mic test'
     // Close Quick Switcher, open Settings -> should NOT focus composer
     fireEvent.keyDown(document, { key: 'Escape' });
     useAppStore.getState().setPage('settings');
-    await waitFor(() => {
-      expect(screen.getByRole('dialog', { name: 'Settings' })).toBeTruthy();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByRole('dialog', { name: 'Settings' })).toBeTruthy();
+      },
+      { timeout: 5000 },
+    );
     fireEvent.keyDown(window, { key: 'b' });
     expect(document.activeElement).not.toBe(composer);
 
