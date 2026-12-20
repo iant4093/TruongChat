@@ -38,6 +38,7 @@ pub use mixer::{
     PeerMeterHandle, PeerMixerProducer, create_render_ref_channel,
 };
 pub use ptt::{PttController, PttMonitorHandle, check_input_monitoring_permission};
+pub use rtrb;
 pub use soundboard::{DecodedSoundboardClip, SoundboardTrack};
 
 /// Canonical internal voice processing sample rate (48 kHz, matching Opus RFC 6716).

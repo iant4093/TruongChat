@@ -2,6 +2,7 @@ import React from 'react';
 import { Hash, Search, X } from 'lucide-react';
 import { useChatStore } from '../../store/useChatStore';
 import { formatRelativeTime } from '../../lib/format';
+import { parseSearchQuery, toggleSearchFilterToken } from '../../lib/searchFilters';
 
 export const SearchDrawer: React.FC<{
   onJumpToMessage: (channelId: string, messageId: string) => void;
@@ -13,12 +14,44 @@ export const SearchDrawer: React.FC<{
   const activeGroupId = useChatStore((s) => s.activeGroupId);
   const channelsByGroup = useChatStore((s) => s.channelsByGroup);
   const membersByGroup = useChatStore((s) => s.membersByGroup);
+  const setSearchQuery = useChatStore((s) => s.setSearchQuery);
+  const runSearch = useChatStore((s) => s.runSearch);
   const closeSearch = useChatStore((s) => s.closeSearch);
 
   if (!searchOpen) return null;
 
   const channels = activeGroupId ? (channelsByGroup[activeGroupId] ?? []) : [];
   const members = activeGroupId ? (membersByGroup[activeGroupId] ?? []) : [];
+  const parsed = parseSearchQuery(searchQuery);
+
+  const handleToggleFilter = (token: string) => {
+    const next = toggleSearchFilterToken(searchQuery, token);
+    if (!next) {
+      setSearchQuery('');
+      closeSearch();
+      return;
+    }
+    void runSearch(next);
+  };
+
+  const handleInsertFrom = () => {
+    const input = document.querySelector<HTMLInputElement>('[data-chat-search-input="true"]');
+    const trimmed = searchQuery.trim();
+    if (!/(?:^|\s)from:/i.test(trimmed)) {
+      const next = trimmed ? `${trimmed} from:` : 'from:';
+      setSearchQuery(next);
+    }
+    if (input) {
+      input.focus();
+      const len = input.value.length;
+      window.setTimeout(() => {
+        if (document.activeElement === input) {
+          input.setSelectionRange(input.value.length, input.value.length);
+        }
+      }, 0);
+      void len;
+    }
+  };
 
   return (
     <div className="chat-search-drawer" role="region" aria-label="Search results">
@@ -37,6 +70,33 @@ export const SearchDrawer: React.FC<{
           onClick={closeSearch}
         >
           <X size={14} />
+        </button>
+      </div>
+
+      <div className="chat-search-filter-hints" aria-label="Search filter hints">
+        <button
+          type="button"
+          className={`chat-search-filter-chip${parsed.fromFilters.length > 0 ? ' is-active' : ''}`}
+          aria-pressed={parsed.fromFilters.length > 0}
+          onClick={handleInsertFrom}
+        >
+          from:Name
+        </button>
+        <button
+          type="button"
+          className={`chat-search-filter-chip${parsed.hasFile ? ' is-active' : ''}`}
+          aria-pressed={parsed.hasFile}
+          onClick={() => handleToggleFilter('has:file')}
+        >
+          has:file
+        </button>
+        <button
+          type="button"
+          className={`chat-search-filter-chip${parsed.hasLink ? ' is-active' : ''}`}
+          aria-pressed={parsed.hasLink}
+          onClick={() => handleToggleFilter('has:link')}
+        >
+          has:link
         </button>
       </div>
 

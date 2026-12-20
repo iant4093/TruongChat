@@ -3,21 +3,34 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use parking_lot::Mutex;
+use tokio::sync::mpsc as tokio_mpsc;
+use truongchat_audio_engine::rtrb::{Consumer, Producer, RingBuffer};
 use truongchat_audio_engine::{
-    AUDIO_SAMPLE_RATE_HZ, DecodedSoundboardClip, MAX_OPUS_BITRATE_KBPS, MIN_OPUS_BITRATE_KBPS,
-    PttController, VoiceEngine, enumerate_audio_devices,
+    AUDIO_FRAME_SAMPLES_20MS, AUDIO_SAMPLE_RATE_HZ, DecodedSoundboardClip, MAX_OPUS_BITRATE_KBPS,
+    MIN_OPUS_BITRATE_KBPS, PttController, VoiceEngine, enumerate_audio_devices,
 };
-use truongchat_protocol::{AudioDeviceInfo, PeerAudioLevel, PeerId, VoiceConfig};
+use truongchat_protocol::{
+    AudioDeviceInfo, PeerAudioLevel, PeerId, VoiceConfig, VoiceDatagramPacket,
+};
+use truongchat_state_crdt::now_ms;
+
+const VOICE_TICK_INTERVAL: Duration = Duration::from_millis(20);
+const LIVE_RING_CAPACITY: usize = AUDIO_FRAME_SAMPLES_20MS * 16;
 
 enum VoiceCmd {
-    StartHeadless {
+    Start {
         epoch_id: u32,
+        live_audio: bool,
     },
     Stop,
+    SetEpochId(u32),
     UpdateConfig {
         config: VoiceConfig,
         reply: mpsc::SyncSender<Result<(), String>>,
@@ -28,11 +41,28 @@ enum VoiceCmd {
         peer_id: PeerId,
         volume: f32,
     },
+    AddPeer {
+        peer_id: PeerId,
+        ssrc: u32,
+    },
+    RemovePeer {
+        peer_id: PeerId,
+    },
     PlaySoundboardClip(DecodedSoundboardClip),
+    PushInboundDatagram(VoiceDatagramPacket),
+    SetOutboundSink(Option<tokio_mpsc::UnboundedSender<VoiceDatagramPacket>>),
+    InjectCaptureFrame20ms(Box<[f32; AUDIO_FRAME_SAMPLES_20MS]>),
     SpeakingLevels {
         reply: mpsc::SyncSender<Vec<PeerAudioLevel>>,
     },
     Shutdown,
+}
+
+struct LiveIoHandles {
+    capture_rx: Consumer<f32>,
+    playback_tx: Producer<f32>,
+    _xrun_flag: Arc<AtomicBool>,
+    capture_accum: Vec<f32>,
 }
 
 /// Thread-safe handle to a real [`VoiceEngine`] instance running on a dedicated worker thread.
@@ -41,19 +71,29 @@ pub struct VoiceController {
     ptt: PttController,
     config: Mutex<VoiceConfig>,
     peer_volumes: Mutex<BTreeMap<PeerId, f32>>,
+    is_live: Arc<AtomicBool>,
+    inbound_count: Arc<AtomicU64>,
+    outbound_count: Arc<AtomicU64>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl VoiceController {
     /// Spawns a dedicated voice worker hosting a real [`VoiceEngine`].
     ///
-    /// Uses headless mode when `headless == true` (tests / CI) or falls back cleanly to headless
-    /// mode whenever live audio I/O is not active.
+    /// Uses headless mode when `live_audio == false` (tests / CI) or degrades cleanly to headless
+    /// mode whenever OS audio devices or mic permissions are unavailable.
     pub fn spawn(initial_config: VoiceConfig, local_ssrc: u32, epoch_id: u32) -> Self {
         let sanitized = sanitize_voice_config(initial_config);
         let (cmd_tx, cmd_rx) = mpsc::channel::<VoiceCmd>();
         let (ptt_tx, ptt_rx) = mpsc::sync_channel::<PttController>(1);
         let thread_cfg = sanitized.clone();
+        let is_live = Arc::new(AtomicBool::new(false));
+        let inbound_count = Arc::new(AtomicU64::new(0));
+        let outbound_count = Arc::new(AtomicU64::new(0));
+
+        let worker_live = Arc::clone(&is_live);
+        let worker_in = Arc::clone(&inbound_count);
+        let worker_out = Arc::clone(&outbound_count);
 
         let handle = thread::Builder::new()
             .name("truongchat-voice-engine".into())
@@ -63,37 +103,182 @@ impl VoiceController {
                     .expect("failed to initialize VoiceEngine");
                 let _ = ptt_tx.send(engine.ptt_controller());
 
-                while let Ok(cmd) = cmd_rx.recv() {
-                    match cmd {
-                        VoiceCmd::StartHeadless { epoch_id } => {
-                            engine.set_epoch_id(epoch_id);
-                            engine.start_headless();
+                let mut session_active = false;
+                let mut live_io: Option<LiveIoHandles> = None;
+                let mut outbound_sink: Option<tokio_mpsc::UnboundedSender<VoiceDatagramPacket>> =
+                    None;
+                let mut out_stereo = [0.0f32; AUDIO_FRAME_SAMPLES_20MS * 2];
+                let silence_mono = [0.0f32; AUDIO_FRAME_SAMPLES_20MS];
+
+                let drain_outbound =
+                    |eng: &mut VoiceEngine,
+                     sink: &Option<tokio_mpsc::UnboundedSender<VoiceDatagramPacket>>,
+                     counter: &AtomicU64| {
+                        while let Some(pkt) = eng.pop_outbound_datagram() {
+                            counter.fetch_add(1, Ordering::Relaxed);
+                            if let Some(tx) = sink {
+                                let _ = tx.send(pkt);
+                            }
                         }
-                        VoiceCmd::Stop => {
-                            engine.stop();
+                    };
+
+                loop {
+                    let cmd_opt = if session_active {
+                        match cmd_rx.recv_timeout(VOICE_TICK_INTERVAL) {
+                            Ok(cmd) => Some(cmd),
+                            Err(RecvTimeoutError::Timeout) => None,
+                            Err(RecvTimeoutError::Disconnected) => break,
                         }
-                        VoiceCmd::UpdateConfig { config, reply } => {
-                            let res = engine.update_config(config).map_err(|e| e.to_string());
-                            let _ = reply.send(res);
+                    } else {
+                        match cmd_rx.recv() {
+                            Ok(cmd) => Some(cmd),
+                            Err(_) => break,
                         }
-                        VoiceCmd::SetMuted(muted) => {
-                            engine.set_muted(muted);
+                    };
+
+                    if let Some(cmd) = cmd_opt {
+                        match cmd {
+                            VoiceCmd::Start {
+                                epoch_id,
+                                live_audio,
+                            } => {
+                                engine.set_epoch_id(epoch_id);
+                                live_io = None;
+                                worker_live.store(false, Ordering::Relaxed);
+                                if live_audio {
+                                    let (cap_tx, cap_rx) =
+                                        RingBuffer::<f32>::new(LIVE_RING_CAPACITY);
+                                    let (pb_tx, pb_rx) = RingBuffer::<f32>::new(LIVE_RING_CAPACITY);
+                                    let xrun = Arc::new(AtomicBool::new(false));
+                                    let xrun_clone = Arc::clone(&xrun);
+                                    let start_res = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| {
+                                            engine.start_live(cap_tx, pb_rx, xrun_clone)
+                                        }),
+                                    );
+                                    match start_res {
+                                        Ok(Ok(_watcher_rx)) => {
+                                            worker_live.store(true, Ordering::Relaxed);
+                                            live_io = Some(LiveIoHandles {
+                                                capture_rx: cap_rx,
+                                                playback_tx: pb_tx,
+                                                _xrun_flag: xrun,
+                                                capture_accum: Vec::with_capacity(
+                                                    AUDIO_FRAME_SAMPLES_20MS * 2,
+                                                ),
+                                            });
+                                        }
+                                        Ok(Err(err)) => {
+                                            tracing::debug!(
+                                                error = %err,
+                                                "live cpal audio unavailable; falling back to headless voice mode"
+                                            );
+                                            engine.start_headless();
+                                        }
+                                        Err(_) => {
+                                            tracing::warn!(
+                                                "live cpal audio startup panicked; falling back to headless voice mode"
+                                            );
+                                            engine.start_headless();
+                                        }
+                                    }
+                                } else {
+                                    engine.start_headless();
+                                }
+                                session_active = true;
+                            }
+                            VoiceCmd::Stop => {
+                                engine.stop();
+                                live_io = None;
+                                worker_live.store(false, Ordering::Relaxed);
+                                session_active = false;
+                            }
+                            VoiceCmd::SetEpochId(epoch_id) => {
+                                engine.set_epoch_id(epoch_id);
+                            }
+                            VoiceCmd::UpdateConfig { config, reply } => {
+                                let res = engine.update_config(config).map_err(|e| e.to_string());
+                                let _ = reply.send(res);
+                            }
+                            VoiceCmd::SetMuted(muted) => {
+                                engine.set_muted(muted);
+                            }
+                            VoiceCmd::SetDeafened(deafened) => {
+                                engine.set_deafened(deafened);
+                            }
+                            VoiceCmd::SetPeerVolume { peer_id, volume } => {
+                                engine.set_peer_volume(&peer_id, volume);
+                            }
+                            VoiceCmd::AddPeer { peer_id, ssrc } => {
+                                if let Err(err) = engine.add_peer(peer_id, ssrc) {
+                                    tracing::debug!(
+                                        error = %err,
+                                        "failed to add remote peer to voice mixer"
+                                    );
+                                }
+                            }
+                            VoiceCmd::RemovePeer { peer_id } => {
+                                engine.remove_peer(&peer_id);
+                            }
+                            VoiceCmd::PlaySoundboardClip(clip) => {
+                                engine.play_soundboard_clip(clip);
+                            }
+                            VoiceCmd::PushInboundDatagram(pkt) => {
+                                if engine.push_inbound_datagram(pkt) {
+                                    worker_in.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            VoiceCmd::SetOutboundSink(sink) => {
+                                outbound_sink = sink;
+                            }
+                            VoiceCmd::InjectCaptureFrame20ms(frame) => {
+                                if engine.process_capture_frame_20ms(&frame).is_ok() {
+                                    drain_outbound(&mut engine, &outbound_sink, &worker_out);
+                                }
+                            }
+                            VoiceCmd::SpeakingLevels { reply } => {
+                                let _ = reply.send(engine.speaking_levels());
+                            }
+                            VoiceCmd::Shutdown => {
+                                engine.stop();
+                                worker_live.store(false, Ordering::Relaxed);
+                                break;
+                            }
                         }
-                        VoiceCmd::SetDeafened(deafened) => {
-                            engine.set_deafened(deafened);
+                    }
+
+                    if session_active {
+                        if let Some(io) = live_io.as_mut() {
+                            while let Ok(sample) = io.capture_rx.pop() {
+                                io.capture_accum.push(sample);
+                                if io.capture_accum.len() >= AUDIO_FRAME_SAMPLES_20MS {
+                                    let mut frame = [0.0f32; AUDIO_FRAME_SAMPLES_20MS];
+                                    frame.copy_from_slice(
+                                        &io.capture_accum[..AUDIO_FRAME_SAMPLES_20MS],
+                                    );
+                                    io.capture_accum.drain(..AUDIO_FRAME_SAMPLES_20MS);
+                                    if engine.process_capture_frame_20ms(&frame).is_ok() {
+                                        drain_outbound(&mut engine, &outbound_sink, &worker_out);
+                                    }
+                                }
+                            }
+                        } else if engine.has_active_soundboard()
+                            && engine.process_capture_frame_20ms(&silence_mono).is_ok()
+                        {
+                            drain_outbound(&mut engine, &outbound_sink, &worker_out);
                         }
-                        VoiceCmd::SetPeerVolume { peer_id, volume } => {
-                            engine.set_peer_volume(&peer_id, volume);
+
+                        if engine.queued_inbound_count() > 0 {
+                            engine.drain_inbound_to_jitter(now_ms());
                         }
-                        VoiceCmd::PlaySoundboardClip(clip) => {
-                            engine.play_soundboard_clip(clip);
-                        }
-                        VoiceCmd::SpeakingLevels { reply } => {
-                            let _ = reply.send(engine.speaking_levels());
-                        }
-                        VoiceCmd::Shutdown => {
-                            engine.stop();
-                            break;
+                        if engine.render_playback_frame_20ms(&mut out_stereo).is_ok()
+                            && let Some(io) = live_io.as_mut()
+                        {
+                            for &s in &out_stereo {
+                                if io.playback_tx.push(s).is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -109,6 +294,9 @@ impl VoiceController {
             ptt,
             config: Mutex::new(sanitized),
             peer_volumes: Mutex::new(BTreeMap::new()),
+            is_live,
+            inbound_count,
+            outbound_count,
             worker: Mutex::new(Some(handle)),
         }
     }
@@ -154,9 +342,71 @@ impl VoiceController {
         Ok(sanitized)
     }
 
-    /// Starts the engine for an active voice room (headless DSP/mixer mode).
+    /// Starts the engine for an active voice room in headless DSP/mixer mode.
     pub fn start_voice_session(&self, epoch_id: u32) {
-        let _ = self.cmd_tx.send(VoiceCmd::StartHeadless { epoch_id });
+        self.start_voice_session_with_mode(epoch_id, false);
+    }
+
+    /// Starts the engine for an active voice room, optionally attempting live OS `cpal` audio
+    /// (falling back seamlessly to headless mode when no device or permission is available).
+    pub fn start_voice_session_with_mode(&self, epoch_id: u32, live_audio: bool) {
+        let _ = self.cmd_tx.send(VoiceCmd::Start {
+            epoch_id,
+            live_audio,
+        });
+    }
+
+    /// Updates the encryption epoch ID stamped on outbound [`VoiceDatagramPacket`]s.
+    pub fn set_epoch_id(&self, epoch_id: u32) {
+        let _ = self.cmd_tx.send(VoiceCmd::SetEpochId(epoch_id));
+    }
+
+    /// Returns `true` if live OS `cpal` capture/playback is currently active.
+    #[must_use]
+    pub fn is_live_audio(&self) -> bool {
+        self.is_live.load(Ordering::Relaxed)
+    }
+
+    /// Registers a remote peer and its deterministic SSRC in the voice jitter/mixer graph.
+    pub fn add_peer(&self, peer_id: PeerId, ssrc: u32) {
+        let _ = self.cmd_tx.send(VoiceCmd::AddPeer { peer_id, ssrc });
+    }
+
+    /// Removes a remote peer from the voice jitter/mixer graph.
+    pub fn remove_peer(&self, peer_id: PeerId) {
+        let _ = self.cmd_tx.send(VoiceCmd::RemovePeer { peer_id });
+    }
+
+    /// Pushes an authenticated/decrypted inbound [`VoiceDatagramPacket`] into the jitter RX ring.
+    pub fn push_inbound_datagram(&self, packet: VoiceDatagramPacket) {
+        let _ = self.cmd_tx.send(VoiceCmd::PushInboundDatagram(packet));
+    }
+
+    /// Attaches (or clears) the outbound [`VoiceDatagramPacket`] sink pumped to `/truongchat/media/1`.
+    pub fn set_outbound_datagram_sink(
+        &self,
+        sink: Option<tokio_mpsc::UnboundedSender<VoiceDatagramPacket>>,
+    ) {
+        let _ = self.cmd_tx.send(VoiceCmd::SetOutboundSink(sink));
+    }
+
+    /// Feeds one 20 ms 48 kHz mono PCM frame through DSP + Opus encode + outbound sink.
+    pub fn inject_capture_frame_20ms(&self, mono_pcm_960: [f32; AUDIO_FRAME_SAMPLES_20MS]) {
+        let _ = self
+            .cmd_tx
+            .send(VoiceCmd::InjectCaptureFrame20ms(Box::new(mono_pcm_960)));
+    }
+
+    /// Total inbound datagrams accepted into the voice engine RX ring.
+    #[must_use]
+    pub fn inbound_datagram_count(&self) -> u64 {
+        self.inbound_count.load(Ordering::Relaxed)
+    }
+
+    /// Total outbound datagrams emitted by the voice engine TX ring.
+    #[must_use]
+    pub fn outbound_datagram_count(&self) -> u64 {
+        self.outbound_count.load(Ordering::Relaxed)
     }
 
     /// Stops the active voice session and clears playing soundboard clips.

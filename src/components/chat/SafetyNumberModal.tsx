@@ -1,11 +1,16 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Copy, Shield, ShieldCheck, X } from 'lucide-react';
+import { AlertTriangle, Check, Copy, Shield, ShieldCheck, X } from 'lucide-react';
 import type { PeerId, PeerSafetyNumber } from '../../types/ipc';
 import { daemonRequest, hasVariant } from '../../lib/daemonClient';
 import { copyText } from '../../lib/clipboard';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { toast } from '../../store/feedback';
 import { useChatStore } from '../../store/useChatStore';
+import {
+  deleteSessionVerifiedFingerprint,
+  getSessionVerifiedFingerprint,
+  setSessionVerifiedFingerprint,
+} from '../../lib/safetySession';
 
 export interface SafetyNumberModalProps {
   peerId: PeerId | null;
@@ -23,6 +28,7 @@ export const SafetyNumberModal: React.FC<SafetyNumberModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [toggling, setToggling] = useState(false);
+  const [keyChanged, setKeyChanged] = useState(false);
 
   const setPeerVerified = useChatStore((s) => s.setPeerVerified);
   const setPeerVerifiedCached = useChatStore((s) => s.setPeerVerifiedCached);
@@ -54,18 +60,30 @@ export const SafetyNumberModal: React.FC<SafetyNumberModalProps> = ({
       setSafety(null);
       setError(null);
       setCopied(false);
+      setKeyChanged(false);
       return;
     }
     let cancelled = false;
     setLoading(true);
     setError(null);
     setCopied(false);
+    setKeyChanged(false);
     void daemonRequest({ GetPeerSafetyNumber: { peer_id: peerId } })
       .then((res) => {
         if (cancelled) return;
         if (hasVariant(res, 'PeerSafetyNumber')) {
-          setSafety(res.PeerSafetyNumber);
-          setPeerVerifiedCached(peerId, res.PeerSafetyNumber.verified);
+          const next = res.PeerSafetyNumber;
+          const prevFingerprint = getSessionVerifiedFingerprint(peerId);
+          if (prevFingerprint && prevFingerprint !== next.fingerprint) {
+            setKeyChanged(true);
+          } else {
+            setKeyChanged(false);
+            if (next.verified) {
+              setSessionVerifiedFingerprint(peerId, next.fingerprint);
+            }
+          }
+          setSafety(next);
+          setPeerVerifiedCached(peerId, next.verified);
         } else if (hasVariant(res, 'Error')) {
           setError(res.Error.message);
         } else {
@@ -108,6 +126,12 @@ export const SafetyNumberModal: React.FC<SafetyNumberModalProps> = ({
       toast.error(res.error ?? 'Could not update verification status.');
       return;
     }
+    if (nextVerified) {
+      setSessionVerifiedFingerprint(peerId, safety.fingerprint);
+    } else {
+      deleteSessionVerifiedFingerprint(peerId);
+    }
+    setKeyChanged(false);
     setSafety({
       ...safety,
       verified: nextVerified,
@@ -158,6 +182,20 @@ export const SafetyNumberModal: React.FC<SafetyNumberModalProps> = ({
             </div>
           ) : safety ? (
             <>
+              {keyChanged && (
+                <div
+                  className="chat-safety-warning"
+                  role="alert"
+                  data-testid="safety-key-change-warning"
+                >
+                  <AlertTriangle size={15} className="chat-safety-warning-icon" />
+                  <span>
+                    Safety number changed for <strong>{peerName}</strong>. Verify these digits
+                    out-of-band before sharing sensitive details.
+                  </span>
+                </div>
+              )}
+
               <div className="chat-safety-status">
                 {safety.verified ? (
                   <span className="badge badge-ok chat-security-badge">

@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { getDaemonStatus } from './lib/daemonClient';
 import { useAppStore } from './store/useAppStore';
 import { useChatStore } from './store/useChatStore';
@@ -23,11 +24,21 @@ import { VoiceStage } from './components/chat/VoiceStage';
 import { RightInspector } from './components/chat/RightInspector';
 import { GroupModals } from './components/chat/GroupModals';
 import { QuickSwitcherModal } from './components/chat/QuickSwitcherModal';
-import { ScreenShareModal } from './components/chat/ScreenShareModal';
-import { SettingsModal } from './components/chat/SettingsModal';
 import { WelcomeView } from './components/chat/WelcomeView';
 import { LockScreen } from './components/chat/LockScreen';
-import { SafetyNumberModal } from './components/chat/SafetyNumberModal';
+
+const ScreenShareModal = React.lazy(() =>
+  import('./components/chat/ScreenShareModal').then((m) => ({ default: m.ScreenShareModal })),
+);
+const SettingsModal = React.lazy(() =>
+  import('./components/chat/SettingsModal').then((m) => ({ default: m.SettingsModal })),
+);
+const SafetyNumberModal = React.lazy(() =>
+  import('./components/chat/SafetyNumberModal').then((m) => ({ default: m.SafetyNumberModal })),
+);
+const ShortcutsModal = React.lazy(() =>
+  import('./components/chat/ShortcutsModal').then((m) => ({ default: m.ShortcutsModal })),
+);
 
 const inTauri = () => '__TAURI_INTERNALS__' in window;
 const nativeMacTitlebar = typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
@@ -56,6 +67,11 @@ export const App: React.FC = () => {
   const sidebarWidth = useChatStore((s) => s.sidebarWidth);
   const screenShareModalOpen = useChatStore((s) => s.screenShareModalOpen);
   const setScreenShareModalOpen = useChatStore((s) => s.setScreenShareModalOpen);
+  const shortcutsModalOpen = useChatStore((s) => s.shortcutsModalOpen);
+  const setShortcutsModalOpen = useChatStore((s) => s.setShortcutsModalOpen);
+  const unreadByChannel = useChatStore((s) => s.unreadByChannel);
+  const mutedChannelIds = useChatStore((s) => s.mutedChannelIds);
+  const channelsByGroup = useChatStore((s) => s.channelsByGroup);
   const pttEnabled = useChatStore((s) => s.audioPrefs.pttEnabled);
   const pttKeybind = useChatStore((s) => s.audioPrefs.pttKeybind);
   const setPttActive = useChatStore((s) => s.setPttActive);
@@ -153,6 +169,71 @@ export const App: React.FC = () => {
     };
   }, [lockStatus.enabled, lockStatus.locked, lockStatus.auto_lock_minutes, touchActivity]);
 
+  // Keep window title in sync with unread count + active channel when unlocked.
+  // Never leak channel names or unread counts while locked. Also guards against the synced
+  // appShell `followPageInTitle` timer overwriting `document.title` back to bare "TruongChat".
+  useEffect(() => {
+    const applyTitle = (next: string) => {
+      if (document.title !== next) {
+        document.title = next;
+      }
+      if (inTauri()) {
+        void getCurrentWindow()
+          .setTitle(next)
+          .catch(() => {});
+      }
+    };
+
+    let expectedTitle = 'TruongChat';
+    if (!lockStatus.locked) {
+      const hasChannelEntries = Object.keys(unreadByChannel).length > 0;
+      const channelUnreadSum = Object.entries(unreadByChannel).reduce(
+        (acc, [cid, count]) => acc + (mutedChannelIds[cid] || count <= 0 ? 0 : count),
+        0,
+      );
+      const totalUnread = hasChannelEntries
+        ? channelUnreadSum
+        : groups.reduce((acc, g) => acc + Math.max(0, g.unread_count), 0);
+      const activeChannel =
+        activeGroupId && activeChannelId
+          ? (channelsByGroup[activeGroupId] ?? []).find((c) => c.id === activeChannelId)
+          : undefined;
+      const prefix = totalUnread > 0 ? `(${totalUnread}) ` : '';
+      const suffix = activeChannel
+        ? ` · ${activeChannel.kind === 'Voice' ? activeChannel.name : `#${activeChannel.name}`}`
+        : '';
+      expectedTitle = `${prefix}TruongChat${suffix}`;
+    }
+
+    applyTitle(expectedTitle);
+
+    const titleEl = document.querySelector('title');
+    if (!titleEl || typeof MutationObserver === 'undefined') return;
+    const observer = new MutationObserver(() => {
+      if (document.title !== expectedTitle) {
+        applyTitle(expectedTitle);
+      }
+    });
+    observer.observe(titleEl, { childList: true, characterData: true, subtree: true });
+    return () => {
+      observer.disconnect();
+    };
+  }, [
+    lockStatus.locked,
+    unreadByChannel,
+    mutedChannelIds,
+    groups,
+    activeGroupId,
+    activeChannelId,
+    channelsByGroup,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      document.title = 'TruongChat';
+    };
+  }, []);
+
   // Type-anywhere-to-chat: typing a printable key with no modal/input/control focused focuses the composer.
   useEffect(() => {
     const isInteractiveOrEditable = (el: EventTarget | null): boolean => {
@@ -188,6 +269,7 @@ export const App: React.FC = () => {
         st.stageMode === 'voice' ||
         st.activeModal !== null ||
         st.quickSwitcherOpen ||
+        st.shortcutsModalOpen ||
         st.screenShareModalOpen ||
         st.safetyNumberPeerId !== null
       ) {
@@ -242,6 +324,33 @@ export const App: React.FC = () => {
         return;
       }
 
+      if (mod && !e.altKey && !e.shiftKey && (key === '/' || e.code === 'Slash')) {
+        const target = e.target;
+        const isEditable =
+          target instanceof HTMLElement &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable);
+        if (!isEditable) {
+          e.preventDefault();
+          st.setShortcutsModalOpen(!st.shortcutsModalOpen);
+        }
+        return;
+      }
+
+      if (mod && !e.altKey && !e.shiftKey && key === 'f') {
+        const searchInput = document.querySelector<HTMLInputElement>(
+          '[data-chat-search-input="true"]',
+        );
+        if (searchInput && st.groups.length > 0) {
+          e.preventDefault();
+          searchInput.focus();
+          searchInput.select();
+        }
+        return;
+      }
+
       if (mod && e.shiftKey && !e.altKey && key === 'm') {
         e.preventDefault();
         void st.toggleMute();
@@ -265,6 +374,7 @@ export const App: React.FC = () => {
         const hasModal =
           st.activeModal !== null ||
           st.quickSwitcherOpen ||
+          st.shortcutsModalOpen ||
           st.screenShareModalOpen ||
           st.safetyNumberPeerId !== null ||
           useAppStore.getState().page === 'settings' ||
@@ -455,16 +565,30 @@ export const App: React.FC = () => {
 
       <GroupModals />
       <QuickSwitcherModal />
-      <ScreenShareModal
-        open={screenShareModalOpen}
-        onClose={() => setScreenShareModalOpen(false)}
-      />
-      <SettingsModal open={page === 'settings'} onClose={() => setPage('home')} />
-      <SafetyNumberModal
-        peerId={safetyNumberPeerId}
-        peerName={safetyNumberPeerName}
-        onClose={() => openSafetyNumber(null)}
-      />
+      <Suspense fallback={null}>
+        {shortcutsModalOpen && (
+          <ShortcutsModal
+            open={shortcutsModalOpen}
+            onClose={() => setShortcutsModalOpen(false)}
+          />
+        )}
+        {screenShareModalOpen && (
+          <ScreenShareModal
+            open={screenShareModalOpen}
+            onClose={() => setScreenShareModalOpen(false)}
+          />
+        )}
+        {page === 'settings' && (
+          <SettingsModal open={page === 'settings'} onClose={() => setPage('home')} />
+        )}
+        {safetyNumberPeerId !== null && (
+          <SafetyNumberModal
+            peerId={safetyNumberPeerId}
+            peerName={safetyNumberPeerName}
+            onClose={() => openSafetyNumber(null)}
+          />
+        )}
+      </Suspense>
 
       <FeedbackHost floatingToasts={true} />
       <ContextMenuHost onError={(err, title) => toast.error(err, title)} />

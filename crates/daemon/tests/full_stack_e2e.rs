@@ -1073,3 +1073,324 @@ async fn full_two_peer_real_stack_e2e_all_eight_stages() {
     let _ = std::fs::remove_dir_all(&bob_dir);
     let _ = std::fs::remove_dir_all(&io_dir);
 }
+
+#[tokio::test]
+async fn live_two_peer_voice_and_remote_video_e2e() {
+    let alice_dir = unique_temp_dir("live-media-alice");
+    let bob_dir = unique_temp_dir("live-media-bob");
+    let alice_store: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let bob_store: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+
+    let mut alice = PeerHarness::start(alice_dir.clone(), Arc::clone(&alice_store), "alice").await;
+    let mut bob = PeerHarness::start(bob_dir.clone(), Arc::clone(&bob_store), "bob").await;
+
+    let DaemonResponse::Identity(alice_id) = alice.req(DaemonRequest::GetIdentity).await else {
+        panic!("expected alice identity");
+    };
+    let DaemonResponse::Identity(bob_id) = bob.req(DaemonRequest::GetIdentity).await else {
+        panic!("expected bob identity");
+    };
+
+    // 1. Alice creates a group and Bob joins via signed invite ticket over real loopback QUIC.
+    let DaemonResponse::GroupCreated(group) = alice
+        .req(DaemonRequest::CreateGroup {
+            name: "Live Media Squad".into(),
+            description: Some("2-peer encrypted voice & 4K60 screen-share test".into()),
+        })
+        .await
+    else {
+        panic!("expected GroupCreated");
+    };
+    let group_id = group.id.clone();
+
+    let DaemonResponse::Channels(alice_channels) = alice
+        .req(DaemonRequest::ListChannels {
+            group_id: group_id.clone(),
+        })
+        .await
+    else {
+        panic!("expected alice channels");
+    };
+    let voice_ch = alice_channels
+        .iter()
+        .find(|c| c.kind == ChannelKind::Voice)
+        .expect("default voice channel")
+        .clone();
+
+    let DaemonResponse::InviteTicket { ticket, .. } = alice
+        .req(DaemonRequest::CreateInviteTicket {
+            group_id: group_id.clone(),
+            ttl_secs: 300,
+        })
+        .await
+    else {
+        panic!("expected InviteTicket");
+    };
+    let DaemonResponse::GroupCreated(_) =
+        bob.req(DaemonRequest::JoinGroupByTicket { ticket }).await
+    else {
+        panic!("expected bob GroupCreated");
+    };
+
+    // Ensure both peers see each other as members & gossip neighbors are connected.
+    wait_for(
+        Duration::from_secs(15),
+        "both peers see 2 members",
+        || async {
+            let alice_ok = matches!(
+                alice.req(DaemonRequest::ListMembers { group_id: group_id.clone() }).await,
+                DaemonResponse::Members(ref m) if m.len() == 2
+            );
+            let bob_ok = matches!(
+                bob.req(DaemonRequest::ListMembers { group_id: group_id.clone() }).await,
+                DaemonResponse::Members(ref m) if m.len() == 2
+            );
+            alice_ok && bob_ok
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // 2. Security check: DownloadBlob must reject path traversal (`..`).
+    let traversal = bob
+        .req(DaemonRequest::DownloadBlob {
+            blob_hash: truongchat_protocol::BlobHash::from_bytes([0u8; 32]),
+            destination_path: "../escaped.bin".into(),
+        })
+        .await;
+    assert!(
+        matches!(traversal, DaemonResponse::Error { ref code, .. } if code == "invalid_destination"),
+        "expected invalid_destination for '..' traversal, got {traversal:?}"
+    );
+
+    // 3. Alice joins Lounge -> Bob receives Alice via encrypted VoiceRosterUpdate gossip!
+    let DaemonResponse::VoiceJoined(_) = alice
+        .req(DaemonRequest::JoinVoiceChannel {
+            group_id: group_id.clone(),
+            channel_id: voice_ch.id.clone(),
+        })
+        .await
+    else {
+        panic!("expected alice VoiceJoined");
+    };
+
+    let _bob_saw_alice = recv_matching_event(
+        &mut bob.events,
+        Duration::from_secs(15),
+        "bob sees alice in Lounge",
+        |evt| {
+            matches!(
+                evt,
+                DaemonEvent::VoicePresenceChanged(snap)
+                    if snap.group_id == group_id
+                        && snap.channel_id == voice_ch.id
+                        && snap.participants.iter().any(|p| p.peer_id == alice_id.peer_id)
+            )
+        },
+    )
+    .await;
+
+    // 4. Bob joins Lounge -> Alice sees BOTH Alice and Bob (no roster clobbering!).
+    let DaemonResponse::VoiceJoined(_) = bob
+        .req(DaemonRequest::JoinVoiceChannel {
+            group_id: group_id.clone(),
+            channel_id: voice_ch.id.clone(),
+        })
+        .await
+    else {
+        panic!("expected bob VoiceJoined");
+    };
+    let _alice_saw_bob = recv_matching_event(
+        &mut alice.events,
+        Duration::from_secs(15),
+        "alice sees bob in Lounge",
+        |evt| {
+            matches!(
+                evt,
+                DaemonEvent::VoicePresenceChanged(snap)
+                    if snap.group_id == group_id
+                        && snap.channel_id == voice_ch.id
+                        && snap.participants.iter().any(|p| p.peer_id == bob_id.peer_id)
+            )
+        },
+    )
+    .await;
+
+    // 5. Alice mutes -> Bob sees Alice muted: true in real time!
+    assert_eq!(
+        alice
+            .req(DaemonRequest::SetVoiceState {
+                muted: true,
+                deafened: false,
+            })
+            .await,
+        DaemonResponse::Ack
+    );
+    let _bob_saw_mute = recv_matching_event(
+        &mut bob.events,
+        Duration::from_secs(15),
+        "bob sees alice muted",
+        |evt| {
+            matches!(
+                evt,
+                DaemonEvent::VoicePresenceChanged(snap)
+                    if snap.group_id == group_id
+                        && snap
+                            .participants
+                            .iter()
+                            .any(|p| p.peer_id == alice_id.peer_id && p.muted)
+            )
+        },
+    )
+    .await;
+
+    // 6. Alice triggers a soundboard clip -> real Opus VoiceDatagramPacket encrypted under TCVM
+    //    travels over `/truongchat/media/1` QUIC datagrams to Bob -> Bob decodes & emits AudioLevels!
+    assert_eq!(
+        alice
+            .req(DaemonRequest::SetVoiceState {
+                muted: false,
+                deafened: false,
+            })
+            .await,
+        DaemonResponse::Ack
+    );
+    assert_eq!(
+        alice
+            .req(DaemonRequest::PlaySoundboardClip {
+                group_id: group_id.clone(),
+                clip_id: "live-e2e-chime".into(),
+            })
+            .await,
+        DaemonResponse::Ack
+    );
+    let _bob_levels = recv_matching_event(
+        &mut bob.events,
+        Duration::from_secs(15),
+        "bob receives audible Alice AudioLevels from decoded TCVM Opus datagram",
+        |evt| {
+            matches!(
+                evt,
+                DaemonEvent::AudioLevels(levels)
+                    if levels.iter().any(|l| l.peer_id == alice_id.peer_id && l.is_speaking && l.rms_db > -60.0)
+            )
+        },
+    )
+    .await;
+
+    // 7. Alice starts screen share -> Bob sees LIVE via VoiceRosterUpdate -> Bob calls WatchStream
+    //    -> Bob receives Alice's remote TCMV-encrypted GoP frames over `/truongchat/media/1` and
+    //    sees a real `TCV1` keyframe arrive on BOB's own authenticated loopback WS!
+    let mut bob_ws =
+        connect_loopback_ws(&bob.ready.loopback_ws_url, &bob.ready.loopback_ws_token).await;
+
+    assert_eq!(
+        alice
+            .req(DaemonRequest::StartScreenShareWithConfig {
+                group_id: group_id.clone(),
+                channel_id: voice_ch.id.clone(),
+                config: ScreenShareConfig {
+                    source_id: "display-1".into(),
+                    include_app_audio: false,
+                    target_fps: 60,
+                    max_bitrate_kbps: 20_000,
+                    preferred_codec: VideoCodec::Hevc,
+                    hdr_to_sdr: false,
+                },
+            })
+            .await,
+        DaemonResponse::Ack
+    );
+    let _bob_saw_live = recv_matching_event(
+        &mut bob.events,
+        Duration::from_secs(15),
+        "bob sees alice LIVE",
+        |evt| {
+            matches!(
+                evt,
+                DaemonEvent::VoicePresenceChanged(snap)
+                    if snap.group_id == group_id
+                        && snap.active_screen_sharer.as_ref() == Some(&alice_id.peer_id)
+            )
+        },
+    )
+    .await;
+
+    assert_eq!(
+        bob.req(DaemonRequest::WatchStream {
+            group_id: group_id.clone(),
+            channel_id: voice_ch.id.clone(),
+            streamer_peer_id: alice_id.peer_id.clone(),
+            capabilities: ViewerCodecCapabilities {
+                supports_av1_hw: true,
+                supports_hevc_hw: true,
+                supports_h264_hw: true,
+                max_width: 3840,
+                max_height: 2160,
+            },
+        })
+        .await,
+        DaemonResponse::Ack
+    );
+
+    let remote_packet = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let (opcode, payload) = read_server_ws_frame(&mut bob_ws).await;
+            if opcode == 0x2
+                && let Ok(pkt) = LoopbackVideoPacket::decode_ws_binary(&payload)
+                && pkt.is_keyframe
+            {
+                return pkt;
+            }
+        }
+    })
+    .await
+    .expect("Bob must receive remote TCV1 keyframe from Alice over /truongchat/media/1");
+    assert!(remote_packet.is_keyframe);
+    assert!(!remote_packet.payload.is_empty());
+
+    // Verify StopWatchingStream cleanly unsubscribes Bob from Alice's relay tree.
+    assert_eq!(
+        bob.req(DaemonRequest::StopWatchingStream).await,
+        DaemonResponse::Ack
+    );
+    let _alice_saw_unsub = recv_matching_event(
+        &mut alice.events,
+        Duration::from_secs(15),
+        "alice removes bob from relay tree after StopWatchingStream",
+        |evt| {
+            matches!(
+                evt,
+                DaemonEvent::RelayTreeUpdated(tree)
+                    if !tree.nodes.iter().any(|n| n.peer_id == bob_id.peer_id)
+            )
+        },
+    )
+    .await;
+
+    // 8. Alice leaves voice -> Bob sees Alice removed from VoicePresenceChanged!
+    assert_eq!(
+        alice.req(DaemonRequest::LeaveVoiceChannel).await,
+        DaemonResponse::Ack
+    );
+    let _bob_saw_leave = recv_matching_event(
+        &mut bob.events,
+        Duration::from_secs(15),
+        "bob sees alice leave Lounge",
+        |evt| {
+            matches!(
+                evt,
+                DaemonEvent::VoicePresenceChanged(snap)
+                    if snap.group_id == group_id
+                        && snap.channel_id == voice_ch.id
+                        && !snap.participants.iter().any(|p| p.peer_id == alice_id.peer_id)
+            )
+        },
+    )
+    .await;
+
+    alice.shutdown().await;
+    bob.shutdown().await;
+    let _ = std::fs::remove_dir_all(&alice_dir);
+    let _ = std::fs::remove_dir_all(&bob_dir);
+}

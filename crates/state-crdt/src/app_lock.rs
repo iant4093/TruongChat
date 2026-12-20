@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use chacha20poly1305::aead::{Aead, AeadInOut, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use truongchat_protocol::AppLockStatus;
@@ -188,6 +188,17 @@ impl StorageKey {
             .transpose()
     }
 
+    /// Creates a reusable zero-allocation text decryptor that amortizes ChaCha20-Poly1305 key
+    /// schedule setup across bulk unlock / `:memory:` FTS5 rebuild loops and zeroizes its scratch
+    /// buffer on drop.
+    #[must_use]
+    pub fn new_text_decryptor(&self) -> StorageTextDecryptor {
+        StorageTextDecryptor {
+            cipher: ChaCha20Poly1305::new(&Key::from(self.0)),
+            buf: Vec::with_capacity(512),
+        }
+    }
+
     /// Decrypts an optional UTF-8 string column, preserving `None` as SQL `NULL`.
     pub fn decrypt_opt_text_at_rest(
         &self,
@@ -197,6 +208,68 @@ impl StorageKey {
         stored
             .map(|s| self.decrypt_text_at_rest(domain_aad, &s))
             .transpose()
+    }
+}
+
+/// Reusable bulk decryptor for `"TCAT1:"` columns with zero per-row heap allocations and
+/// automatic scratch buffer zeroization on drop.
+pub struct StorageTextDecryptor {
+    cipher: ChaCha20Poly1305,
+    buf: Vec<u8>,
+}
+
+impl StorageTextDecryptor {
+    /// Decrypts `stored` in place using `domain_aad`, returning a `&str` borrowed from the
+    /// reusable internal scratch buffer.
+    pub fn decrypt_str<'a>(
+        &'a mut self,
+        domain_aad: &[u8],
+        stored: &str,
+    ) -> Result<&'a str, StateCrdtError> {
+        let b64 = stored.strip_prefix(AT_REST_TEXT_PREFIX).ok_or_else(|| {
+            StateCrdtError::Crypto("expected TCAT1: prefix on encrypted text column".into())
+        })?;
+        self.buf.clear();
+        BASE64_STD
+            .decode_vec(b64, &mut self.buf)
+            .map_err(|e| StateCrdtError::Crypto(format!("invalid base64 in TCAT1 column: {e}")))?;
+        if !StorageKey::is_encrypted_at_rest(&self.buf)
+            || self.buf.len() < AT_REST_HEADER_BYTES + 16
+        {
+            return Err(StateCrdtError::Crypto(
+                "invalid or truncated TCAT encrypted-at-rest payload".into(),
+            ));
+        }
+        let mut nonce_bytes = [0u8; 12];
+        nonce_bytes.copy_from_slice(&self.buf[AT_REST_MAGIC.len()..AT_REST_HEADER_BYTES]);
+        let tag_start = self.buf.len() - 16;
+        let mut tag_bytes = [0u8; 16];
+        tag_bytes.copy_from_slice(&self.buf[tag_start..]);
+        let ct = &mut self.buf[AT_REST_HEADER_BYTES..tag_start];
+        if self
+            .cipher
+            .decrypt_inout_detached(
+                &Nonce::from(nonce_bytes),
+                domain_aad,
+                ct.into(),
+                &Tag::from(tag_bytes),
+            )
+            .is_err()
+        {
+            zeroize_bytes(&mut self.buf);
+            self.buf.clear();
+            return Err(StateCrdtError::Crypto(
+                "failed to decrypt local data (wrong key or corrupted file)".into(),
+            ));
+        }
+        std::str::from_utf8(&self.buf[AT_REST_HEADER_BYTES..tag_start])
+            .map_err(|e| StateCrdtError::Crypto(format!("decrypted column is invalid UTF-8: {e}")))
+    }
+}
+
+impl Drop for StorageTextDecryptor {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.buf);
     }
 }
 

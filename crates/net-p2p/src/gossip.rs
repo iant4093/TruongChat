@@ -250,6 +250,74 @@ impl EphemeralCache {
             .insert(group_id, (entries, now + VOICE_ROSTER_TTL));
     }
 
+    /// Merges an authenticated sender's [`VoiceRosterEntry`] update into the group's ephemeral
+    /// roster without clobbering other active peers.
+    ///
+    /// Returns `(updated_roster, affected_channel_id)`.
+    pub fn merge_voice_roster_update(
+        &self,
+        group_id: GroupId,
+        sender_peer_id: &PeerId,
+        filtered_entries: Vec<VoiceRosterEntry>,
+    ) -> (Vec<VoiceRosterEntry>, Option<ChannelId>) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock();
+        inner.voice.retain(|_, (_, exp)| *exp > now);
+
+        let mut merged = inner
+            .voice
+            .get(&group_id)
+            .map(|(entries, _)| entries.clone())
+            .unwrap_or_default();
+        let prev_sender_channel = merged
+            .iter()
+            .find(|e| &e.peer_id == sender_peer_id)
+            .map(|e| e.channel_id.clone());
+
+        // Remove any stale entry for the sender (handles leave, mute/deafen/LIVE update, or channel switch).
+        merged.retain(|e| &e.peer_id != sender_peer_id);
+
+        let affected_channel = filtered_entries
+            .first()
+            .map(|e| e.channel_id.clone())
+            .or(prev_sender_channel);
+
+        // Defense-in-depth: a sender may only ever insert or update its own entry.
+        for entry in filtered_entries {
+            if &entry.peer_id != sender_peer_id {
+                continue;
+            }
+            if let Some(pos) = merged.iter().position(|e| e.peer_id == entry.peer_id) {
+                merged[pos] = entry;
+            } else {
+                merged.push(entry);
+            }
+        }
+        let max_entries =
+            truongchat_protocol::MAX_GROUP_MEMBERS.min(MAX_VOICE_ROSTER_ENTRIES_PER_GROUP);
+        merged.truncate(max_entries);
+
+        if merged.is_empty() {
+            inner.voice.remove(&group_id);
+        } else {
+            if !inner.voice.contains_key(&group_id)
+                && inner.voice.len() >= MAX_EPHEMERAL_GROUPS
+                && let Some(evict) = inner
+                    .voice
+                    .iter()
+                    .min_by_key(|(_, (_, exp))| *exp)
+                    .map(|(k, _)| k.clone())
+            {
+                inner.voice.remove(&evict);
+            }
+            inner
+                .voice
+                .insert(group_id, (merged.clone(), now + VOICE_ROSTER_TTL));
+        }
+
+        (merged, affected_channel)
+    }
+
     pub fn active_voice_roster(&self, group_id: &GroupId) -> Vec<VoiceRosterEntry> {
         let now = Instant::now();
         let mut inner = self.inner.lock();
@@ -686,21 +754,30 @@ fn handle_incoming_frame(
             let filtered: Vec<VoiceRosterEntry> = entries
                 .iter()
                 .filter(|e| {
-                    !revoked.contains(&e.peer_id)
+                    e.peer_id == authenticated_sender
+                        && !revoked.contains(&e.peer_id)
                         && doc.get_member(&e.peer_id).is_some_and(|m| !m.revoked)
                 })
                 .cloned()
                 .collect();
-            ephemeral.record_voice_roster(frame_group.clone(), filtered.clone());
-            if let Some(first) = filtered.first() {
-                let sharer = filtered
+            let (merged, affected_channel) = ephemeral.merge_voice_roster_update(
+                frame_group.clone(),
+                &authenticated_sender,
+                filtered,
+            );
+            if let Some(channel_id) = affected_channel {
+                let participants: Vec<VoiceRosterEntry> = merged
+                    .into_iter()
+                    .filter(|e| e.channel_id == channel_id)
+                    .collect();
+                let sharer = participants
                     .iter()
                     .find(|e| e.screen_sharing)
                     .map(|e| e.peer_id.clone());
                 let _ = events.send(DaemonEvent::VoicePresenceChanged(VoicePresenceSnapshot {
                     group_id: frame_group.clone(),
-                    channel_id: first.channel_id.clone(),
-                    participants: filtered,
+                    channel_id,
+                    participants,
                     active_screen_sharer: sharer,
                     loopback_ws_url: None,
                     loopback_ws_token: None,
@@ -778,6 +855,48 @@ mod tests {
             cache.active_voice_roster(&gid).len(),
             MAX_VOICE_ROSTER_ENTRIES_PER_GROUP
         );
+    }
+
+    #[test]
+    fn ephemeral_cache_merge_voice_roster_blocks_spoofing_and_bounds_size() {
+        let cache = EphemeralCache::new();
+        let gid = GroupId::new("grp-voice-sec");
+        let cid = ChannelId::new("ch-voice");
+        let alice = PeerId("peer-alice".into());
+        let mallory = PeerId("peer-mallory".into());
+        let mk = |peer: PeerId, muted: bool| VoiceRosterEntry {
+            peer_id: peer,
+            channel_id: cid.clone(),
+            muted,
+            deafened: false,
+            speaking: false,
+            screen_sharing: false,
+            screen_fps: None,
+            screen_resolution: None,
+            joined_at_ms: 1,
+        };
+
+        cache.merge_voice_roster_update(gid.clone(), &alice, vec![mk(alice.clone(), false)]);
+        // Mallory attaches a spoofed Alice entry alongside her own entry.
+        cache.merge_voice_roster_update(
+            gid.clone(),
+            &mallory,
+            vec![mk(mallory.clone(), false), mk(alice.clone(), true)],
+        );
+        let roster = cache.active_voice_roster(&gid);
+        assert_eq!(roster.len(), 2);
+        assert!(
+            roster.iter().any(|e| e.peer_id == alice && !e.muted),
+            "spoofed entry must not overwrite Alice"
+        );
+        assert!(roster.iter().any(|e| e.peer_id == mallory));
+
+        // Bound enforced at MAX_GROUP_MEMBERS even across many distinct senders.
+        for i in 0..(truongchat_protocol::MAX_GROUP_MEMBERS + 5) {
+            let p = PeerId(format!("member-{i}"));
+            cache.merge_voice_roster_update(gid.clone(), &p, vec![mk(p.clone(), false)]);
+        }
+        assert!(cache.active_voice_roster(&gid).len() <= truongchat_protocol::MAX_GROUP_MEMBERS);
     }
 
     #[test]

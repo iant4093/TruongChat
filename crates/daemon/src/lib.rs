@@ -12,7 +12,7 @@ pub mod power;
 pub mod video_session;
 pub mod voice_controller;
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,6 +30,29 @@ pub use local_backend::LocalDaemonBackend;
 pub use loopback_ws::{LoopbackWsHandle, LoopbackWsServer};
 pub use p2p_backend::{P2pBackendOptions, P2pDaemonBackend};
 pub use power::DaemonWakeLock;
+
+/// Validates a user- or IPC-supplied `DownloadBlob` destination path, rejecting empty strings,
+/// embedded NUL bytes, path traversal (`..`), and paths lacking a file name.
+pub fn validate_download_destination(raw: &str) -> Result<&Path, &'static str> {
+    if raw.is_empty() || raw.trim().is_empty() {
+        return Err("Destination path cannot be empty.");
+    }
+    if raw.contains('\0') {
+        return Err("Destination path contains an invalid NUL byte.");
+    }
+    let path = Path::new(raw);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("Destination path must not contain '..' traversal segments.");
+    }
+    let has_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| !n.is_empty() && n != "." && n != "..");
+    if !has_name {
+        return Err("Destination path must include a valid file name.");
+    }
+    Ok(path)
+}
 
 /// Configuration for launching the TruongChat daemon runtime.
 #[derive(Debug, Clone)]

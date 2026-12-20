@@ -294,7 +294,7 @@ describe('TruongChat Discord-style UX workspace', () => {
     expect(useAppStore.getState().page).toBe('settings');
 
     // Appearance tab opens first with synced ThemePicker
-    expect(screen.getByText('Theme')).toBeTruthy();
+    expect(await screen.findByText('Theme')).toBeTruthy();
     expect(screen.getByRole('radiogroup', { name: 'Theme' })).toBeTruthy();
 
     // My Account tab keeps Advanced (Backup & Linked Devices) collapsed by default

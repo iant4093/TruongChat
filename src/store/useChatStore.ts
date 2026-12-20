@@ -43,6 +43,12 @@ import { playVoiceSound } from '../lib/voiceSounds';
 import { useAppStore } from './useAppStore';
 import { toast } from './feedback';
 import { isSafeRasterMediaUrl } from '../components/chat/Avatar';
+import {
+  filterMessagesLocally,
+  messageMatchesSearchFilters,
+  parseSearchQuery,
+} from '../lib/searchFilters';
+import { clearSessionVerifiedFingerprints } from '../lib/safetySession';
 
 export type StageMode = 'text' | 'voice' | 'split';
 export type InspectorTab = 'members' | 'pins' | 'media';
@@ -478,6 +484,7 @@ interface ChatStore {
   sidebarWidth: number;
   activeModal: ActiveModal;
   quickSwitcherOpen: boolean;
+  shortcutsModalOpen: boolean;
   messageDisplay: MessageDisplayMode;
   localAvatarUrl: string | null;
   localBannerUrl: string | null;
@@ -529,6 +536,7 @@ interface ChatStore {
   setSidebarWidth: (width: number) => void;
   openModal: (modal: ActiveModal) => void;
   setQuickSwitcherOpen: (open: boolean) => void;
+  setShortcutsModalOpen: (open: boolean) => void;
   setMessageDisplay: (mode: MessageDisplayMode) => void;
   setLocalAvatarUrl: (url: string | null) => void;
   setLocalBannerUrl: (url: string | null) => void;
@@ -736,6 +744,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   sidebarWidth: 240,
   activeModal: null,
   quickSwitcherOpen: false,
+  shortcutsModalOpen: false,
   messageDisplay: 'cozy',
   localAvatarUrl: null,
   localBannerUrl: null,
@@ -1675,6 +1684,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   setSidebarWidth: (width) => set({ sidebarWidth: Math.max(196, Math.min(340, width)) }),
   openModal: (modal) => set({ activeModal: modal }),
   setQuickSwitcherOpen: (open) => set({ quickSwitcherOpen: open }),
+  setShortcutsModalOpen: (open) => set({ shortcutsModalOpen: open }),
   setMessageDisplay: (mode) => set({ messageDisplay: mode }),
   setLocalAvatarUrl: (url) => set({ localAvatarUrl: url }),
   setLocalBannerUrl: (url) => set({ localBannerUrl: url }),
@@ -2400,19 +2410,42 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       set({ searchResults: [], searchOpen: false, searchLoading: false });
       return;
     }
+    const parsed = parseSearchQuery(query);
     set({ searchQuery: query, searchLoading: true, searchOpen: true });
+
+    const state = get();
+    const members = state.membersByGroup[groupId] ?? [];
+    const groupChannels = state.channelsByGroup[groupId] ?? [];
+
+    // Filter-only queries (e.g. `has:file`, `has:link`, `from:Alice`) run against cached group messages
+    // so they work identically with both the Rust daemon FTS index and mock/offline mode.
+    if (parsed.hasFilters && !parsed.textQuery) {
+      const localMessages = groupChannels.flatMap((c) => state.messagesByChannel[c.id] ?? []);
+      if (get().lockStatus.locked) return;
+      set({
+        searchLoading: false,
+        searchResults: filterMessagesLocally(localMessages, parsed, members, 40),
+      });
+      return;
+    }
+
+    const daemonQuery = parsed.hasFilters ? parsed.textQuery : query;
     const res = await daemonRequest({
       SearchMessages: {
         group_id: groupId,
         channel_id: null,
-        query,
-        limit: 40,
+        query: daemonQuery,
+        limit: parsed.hasFilters ? 100 : 40,
       },
     }).catch(() => null);
     if (get().lockStatus.locked) return;
+    const rawResults = hasVariant(res, 'SearchResults') ? res.SearchResults : [];
+    const nextResults = parsed.hasFilters
+      ? rawResults.filter((r) => messageMatchesSearchFilters(r.message, parsed, members)).slice(0, 40)
+      : rawResults;
     set({
       searchLoading: false,
-      searchResults: hasVariant(res, 'SearchResults') ? res.SearchResults : [],
+      searchResults: nextResults,
     });
   },
 
@@ -2718,6 +2751,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
 
 function buildClearedSensitiveState(prevPreviews: Record<string, string>): Partial<ChatStore> {
   clearPersistedDrafts();
+  clearSessionVerifiedFingerprints();
   if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
     for (const url of Object.values(prevPreviews)) {
       if (url.startsWith('blob:')) {
@@ -2763,6 +2797,7 @@ function buildClearedSensitiveState(prevPreviews: Record<string, string>): Parti
     stageMode: 'text',
     activeModal: null,
     quickSwitcherOpen: false,
+    shortcutsModalOpen: false,
     screenShareModalOpen: false,
     safetyNumberPeerId: null,
     watchingStreamPeerId: null,

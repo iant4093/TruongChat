@@ -599,6 +599,18 @@ impl VoiceEngine {
         pushed
     }
 
+    /// Returns whether any soundboard clip is currently active/playing.
+    #[must_use]
+    pub fn has_active_soundboard(&self) -> bool {
+        self.soundboard.active_count() > 0
+    }
+
+    /// Returns the number of inbound datagrams currently queued for jitter decoding.
+    #[must_use]
+    pub fn queued_inbound_count(&self) -> usize {
+        self.inbound_datagrams_rx.slots()
+    }
+
     /// Returns a lock-free snapshot of speaking levels (`rms_db`, `is_speaking`) for all active peers.
     #[must_use]
     pub fn speaking_levels(&self) -> Vec<PeerAudioLevel> {

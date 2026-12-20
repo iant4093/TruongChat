@@ -31,7 +31,7 @@ use crate::blobs::BlobTransferCallback;
 use crate::gossip::{EphemeralCache, GroupGossipHandle, join_group_topic};
 use crate::node::{
     P2pConfig, P2pNode, endpoint_addr_to_known_peer, known_peer_to_bootstrap_peer,
-    peer_id_to_endpoint_id,
+    known_peer_to_endpoint_addr, peer_id_to_endpoint_id,
 };
 use crate::sync::{
     join_via_bootstrap_peer, perform_version_handshake, sync_group_snapshot_with_peer,
@@ -334,6 +334,19 @@ impl TruongP2pService {
         let record = endpoint_addr_to_known_peer(group_id.clone(), addr, now_ms());
         self.state.db().upsert_known_peer(&record)?;
         Ok(())
+    }
+
+    /// Looks up a known peer's reachable [`EndpointAddr`] for `group_id` from SQLite,
+    /// falling back to an address-less [`EndpointAddr`] so `MemoryLookup` can resolve it.
+    pub fn known_peer_addr(&self, group_id: &GroupId, peer_id: &PeerId) -> Option<EndpointAddr> {
+        if let Ok(records) = self.state.db().list_known_peers(group_id)
+            && let Some(rec) = records.into_iter().find(|r| &r.peer_id == peer_id)
+            && let Some(addr) = known_peer_to_endpoint_addr(&rec)
+        {
+            self.node.add_peer_addr(addr.clone());
+            return Some(addr);
+        }
+        peer_id_to_endpoint_id(peer_id).ok().map(EndpointAddr::new)
     }
 
     fn load_known_peer_addrs(&self, group_id: &GroupId) -> Result<Vec<EndpointAddr>, NetP2pError> {
@@ -902,6 +915,27 @@ impl TruongP2pService {
                 channel_id: channel_id.clone(),
                 peer_id,
                 is_typing,
+                timestamp_ms: now_ms(),
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    /// Broadcasts an epoch-encrypted `GossipFrame::VoiceRosterUpdate` to `group_id`.
+    ///
+    /// Pass `vec![local_entry]` on join/mute/deafen/screen-share updates, or `Vec::new()` when
+    /// leaving voice so remote peers immediately remove this node from their roster.
+    pub async fn send_voice_roster(
+        &self,
+        group_id: &GroupId,
+        entries: Vec<truongchat_protocol::VoiceRosterEntry>,
+    ) -> Result<(), NetP2pError> {
+        self.broadcast_frame(
+            group_id,
+            &GossipFrame::VoiceRosterUpdate {
+                group_id: group_id.clone(),
+                entries,
                 timestamp_ms: now_ms(),
             },
         )

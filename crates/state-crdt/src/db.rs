@@ -1865,6 +1865,12 @@ fn migrate_to_encrypted_and_drop_disk_fts(
         .optional()?
         .is_some();
 
+    // Fast path for already-encrypted databases: check via SQL `LIMIT 1` without allocating
+    // or scanning every row into Rust heap on every unlock.
+    if !has_disk_fts && !has_unencrypted_legacy_rows(conn)? {
+        return Ok(());
+    }
+
     let mut migrated_any = false;
     let tx = conn.transaction()?;
 
@@ -2195,14 +2201,38 @@ fn verify_encryption_key_against_sample(
     Ok(())
 }
 
+fn has_unencrypted_legacy_rows(conn: &Connection) -> Result<bool, StateCrdtError> {
+    const CHECKS: &[&str] = &[
+        "SELECT 1 FROM groups WHERE name NOT GLOB 'TCAT1:*' OR (description IS NOT NULL AND description NOT GLOB 'TCAT1:*') LIMIT 1",
+        "SELECT 1 FROM channels WHERE name NOT GLOB 'TCAT1:*' OR (topic IS NOT NULL AND topic NOT GLOB 'TCAT1:*') LIMIT 1",
+        "SELECT 1 FROM members WHERE profile_json NOT GLOB 'TCAT1:*' OR devices_json NOT GLOB 'TCAT1:*' LIMIT 1",
+        "SELECT 1 FROM emotes WHERE name NOT GLOB 'TCAT1:*' LIMIT 1",
+        "SELECT 1 FROM known_peers WHERE (relay_url IS NOT NULL AND relay_url NOT GLOB 'TCAT1:*') OR direct_addrs_json NOT GLOB 'TCAT1:*' LIMIT 1",
+        "SELECT 1 FROM messages WHERE content NOT GLOB 'TCAT1:*' OR attachments_json NOT GLOB 'TCAT1:*' OR (link_preview_json IS NOT NULL AND link_preview_json NOT GLOB 'TCAT1:*') LIMIT 1",
+        "SELECT 1 FROM epoch_keys WHERE length(key_bytes) = 32 OR substr(key_bytes, 1, 4) != X'54434154' LIMIT 1",
+        "SELECT 1 FROM crdt_snapshots WHERE substr(data, 1, 4) != X'54434154' LIMIT 1",
+        "SELECT 1 FROM crdt_deltas WHERE substr(data, 1, 4) != X'54434154' LIMIT 1",
+    ];
+    for sql in CHECKS {
+        let found: Option<()> = conn.query_row(sql, [], |_| Ok(())).optional()?;
+        if found.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Attaches a private `:memory:` SQLite database (`mem_fts`), creates a standalone FTS5 virtual
-/// table strictly in RAM, and indexes all non-deleted decrypted messages from `main.messages`.
+/// table strictly in RAM, and indexes all non-deleted decrypted messages from `main.messages`
+/// inside a single transaction using cached statements and zero per-row heap allocations.
 fn attach_and_populate_memory_fts(
     conn: &mut Connection,
     key: &StorageKey,
 ) -> Result<(), StateCrdtError> {
     conn.execute_batch(
         "ATTACH DATABASE ':memory:' AS mem_fts;
+         PRAGMA mem_fts.journal_mode = OFF;
+         PRAGMA mem_fts.synchronous = OFF;
          CREATE VIRTUAL TABLE mem_fts.messages_fts USING fts5(
              content,
              author_id UNINDEXED,
@@ -2215,24 +2245,61 @@ fn attach_and_populate_memory_fts(
 
     let tx = conn.transaction()?;
     {
-        let mut read_stmt = tx.prepare(
+        let mut read_stmt = tx.prepare_cached(
             "SELECT rowid, id, group_id, channel_id, author_id, content
              FROM main.messages
              WHERE deleted = 0",
         )?;
-        let mut insert_stmt = tx.prepare(
+        let mut insert_stmt = tx.prepare_cached(
             "INSERT INTO mem_fts.messages_fts(rowid, content, author_id, group_id, channel_id, id)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
+        let mut decryptor = key.new_text_decryptor();
+        let mut aad_buf = Vec::with_capacity(64);
+        const AAD_PREFIX: &[u8] = b"messages.content:";
         let mut rows = read_stmt.query([])?;
         while let Some(row) = rows.next()? {
             let rowid: i64 = row.get(0)?;
-            let id: String = row.get(1)?;
-            let group_id: String = row.get(2)?;
-            let channel_id: String = row.get(3)?;
-            let author_id: String = row.get(4)?;
-            let stored_content: String = row.get(5)?;
-            let content = key.decrypt_text_at_rest(&aad_msg_content(&id), &stored_content)?;
+            let id = row.get_ref(1)?.as_str().map_err(|e| {
+                StateCrdtError::Sqlite(rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                ))
+            })?;
+            let group_id = row.get_ref(2)?.as_str().map_err(|e| {
+                StateCrdtError::Sqlite(rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                ))
+            })?;
+            let channel_id = row.get_ref(3)?.as_str().map_err(|e| {
+                StateCrdtError::Sqlite(rusqlite::Error::FromSqlConversionFailure(
+                    3,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                ))
+            })?;
+            let author_id = row.get_ref(4)?.as_str().map_err(|e| {
+                StateCrdtError::Sqlite(rusqlite::Error::FromSqlConversionFailure(
+                    4,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                ))
+            })?;
+            let stored_content = row.get_ref(5)?.as_str().map_err(|e| {
+                StateCrdtError::Sqlite(rusqlite::Error::FromSqlConversionFailure(
+                    5,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                ))
+            })?;
+
+            aad_buf.clear();
+            aad_buf.extend_from_slice(AAD_PREFIX);
+            aad_buf.extend_from_slice(id.as_bytes());
+            let content = decryptor.decrypt_str(&aad_buf, stored_content)?;
             if !content.trim().is_empty() {
                 insert_stmt
                     .execute(params![rowid, content, author_id, group_id, channel_id, id])?;

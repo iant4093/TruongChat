@@ -81,7 +81,6 @@ export const MessageComposer: React.FC = () => {
   const channelsByGroup = useChatStore((s) => s.channelsByGroup);
   const membersByGroup = useChatStore((s) => s.membersByGroup);
   const emotesByGroup = useChatStore((s) => s.emotesByGroup);
-  const messagesByChannel = useChatStore((s) => s.messagesByChannel);
   const typingByChannel = useChatStore((s) => s.typingByChannel);
   const draft = useChatStore((s) =>
     s.activeChannelId ? (s.draftByChannel[s.activeChannelId] ?? '') : '',
@@ -546,7 +545,7 @@ export const MessageComposer: React.FC = () => {
             }
 
             if (e.key === 'ArrowUp' && draft.length === 0 && activeChannelId && localPeerId) {
-              const msgs = messagesByChannel[activeChannelId] ?? [];
+              const msgs = useChatStore.getState().messagesByChannel[activeChannelId] ?? [];
               for (let i = msgs.length - 1; i >= 0; i -= 1) {
                 if (msgs[i].author_id === localPeerId && !msgs[i].deleted) {
                   e.preventDefault();

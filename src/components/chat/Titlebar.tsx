@@ -109,6 +109,7 @@ export const Titlebar: React.FC<{
               <Search size={13} className="chat-search-icon" aria-hidden="true" />
               <input
                 ref={searchInputRef}
+                data-chat-search-input="true"
                 type="search"
                 className="chat-search-input"
                 aria-label="Search messages"

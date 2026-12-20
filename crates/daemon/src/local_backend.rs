@@ -307,6 +307,8 @@ impl LocalDaemonBackend {
             }
             DaemonRequest::ExportRecoveryBundle { passphrase } => {
                 if passphrase.trim().is_empty() {
+                    let mut bytes = passphrase.into_bytes();
+                    truongchat_state_crdt::zeroize_bytes(&mut bytes);
                     return Self::err("invalid_passphrase", "Recovery passphrase cannot be empty");
                 }
                 let state = self.state.read();
@@ -321,6 +323,8 @@ impl LocalDaemonBackend {
                 )
                 .as_bytes()
                 .to_vec();
+                let mut bytes = passphrase.into_bytes();
+                truongchat_state_crdt::zeroize_bytes(&mut bytes);
                 DaemonResponse::RecoveryBundle(IdentityRecoveryBundle {
                     version: PROTOCOL_VERSION,
                     peer_id: state.identity.peer_id.clone(),
@@ -1548,9 +1552,10 @@ impl LocalDaemonBackend {
                 auto_lock_minutes,
             } => {
                 let mut vault = self.vault.lock();
-                if let Err(err) =
-                    vault.enable_passcode(&passcode, auto_lock_minutes, &self.secret_store)
-                {
+                let res = vault.enable_passcode(&passcode, auto_lock_minutes, &self.secret_store);
+                let mut bytes = passcode.into_bytes();
+                truongchat_state_crdt::zeroize_bytes(&mut bytes);
+                if let Err(err) = res {
                     return Self::map_vault_err(err);
                 }
                 self.last_activity_ms
@@ -1562,14 +1567,22 @@ impl LocalDaemonBackend {
                 new_passcode,
             } => {
                 let mut vault = self.vault.lock();
-                if let Err(err) = vault.change_passcode(&current_passcode, &new_passcode) {
+                let res = vault.change_passcode(&current_passcode, &new_passcode);
+                let mut cur_bytes = current_passcode.into_bytes();
+                let mut new_bytes = new_passcode.into_bytes();
+                truongchat_state_crdt::zeroize_bytes(&mut cur_bytes);
+                truongchat_state_crdt::zeroize_bytes(&mut new_bytes);
+                if let Err(err) = res {
                     return Self::map_vault_err(err);
                 }
                 DaemonResponse::LockStatus(vault.status(false))
             }
             DaemonRequest::DisablePasscode { current_passcode } => {
                 let mut vault = self.vault.lock();
-                if let Err(err) = vault.disable_passcode(&current_passcode, &self.secret_store) {
+                let res = vault.disable_passcode(&current_passcode, &self.secret_store);
+                let mut bytes = current_passcode.into_bytes();
+                truongchat_state_crdt::zeroize_bytes(&mut bytes);
+                if let Err(err) = res {
                     return Self::map_vault_err(err);
                 }
                 DaemonResponse::LockStatus(vault.status(false))
@@ -1600,10 +1613,15 @@ impl LocalDaemonBackend {
             }
             DaemonRequest::UnlockApp { passcode } => {
                 if !self.locked.load(Ordering::Relaxed) {
+                    let mut bytes = passcode.into_bytes();
+                    truongchat_state_crdt::zeroize_bytes(&mut bytes);
                     return DaemonResponse::LockStatus(self.current_lock_status());
                 }
                 let mut vault = self.vault.lock();
-                if let Err(err) = vault.unlock(&passcode) {
+                let res = vault.unlock(&passcode);
+                let mut bytes = passcode.into_bytes();
+                truongchat_state_crdt::zeroize_bytes(&mut bytes);
+                if let Err(err) = res {
                     return Self::map_vault_err(err);
                 }
                 self.locked.store(false, Ordering::Relaxed);
@@ -1702,6 +1720,10 @@ impl LocalDaemonBackend {
     }
 
     fn download_blob(&self, blob_hash: BlobHash, destination_path: &str) -> DaemonResponse {
+        let dest = match crate::validate_download_destination(destination_path) {
+            Ok(p) => p,
+            Err(msg) => return Self::err("invalid_destination", msg),
+        };
         let src = self.data_dir.join("blobs").join(blob_hash.as_str());
         if !src.is_file() {
             self.emit(DaemonEvent::BlobProgress(BlobTransferProgress {
@@ -1716,7 +1738,6 @@ impl LocalDaemonBackend {
             }));
             return Self::err("blob_not_found", "Blob not available in local store");
         }
-        let dest = Path::new(destination_path);
         if let Some(parent) = dest.parent() {
             let _ = std::fs::create_dir_all(parent);
         }

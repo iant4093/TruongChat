@@ -13,8 +13,9 @@ use truongchat_media_transport::{
     IrohMediaTransport, MediaEpochCipher, PeerAccessControl, RelayTreeController,
 };
 use truongchat_protocol::{
-    CaptureSourceInfo, ChannelId, DaemonEvent, GroupId, PeerId, RelayTelemetry, RelayTreeSnapshot,
-    ScreenShareConfig, StreamQualityRung, StreamStatsSnapshot, VideoCodec, ViewerCodecCapabilities,
+    CaptureSourceInfo, ChannelId, DaemonEvent, EncodedVideoFrame, GroupId, PeerId, RelayTelemetry,
+    RelayTreeSnapshot, ScreenShareConfig, StreamQualityRung, StreamStatsSnapshot, VideoCodec,
+    ViewerCodecCapabilities,
 };
 use truongchat_state_crdt::now_ms;
 use truongchat_video_engine::{
@@ -59,7 +60,8 @@ pub struct VideoSessionManager {
     viewer_watch: Mutex<Option<ViewerWatchSession>>,
     access_control: Arc<PeerAccessControl>,
     media_cipher: Arc<MediaEpochCipher>,
-    media_transport: Mutex<Option<Arc<IrohMediaTransport>>>,
+    media_transport: Arc<Mutex<Option<Arc<IrohMediaTransport>>>>,
+    loopback_ws_handle: Mutex<Option<LoopbackWsHandle>>,
     security_group: Mutex<Option<GroupId>>,
 }
 
@@ -78,9 +80,16 @@ impl VideoSessionManager {
             // Fail-closed: strict allowlist and mandatory AEAD media encryption by default.
             access_control: Arc::new(PeerAccessControl::strict()),
             media_cipher: Arc::new(MediaEpochCipher::new(true)),
-            media_transport: Mutex::new(None),
+            media_transport: Arc::new(Mutex::new(None)),
+            loopback_ws_handle: Mutex::new(None),
             security_group: Mutex::new(None),
         }
+    }
+
+    /// Registers the local authenticated [`LoopbackWsHandle`] so decrypted remote video frames
+    /// arriving on `/truongchat/media/1` can be pushed straight to WebCodecs as `TCV1` packets.
+    pub fn set_loopback_ws_handle(&self, handle: LoopbackWsHandle) {
+        *self.loopback_ws_handle.lock() = Some(handle);
     }
 
     /// Returns the shared fail-closed [`PeerAccessControl`] gating `/truongchat/media/1`.
@@ -138,14 +147,95 @@ impl VideoSessionManager {
         self.media_cipher.rotate_to_epoch(new_epoch_id, new_key);
     }
 
-    /// Immediately revokes `peer_id` from the media allowlist and closes any active QUIC media
-    /// connection / GoP stream on an attached [`IrohMediaTransport`].
+    /// Immediately revokes `peer_id` from the media allowlist, drops them from any active share's
+    /// relay tree / viewer map (clearing local watch if they were the streamer), and closes any
+    /// active QUIC media connection / GoP stream on an attached [`IrohMediaTransport`].
     pub async fn revoke_media_peer(&self, peer_id: &PeerId) {
         self.access_control.revoke_peer(peer_id);
+        if let Some(share) = self.active_share.lock().as_ref() {
+            let mut st = share.shared.lock();
+            st.viewer_caps.remove(peer_id);
+            let (_actions, _snap) = st.relay_tree.remove_viewer(peer_id);
+        }
+        self.clear_viewer_watch_for_streamer(peer_id);
         let transport = self.media_transport.lock().clone();
         if let Some(t) = transport {
             t.revoke_peer(peer_id).await;
         }
+    }
+
+    /// Immediately revokes `peer_id` from the media allowlist, emits an updated
+    /// [`DaemonEvent::RelayTreeUpdated`] if they were watching the active share, clears local
+    /// watch if they were the streamer, and closes their QUIC media connection.
+    pub async fn revoke_media_peer_with_events(
+        &self,
+        peer_id: &PeerId,
+        events: &broadcast::Sender<DaemonEvent>,
+    ) {
+        self.access_control.revoke_peer(peer_id);
+        let updated_tree = self.active_share.lock().as_ref().and_then(|share| {
+            let mut st = share.shared.lock();
+            let had_viewer =
+                st.viewer_caps.remove(peer_id).is_some() || st.relay_tree.node(peer_id).is_some();
+            if had_viewer {
+                let (_actions, snap) = st.relay_tree.remove_viewer(peer_id);
+                Some(snap)
+            } else {
+                None
+            }
+        });
+        if let Some(tree) = updated_tree {
+            let _ = events.send(DaemonEvent::RelayTreeUpdated(tree));
+        }
+        self.clear_viewer_watch_for_streamer(peer_id);
+        let transport = self.media_transport.lock().clone();
+        if let Some(t) = transport {
+            t.revoke_peer(peer_id).await;
+        }
+    }
+
+    /// Clears any active remote viewer watch session.
+    pub fn clear_viewer_watch(&self) {
+        let _ = self.viewer_watch.lock().take();
+    }
+
+    /// Clears the local remote viewer watch session if it targets `streamer_peer_id`.
+    pub fn clear_viewer_watch_for_streamer(&self, streamer_peer_id: &PeerId) {
+        let mut guard = self.viewer_watch.lock();
+        if guard
+            .as_ref()
+            .is_some_and(|w| &w.streamer_peer_id == streamer_peer_id)
+        {
+            guard.take();
+        }
+    }
+
+    /// Clears the local remote viewer watch session if it belongs to `group_id`.
+    pub fn clear_viewer_watch_for_group(&self, group_id: &GroupId) {
+        let mut guard = self.viewer_watch.lock();
+        if guard.as_ref().is_some_and(|w| &w.group_id == group_id) {
+            guard.take();
+        }
+    }
+
+    /// Clears the local remote viewer watch session if it belongs to `(group_id, channel_id)`.
+    pub fn clear_viewer_watch_for_channel(&self, group_id: &GroupId, channel_id: &ChannelId) {
+        let mut guard = self.viewer_watch.lock();
+        if guard
+            .as_ref()
+            .is_some_and(|w| &w.group_id == group_id && &w.channel_id == channel_id)
+        {
+            guard.take();
+        }
+    }
+
+    /// Returns `true` if `peer_id` is currently registered as a remote viewer on the active share.
+    #[must_use]
+    pub fn is_active_remote_viewer(&self, peer_id: &PeerId) -> bool {
+        self.active_share
+            .lock()
+            .as_ref()
+            .is_some_and(|share| share.shared.lock().viewer_caps.contains_key(peer_id))
     }
 
     /// Returns the `GroupId` currently bound to the media security handles, if any.
@@ -232,10 +322,12 @@ impl VideoSessionManager {
         let (stop_tx, stop_rx) = watch::channel(false);
         let task_shared = Arc::clone(&shared);
         let task_events = events.clone();
+        let task_transport = Arc::clone(&self.media_transport);
         let task = tokio::spawn(run_encode_and_pace_loop(
             dual_cfg,
             task_shared,
             ws_handle,
+            task_transport,
             task_events,
             stop_rx,
         ));
@@ -429,6 +521,142 @@ impl VideoSessionManager {
         self.viewer_watch.lock().as_ref().map(|w| w.stats.clone())
     }
 
+    /// Returns `true` if this node is actively watching a remote stream from `streamer`.
+    #[must_use]
+    pub fn is_watching_streamer(&self, streamer: &PeerId) -> bool {
+        self.viewer_watch
+            .lock()
+            .as_ref()
+            .is_some_and(|w| &w.streamer_peer_id == streamer)
+    }
+
+    /// Registers a remote viewer subscribed over `/truongchat/media/1` into the active share's
+    /// `RelayTreeController`, renegotiates codec, forces a keyframe, and immediately begins
+    /// relaying `TCMV`-encrypted GoPs to them.
+    pub fn register_remote_viewer(
+        &self,
+        viewer_peer_id: PeerId,
+        capabilities: ViewerCodecCapabilities,
+        events: &broadcast::Sender<DaemonEvent>,
+    ) -> Option<RelayTreeSnapshot> {
+        let share_guard = self.active_share.lock();
+        let share = share_guard.as_ref()?;
+        let (tree_snap, stats_snap) = {
+            let mut st = share.shared.lock();
+            if viewer_peer_id == *st.relay_tree.streamer_peer_id() {
+                return Some(st.relay_tree.snapshot());
+            }
+            st.force_keyframe = true;
+            st.viewer_caps.insert(viewer_peer_id.clone(), capabilities);
+
+            let caps_list: Vec<ViewerCodecCapabilities> =
+                st.viewer_caps.values().cloned().collect();
+            let next_codec =
+                negotiate_codec(st.config.preferred_codec, &st.sender_caps, &caps_list);
+            if next_codec != st.negotiated_codec {
+                st.negotiated_codec = next_codec;
+                st.codec_reconfigure = Some(next_codec);
+                st.stats.codec = next_codec;
+            }
+            let tree_snap = st.relay_tree.add_viewer(RelayTelemetry {
+                peer_id: viewer_peer_id,
+                upload_mbps: 60.0,
+                rtt_to_streamer_ms: 12,
+                loss_pct: 0.0,
+                is_relayed: false,
+                timestamp_ms: now_ms(),
+            });
+            (tree_snap, st.stats.clone())
+        };
+        drop(share_guard);
+        let _ = events.send(DaemonEvent::RelayTreeUpdated(tree_snap.clone()));
+        let _ = events.send(DaemonEvent::StreamStatsUpdated(stats_snap));
+        Some(tree_snap)
+    }
+
+    /// Removes a remote viewer from the active share's `RelayTreeController`.
+    pub fn unregister_remote_viewer(
+        &self,
+        viewer_peer_id: &PeerId,
+        events: &broadcast::Sender<DaemonEvent>,
+    ) -> Option<RelayTreeSnapshot> {
+        let share_guard = self.active_share.lock();
+        let share = share_guard.as_ref()?;
+        let (tree_snap, stats_snap) = {
+            let mut st = share.shared.lock();
+            st.viewer_caps.remove(viewer_peer_id);
+            let caps_list: Vec<ViewerCodecCapabilities> =
+                st.viewer_caps.values().cloned().collect();
+            let next_codec =
+                negotiate_codec(st.config.preferred_codec, &st.sender_caps, &caps_list);
+            if next_codec != st.negotiated_codec {
+                st.negotiated_codec = next_codec;
+                st.codec_reconfigure = Some(next_codec);
+                st.stats.codec = next_codec;
+            }
+            let (_actions, snap) = st.relay_tree.remove_viewer(viewer_peer_id);
+            (snap, st.stats.clone())
+        };
+        drop(share_guard);
+        let _ = events.send(DaemonEvent::RelayTreeUpdated(tree_snap.clone()));
+        let _ = events.send(DaemonEvent::StreamStatsUpdated(stats_snap));
+        Some(tree_snap)
+    }
+
+    /// Updates a remote viewer's telemetry heartbeat in the active share's `RelayTreeController`.
+    pub fn update_viewer_telemetry(
+        &self,
+        telemetry: RelayTelemetry,
+        events: &broadcast::Sender<DaemonEvent>,
+    ) {
+        let tree_snap = {
+            let guard = self.active_share.lock();
+            let Some(share) = guard.as_ref() else {
+                return;
+            };
+            let mut st = share.shared.lock();
+            if &telemetry.peer_id == st.relay_tree.streamer_peer_id() {
+                return;
+            }
+            st.relay_tree.update_telemetry(telemetry)
+        };
+        let _ = events.send(DaemonEvent::RelayTreeUpdated(tree_snap));
+    }
+
+    /// Requests an immediate IDR/keyframe on the active outbound screen-share encoder.
+    pub fn request_keyframe(&self) {
+        if let Some(share) = self.active_share.lock().as_ref() {
+            share.shared.lock().force_keyframe = true;
+        }
+    }
+
+    /// Updates the local viewer's stats and forwards a decrypted remote [`EncodedVideoFrame`]
+    /// from `/truongchat/media/1` straight onto the authenticated loopback WebSocket as `TCV1`.
+    pub fn forward_remote_video_frame(&self, from: &PeerId, frame: &EncodedVideoFrame) {
+        let is_watching = {
+            let mut guard = self.viewer_watch.lock();
+            let Some(w) = guard.as_mut() else {
+                return;
+            };
+            if &w.streamer_peer_id != from {
+                return;
+            }
+            w.stats.codec = frame.codec;
+            w.stats.width = frame.width;
+            w.stats.height = frame.height;
+            w.stats.active_rung = frame.track_rung;
+            w.stats.decoder_backend = "webcodecs-remote".to_owned();
+            true
+        };
+        if !is_watching {
+            return;
+        }
+        if let Some(ws) = self.loopback_ws_handle.lock().clone() {
+            let tcv1_packet = to_loopback_ws_bytes(frame, 0);
+            let _ = ws.broadcast_binary(tcv1_packet);
+        }
+    }
+
     /// Returns metadata about the current viewer watch session (for diagnostics/cleanup).
     #[must_use]
     pub fn watching_target(&self) -> Option<(GroupId, ChannelId, PeerId)> {
@@ -481,6 +709,7 @@ async fn run_encode_and_pace_loop(
     mut dual_cfg: DualRungConfig,
     shared: Arc<Mutex<ShareSharedState>>,
     ws_handle: Option<LoopbackWsHandle>,
+    media_transport: Arc<Mutex<Option<Arc<IrohMediaTransport>>>>,
     events: broadcast::Sender<DaemonEvent>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
@@ -513,12 +742,21 @@ async fn run_encode_and_pace_loop(
                     break;
                 }
 
-                let (reconfig_codec, need_keyframe, local_watching, active_rung) = {
+                let (reconfig_codec, need_keyframe, local_watching, active_rung, remote_viewers) = {
                     let mut st = shared.lock();
                     let reconfig = st.codec_reconfigure.take();
                     let fk = st.force_keyframe;
                     st.force_keyframe = false;
-                    (reconfig, fk, st.local_watching, st.stats.active_rung)
+                    let streamer = st.relay_tree.streamer_peer_id().clone();
+                    let viewers: Vec<PeerId> = st
+                        .relay_tree
+                        .snapshot()
+                        .nodes
+                        .into_iter()
+                        .filter(|n| n.peer_id != streamer)
+                        .map(|n| n.peer_id)
+                        .collect();
+                    (reconfig, fk, st.local_watching, st.stats.active_rung, viewers)
                 };
 
                 if let Some(new_codec) = reconfig_codec {
@@ -551,6 +789,20 @@ async fn run_encode_and_pace_loop(
                         let _ = ws.broadcast_binary(tcv1_packet);
                     }
 
+                    // Relay TCMV-encrypted GoP frames over `/truongchat/media/1` to all remote
+                    // watchers subscribed in `RelayTreeController`.
+                    if !remote_viewers.is_empty() {
+                        let maybe_transport = media_transport.lock().clone();
+                        if let Some(transport) = maybe_transport {
+                            let ttl = transport.gop_ttl();
+                            for viewer in &remote_viewers {
+                                let _ = transport
+                                    .send_video_frame_with_ttl(viewer, chosen, ttl, None)
+                                    .await;
+                            }
+                        }
+                    }
+
                     frames_in_window += 1;
                     let elapsed = last_stats_emit.elapsed();
                     if elapsed >= Duration::from_millis(500) {
@@ -575,5 +827,60 @@ async fn run_encode_and_pace_loop(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn revoke_media_peer_removes_viewer_and_clears_watch() {
+        let mgr = VideoSessionManager::new();
+        let (tx, _rx) = broadcast::channel(16);
+        let streamer = PeerId("peer-streamer".into());
+        let viewer = PeerId("peer-viewer".into());
+        let gid = GroupId::new("grp-sec");
+        let cid = ChannelId::new("ch-voice");
+        let caps = ViewerCodecCapabilities {
+            supports_av1_hw: true,
+            supports_hevc_hw: true,
+            supports_h264_hw: true,
+            max_width: 1920,
+            max_height: 1080,
+        };
+
+        mgr.start_share(
+            streamer.clone(),
+            gid.clone(),
+            cid.clone(),
+            ScreenShareConfig {
+                source_id: "display-1".into(),
+                include_app_audio: false,
+                target_fps: 30,
+                max_bitrate_kbps: 8_000,
+                preferred_codec: VideoCodec::H264,
+                hdr_to_sdr: false,
+            },
+            None,
+            tx.clone(),
+        );
+        mgr.register_remote_viewer(viewer.clone(), caps.clone(), &tx);
+        assert!(mgr.is_active_remote_viewer(&viewer));
+        mgr.revoke_media_peer_with_events(&viewer, &tx).await;
+        assert!(!mgr.is_active_remote_viewer(&viewer));
+        assert!(
+            !mgr.current_relay_tree()
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|n| n.peer_id == viewer)
+        );
+        mgr.stop_share();
+
+        mgr.watch_stream(viewer, gid, cid, streamer.clone(), caps, &tx);
+        assert!(mgr.is_watching_streamer(&streamer));
+        mgr.revoke_media_peer(&streamer).await;
+        assert!(!mgr.is_watching_streamer(&streamer));
     }
 }

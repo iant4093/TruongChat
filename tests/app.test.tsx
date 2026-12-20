@@ -6,10 +6,10 @@ import { mockCommands, resetTauriMock } from './tauriMock';
 
 afterEach(resetTauriMock);
 
-it('opens Settings from the sidebar', () => {
+it('opens Settings from the sidebar', async () => {
   mockCommands({ check_update_feed: () => ({ available: false, version: null, notes: null }) });
   render(<App />);
   fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
   expect(useAppStore.getState().page).toBe('settings');
-  expect(screen.getByText('Theme')).toBeTruthy();
+  expect(await screen.findByText('Theme')).toBeTruthy();
 });

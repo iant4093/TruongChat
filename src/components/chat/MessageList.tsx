@@ -113,9 +113,19 @@ const AttachmentCardSlot: React.FC<{
 });
 AttachmentCardSlot.displayName = 'AttachmentCardSlot';
 
+function formatReactionTooltip(emoji: string, reactorNames: readonly string[]): string {
+  if (reactorNames.length === 0) return emoji;
+  if (reactorNames.length === 1) return `${reactorNames[0]} reacted with ${emoji}`;
+  if (reactorNames.length <= 3) return `${reactorNames.join(', ')} reacted with ${emoji}`;
+  const remaining = reactorNames.length - 3;
+  return `${reactorNames.slice(0, 3).join(', ')} and ${remaining} ${remaining === 1 ? 'other' : 'others'} reacted with ${emoji}`;
+}
+
 interface MessageRowProps {
   msg: ChatMessage;
   author: MemberRecord | undefined;
+  memberMap: ReadonlyMap<string, MemberRecord>;
+  localPeerId: string | null;
   replyTarget: ChatMessage | undefined;
   replyAuthorName: string | null;
   customEmotes: CustomEmote[];
@@ -149,6 +159,8 @@ const MessageRow: React.FC<MessageRowProps> = React.memo(
   ({
     msg,
     author,
+    memberMap,
+    localPeerId,
     replyTarget,
     replyAuthorName,
     customEmotes,
@@ -342,16 +354,23 @@ const MessageRow: React.FC<MessageRowProps> = React.memo(
 
                 {msg.reactions.length > 0 && (
                   <div className="chat-reactions-row">
-                    {msg.reactions.map((r) => (
-                      <ReactionPill
-                        key={`${r.emoji}-${r.emote_id ?? 'u'}`}
-                        messageId={msg.id}
-                        emoji={r.emoji}
-                        emoteId={r.emote_id}
-                        reactors={r.reactors}
-                        onToggle={onToggleReaction}
-                      />
-                    ))}
+                    {msg.reactions.map((r) => {
+                      const reactorNames = r.reactors.map(
+                        (pid) => memberMap.get(pid)?.profile.display_name ?? pid.slice(0, 8),
+                      );
+                      return (
+                        <ReactionPill
+                          key={`${r.emoji}-${r.emote_id ?? 'u'}`}
+                          messageId={msg.id}
+                          emoji={r.emoji}
+                          emoteId={r.emote_id}
+                          reactors={r.reactors}
+                          reactorNames={reactorNames}
+                          localPeerId={localPeerId}
+                          onToggle={onToggleReaction}
+                        />
+                      );
+                    })}
                   </div>
                 )}
               </>
@@ -446,15 +465,19 @@ const ReactionPill: React.FC<{
   emoji: string;
   emoteId: string | null;
   reactors: string[];
+  reactorNames: string[];
+  localPeerId: string | null;
   onToggle: (messageId: string, emoji: string, emoteId?: string | null) => void;
-}> = React.memo(({ messageId, emoji, emoteId, reactors, onToggle }) => {
-  const peerId = useChatStore((s) => s.identity?.peer_id ?? null);
-  const reacted = peerId ? reactors.includes(peerId) : false;
+}> = React.memo(({ messageId, emoji, emoteId, reactors, reactorNames, localPeerId, onToggle }) => {
+  const reacted = localPeerId ? reactors.includes(localPeerId) : false;
+  const tooltip = formatReactionTooltip(emoji, reactorNames);
   return (
     <button
       type="button"
       className={`chat-reaction-pill${reacted ? ' is-reacted' : ''}`}
       aria-pressed={reacted}
+      aria-label={tooltip}
+      title={tooltip}
       onClick={() => onToggle(messageId, emoji, emoteId)}
     >
       <span>{emoji}</span>
@@ -1007,6 +1030,8 @@ export const MessageList: React.FC<{
                 key={msg.id}
                 msg={msg}
                 author={author}
+                memberMap={memberMap}
+                localPeerId={localPeerId}
                 replyTarget={replyTarget}
                 replyAuthorName={replyAuthorName}
                 customEmotes={customEmotes}

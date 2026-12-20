@@ -7,9 +7,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use tokio::sync::{RwLock as AsyncRwLock, broadcast, watch};
+use tokio::sync::{RwLock as AsyncRwLock, broadcast, mpsc as tokio_mpsc, watch};
 use tokio::task::JoinHandle;
-use truongchat_media_transport::IrohMediaConfig;
+use truongchat_media_transport::{
+    IrohMediaConfig, IrohMediaTransport, MediaControlMessage, MediaTransport, ReceivedMediaEvent,
+};
 use truongchat_net_p2p::{BlobStoreConfig, NetP2pError, P2pConfig, TruongP2pService};
 use truongchat_protocol::{
     AppLockStatus, BlobHash, BlobTransferDirection, BlobTransferProgress, BlobTransferState,
@@ -17,20 +19,21 @@ use truongchat_protocol::{
     DaemonStatus, DeviceId, DevicePairingChallenge, DeviceRecord, GroupId, LocalIdentitySummary,
     MAX_ATTACHMENTS_PER_MESSAGE, MAX_EMOTE_NAME_LEN, MAX_GROUP_MEMBERS,
     MAX_LINK_PREVIEW_THUMB_BYTES, MAX_MESSAGE_BYTES, PROTOCOL_VERSION, PeerId, ScreenShareConfig,
-    SignatureHex, SoundboardClip, StorageQuotaConfig, UserProfile, UserStatus, VideoCodec,
-    VoiceConfig, VoicePresenceSnapshot, VoiceRosterEntry,
+    SignatureHex, SoundboardClip, StorageQuotaConfig, StreamQualityRung, UserProfile, UserStatus,
+    VideoCodec, VoiceConfig, VoiceDatagramPacket, VoicePresenceSnapshot, VoiceRosterEntry,
 };
 use truongchat_state_crdt::{
     AppVault, KeyringSecretStore, LocalIdentity, MemorySecretStore, SecretStore, StateCrdtError,
     StateStore, StorageKey, VaultKdfParams, now_ms, verify_device_record, verify_peer_signature,
+    zeroize_bytes,
 };
 
-use crate::DaemonError;
 use crate::backend::{BackendFuture, DaemonBackend};
 use crate::link_preview::{LinkPreviewError, generate_link_preview};
 use crate::loopback_ws::LoopbackWsHandle;
 use crate::video_session::VideoSessionManager;
 use crate::voice_controller::{VoiceController, load_or_synthesize_soundboard_clip};
+use crate::{DaemonError, validate_download_destination};
 
 const PROFILE_FILE: &str = "profile.json";
 const VOICE_CONFIG_FILE: &str = "voice_config.json";
@@ -63,6 +66,10 @@ pub struct P2pBackendOptions {
     pub secret_account: String,
     /// Whether to enable `iroh` n0 relays and DNS discovery (`false` for offline/loopback tests).
     pub use_relays: bool,
+    /// Whether to attempt opening live OS `cpal` audio devices when joining voice (`true` in
+    /// production desktop builds; `false` in headless tests/CI). Always falls back cleanly to
+    /// headless mode when no audio hardware or mic permission is available.
+    pub live_audio: bool,
     /// Optional Argon2id parameter override for [`AppVault`] (`None` uses full production defaults:
     /// `m=65536 KiB, t=3, p=1`). Use [`VaultKdfParams::for_tests()`] strictly in tests.
     pub vault_kdf: Option<VaultKdfParams>,
@@ -74,6 +81,7 @@ impl std::fmt::Debug for P2pBackendOptions {
             .field("data_dir", &self.data_dir)
             .field("secret_account", &self.secret_account)
             .field("use_relays", &self.use_relays)
+            .field("live_audio", &self.live_audio)
             .field("has_custom_kdf", &self.vault_kdf.is_some())
             .finish_non_exhaustive()
     }
@@ -88,6 +96,7 @@ impl P2pBackendOptions {
             secret_store: Arc::new(KeyringSecretStore::new()),
             secret_account: DEFAULT_SECRET_ACCOUNT.to_owned(),
             use_relays: true,
+            live_audio: true,
             vault_kdf: None,
         }
     }
@@ -102,6 +111,7 @@ impl P2pBackendOptions {
             secret_store: Arc::new(MemorySecretStore::new()),
             secret_account: "test-ephemeral".to_owned(),
             use_relays: false,
+            live_audio: false,
             vault_kdf: Some(VaultKdfParams::for_tests()),
         }
     }
@@ -115,8 +125,15 @@ impl P2pBackendOptions {
             secret_store: Arc::new(MemorySecretStore::new()),
             secret_account: "test-disk".to_owned(),
             use_relays: false,
+            live_audio: false,
             vault_kdf: Some(VaultKdfParams::for_tests()),
         }
+    }
+
+    /// Overrides whether joining voice attempts live OS `cpal` capture/playback.
+    pub fn with_live_audio(mut self, live_audio: bool) -> Self {
+        self.live_audio = live_audio;
+        self
     }
 
     /// Overrides the [`AppVault`] Argon2id KDF parameters (e.g. [`VaultKdfParams::for_tests()`]).
@@ -166,9 +183,10 @@ struct RuntimeState {
 struct UnlockedSession {
     service: Arc<TruongP2pService>,
     identity: LocalIdentity,
-    voice: VoiceController,
+    voice: Arc<VoiceController>,
     storage_key: StorageKey,
     event_forwarder: Option<JoinHandle<()>>,
+    media_pump: Option<JoinHandle<()>>,
 }
 
 /// Production [`DaemonBackend`] backed by [`TruongP2pService`] (`iroh` QUIC + `iroh-gossip` +
@@ -183,9 +201,10 @@ pub struct P2pDaemonBackend {
     video: Arc<VideoSessionManager>,
     data_dir: Option<PathBuf>,
     use_relays: bool,
+    live_audio: bool,
     secret_store: Arc<dyn SecretStore>,
     secret_account: String,
-    runtime: Mutex<RuntimeState>,
+    runtime: Arc<Mutex<RuntimeState>>,
     active_transfers: AtomicUsize,
     last_activity_ms: AtomicU64,
     events: broadcast::Sender<DaemonEvent>,
@@ -248,9 +267,10 @@ impl P2pDaemonBackend {
             video,
             data_dir: options.data_dir,
             use_relays: options.use_relays,
+            live_audio: options.live_audio,
             secret_store: options.secret_store,
             secret_account: options.secret_account,
-            runtime: Mutex::new(RuntimeState::default()),
+            runtime: Arc::new(Mutex::new(RuntimeState::default())),
             active_transfers: AtomicUsize::new(0),
             last_activity_ms: AtomicU64::new(now_ms()),
             events,
@@ -325,7 +345,9 @@ impl P2pDaemonBackend {
         )
         .unwrap_or_default();
         let local_ssrc = derive_local_ssrc(&identity.peer_id());
-        let voice = VoiceController::spawn(initial_voice_cfg, local_ssrc, 1);
+        let voice = Arc::new(VoiceController::spawn(initial_voice_cfg, local_ssrc, 1));
+        let (out_voice_tx, out_voice_rx) = tokio_mpsc::unbounded_channel::<VoiceDatagramPacket>();
+        voice.set_outbound_datagram_sink(Some(out_voice_tx));
         let soundboard_clips = load_encrypted_json::<BTreeMap<GroupId, Vec<SoundboardClip>>>(
             self.data_dir.as_deref(),
             SOUNDBOARD_FILE,
@@ -341,7 +363,7 @@ impl P2pDaemonBackend {
         )
         .unwrap_or_default();
 
-        let service = {
+        let (service, media_transport_opt) = {
             let mut attempt = 0u32;
             loop {
                 let (state_store, blob_store) = match &self.data_dir {
@@ -376,8 +398,9 @@ impl P2pDaemonBackend {
                 .await
                 {
                     Ok((svc, media_transport)) => {
-                        self.video.attach_media_transport(Arc::new(media_transport));
-                        break Arc::new(svc);
+                        let media_arc = Arc::new(media_transport);
+                        self.video.attach_media_transport(Arc::clone(&media_arc));
+                        break (Arc::new(svc), Some(media_arc));
                     }
                     Err(err) if attempt < 15 && is_transient_store_lock_error(&err) => {
                         attempt += 1;
@@ -408,27 +431,60 @@ impl P2pDaemonBackend {
         let ipc_tx = self.events.clone();
         let fwd_service = Arc::clone(&service);
         let fwd_video = Arc::clone(&self.video);
+        let fwd_voice = Arc::clone(&voice);
+        let fwd_runtime = Arc::clone(&self.runtime);
+        let my_peer_id = identity.peer_id();
         let forwarder = tokio::spawn(async move {
             loop {
                 match svc_rx.recv().await {
                     Ok(evt) => {
                         match &evt {
-                            DaemonEvent::EpochRotated { group_id, .. }
+                            DaemonEvent::EpochRotated { group_id, epoch_id }
                                 if fwd_video.security_group().as_ref() == Some(group_id) =>
                             {
                                 sync_media_security_for_group(&fwd_service, &fwd_video, group_id);
+                                fwd_voice.set_epoch_id(epoch_id.value() as u32);
                             }
                             DaemonEvent::MemberUpdated { group_id, member }
                                 if fwd_video.security_group().as_ref() == Some(group_id) =>
                             {
                                 if member.revoked {
-                                    fwd_video.revoke_media_peer(&member.peer_id).await;
+                                    fwd_video
+                                        .revoke_media_peer_with_events(&member.peer_id, &ipc_tx)
+                                        .await;
+                                    fwd_voice.remove_peer(member.peer_id.clone());
                                 } else {
                                     sync_media_security_for_group(
                                         &fwd_service,
                                         &fwd_video,
                                         group_id,
                                     );
+                                }
+                            }
+                            DaemonEvent::VoicePresenceChanged(snap) => {
+                                let in_same_room = {
+                                    let rt = fwd_runtime.lock();
+                                    rt.voice.as_ref().is_some_and(|v| {
+                                        v.group_id == snap.group_id
+                                            && v.channel_id == snap.channel_id
+                                    })
+                                };
+                                if in_same_room {
+                                    let transport = fwd_video.media_transport();
+                                    for entry in &snap.participants {
+                                        if entry.peer_id != my_peer_id {
+                                            fwd_voice.add_peer(
+                                                entry.peer_id.clone(),
+                                                derive_local_ssrc(&entry.peer_id),
+                                            );
+                                            if let Some(ref t) = transport
+                                                && let Some(addr) = fwd_service
+                                                    .known_peer_addr(&snap.group_id, &entry.peer_id)
+                                            {
+                                                let _ = t.connect_peer(addr).await;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             _ => {}
@@ -443,6 +499,27 @@ impl P2pDaemonBackend {
             }
         });
 
+        let media_pump = media_transport_opt.map(|transport| {
+            let pump_service = Arc::clone(&service);
+            let pump_voice = Arc::clone(&voice);
+            let pump_video = Arc::clone(&self.video);
+            let pump_runtime = Arc::clone(&self.runtime);
+            let pump_events = self.events.clone();
+            let pump_my_peer = identity.peer_id();
+            let media_rx = transport.take_event_rx();
+            tokio::spawn(run_media_pump(
+                transport,
+                media_rx,
+                out_voice_rx,
+                pump_service,
+                pump_voice,
+                pump_video,
+                pump_runtime,
+                pump_events,
+                pump_my_peer,
+            ))
+        });
+
         self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
         Ok(UnlockedSession {
             service,
@@ -450,6 +527,7 @@ impl P2pDaemonBackend {
             voice,
             storage_key,
             event_forwarder: Some(forwarder),
+            media_pump,
         })
     }
 
@@ -459,12 +537,25 @@ impl P2pDaemonBackend {
             return false;
         };
 
-        // Immediately tear down voice, screen share, and media allowlist/cipher.
+        // Immediately tear down voice, screen share, remote watch, and media allowlist/cipher.
+        let remote_watch = self.video.watching_target();
+        self.video.clear_viewer_watch();
         self.video.stop_share();
         self.video.clear_media_security();
         if let Some(transport) = self.video.detach_media_transport() {
+            if let Some((_gid, _cid, streamer)) = remote_watch {
+                let _ = transport
+                    .send_control_message(
+                        &streamer,
+                        &MediaControlMessage::UnsubscribeTrack {
+                            rung: StreamQualityRung::Primary4k60,
+                        },
+                    )
+                    .await;
+            }
             let _ = transport.shutdown().await;
         }
+        unlocked.voice.set_outbound_datagram_sink(None);
         unlocked.voice.stop_voice_session();
         unlocked.voice.shutdown();
 
@@ -481,8 +572,13 @@ impl P2pDaemonBackend {
         }
         self.active_transfers.store(0, Ordering::SeqCst);
 
+        if let Some(handle) = unlocked.media_pump.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
         if let Some(handle) = unlocked.event_forwarder.take() {
             handle.abort();
+            let _ = handle.await;
         }
         let _ = unlocked.service.shutdown().await;
         if let Err(err) = unlocked
@@ -863,6 +959,22 @@ impl P2pDaemonBackend {
         });
     }
 
+    fn local_voice_roster_entry(&self, my_peer: PeerId) -> Option<VoiceRosterEntry> {
+        let rt = self.runtime.lock();
+        let v = rt.voice.as_ref()?;
+        Some(VoiceRosterEntry {
+            peer_id: my_peer,
+            channel_id: v.channel_id.clone(),
+            muted: v.muted,
+            deafened: v.deafened,
+            speaking: false,
+            screen_sharing: v.screen_sharing,
+            screen_fps: v.screen_fps,
+            screen_resolution: v.screen_resolution.clone(),
+            joined_at_ms: v.joined_at_ms,
+        })
+    }
+
     fn build_local_voice_snapshot(
         &self,
         service: &TruongP2pService,
@@ -929,17 +1041,22 @@ impl P2pDaemonBackend {
             }
             DaemonRequest::UnlockApp { passcode } => {
                 if !self.is_locked().await {
+                    zeroize_string(passcode);
                     return DaemonResponse::LockStatus(self.current_lock_status(false));
                 }
-                let storage_key = {
+                let unlock_res = {
                     let mut guard = self.vault.lock();
                     let Some(vault) = guard.as_mut() else {
+                        drop(guard);
+                        zeroize_string(passcode);
                         return Self::err("passcode_not_enabled", "Passcode lock is not enabled.");
                     };
-                    match vault.unlock(&passcode) {
-                        Ok(key) => key,
-                        Err(err) => return Self::map_vault_err(err),
-                    }
+                    vault.unlock(&passcode)
+                };
+                zeroize_string(passcode);
+                let storage_key = match unlock_res {
+                    Ok(key) => key,
+                    Err(err) => return Self::map_vault_err(err),
                 };
                 let unlocked = match self.open_unlocked_session(storage_key).await {
                     Ok(s) => s,
@@ -980,20 +1097,26 @@ impl P2pDaemonBackend {
                 let storage_key = {
                     let guard = self.session.read().await;
                     let Some(session) = guard.as_ref() else {
+                        drop(guard);
+                        zeroize_string(passcode);
                         return Self::err(LOCKED_ERROR_CODE, LOCKED_ERROR_MESSAGE);
                     };
                     session.storage_key.clone()
                 };
                 let mut guard = self.vault.lock();
                 let Some(vault) = guard.as_mut() else {
+                    drop(guard);
+                    zeroize_string(passcode);
                     return Self::err("unsupported", "Passcode lock requires persistent storage.");
                 };
-                if let Err(err) = vault.enable_passcode_with_key(
+                let res = vault.enable_passcode_with_key(
                     &storage_key,
                     &passcode,
                     auto_lock_minutes,
                     self.secret_store.as_ref(),
-                ) {
+                );
+                zeroize_string(passcode);
+                if let Err(err) = res {
                     return Self::map_vault_err(err);
                 }
                 self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
@@ -1004,13 +1127,21 @@ impl P2pDaemonBackend {
                 new_passcode,
             } => {
                 if self.is_locked().await {
+                    zeroize_string(current_passcode);
+                    zeroize_string(new_passcode);
                     return Self::err(LOCKED_ERROR_CODE, LOCKED_ERROR_MESSAGE);
                 }
                 let mut guard = self.vault.lock();
                 let Some(vault) = guard.as_mut() else {
+                    drop(guard);
+                    zeroize_string(current_passcode);
+                    zeroize_string(new_passcode);
                     return Self::err("passcode_not_enabled", "Passcode lock is not enabled.");
                 };
-                if let Err(err) = vault.change_passcode(&current_passcode, &new_passcode) {
+                let res = vault.change_passcode(&current_passcode, &new_passcode);
+                zeroize_string(current_passcode);
+                zeroize_string(new_passcode);
+                if let Err(err) = res {
                     return Self::map_vault_err(err);
                 }
                 self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
@@ -1018,15 +1149,18 @@ impl P2pDaemonBackend {
             }
             DaemonRequest::DisablePasscode { current_passcode } => {
                 if self.is_locked().await {
+                    zeroize_string(current_passcode);
                     return Self::err(LOCKED_ERROR_CODE, LOCKED_ERROR_MESSAGE);
                 }
                 let mut guard = self.vault.lock();
                 let Some(vault) = guard.as_mut() else {
+                    drop(guard);
+                    zeroize_string(current_passcode);
                     return Self::err("passcode_not_enabled", "Passcode lock is not enabled.");
                 };
-                if let Err(err) =
-                    vault.disable_passcode(&current_passcode, self.secret_store.as_ref())
-                {
+                let res = vault.disable_passcode(&current_passcode, self.secret_store.as_ref());
+                zeroize_string(current_passcode);
+                if let Err(err) = res {
                     return Self::map_vault_err(err);
                 }
                 self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
@@ -1097,23 +1231,26 @@ impl P2pDaemonBackend {
             }
             DaemonRequest::ExportRecoveryBundle { passphrase } => {
                 if passphrase.trim().is_empty() {
+                    zeroize_string(passphrase);
                     return Self::err("invalid_passphrase", "Recovery passphrase cannot be empty");
                 }
-                match service.export_recovery_bundle(&passphrase) {
+                let res = service.export_recovery_bundle(&passphrase);
+                zeroize_string(passphrase);
+                match res {
                     Ok(bundle) => DaemonResponse::RecoveryBundle(bundle),
                     Err(err) => Self::map_p2p_err(err),
                 }
             }
             DaemonRequest::ImportRecoveryBundle { bundle, passphrase } => {
                 if passphrase.trim().is_empty() {
+                    zeroize_string(passphrase);
                     return Self::err("invalid_passphrase", "Recovery passphrase cannot be empty");
                 }
                 let current_device_id = service.identity_summary().device_id;
-                let recovered = match LocalIdentity::import_recovery_bundle(
-                    &bundle,
-                    &passphrase,
-                    current_device_id,
-                ) {
+                let res =
+                    LocalIdentity::import_recovery_bundle(&bundle, &passphrase, current_device_id);
+                zeroize_string(passphrase);
+                let recovered = match res {
                     Ok(id) => id,
                     Err(err) => {
                         tracing::warn!(error = %err, "import recovery bundle failed");
@@ -1249,6 +1386,21 @@ impl P2pDaemonBackend {
                         );
                     }
                 }
+                if let Some((wg, _wc, streamer)) = self.video.watching_target()
+                    && wg == group_id
+                {
+                    self.video.clear_viewer_watch_for_group(&group_id);
+                    if let Some(transport) = self.video.media_transport() {
+                        let _ = transport
+                            .send_control_message(
+                                &streamer,
+                                &MediaControlMessage::UnsubscribeTrack {
+                                    rung: StreamQualityRung::Primary4k60,
+                                },
+                            )
+                            .await;
+                    }
+                }
                 if left_voice.is_some() {
                     self.video.stop_share();
                     self.video.clear_media_security();
@@ -1257,6 +1409,7 @@ impl P2pDaemonBackend {
                     self.video.clear_media_security();
                 }
                 if let Some(v) = left_voice {
+                    let _ = service.send_voice_roster(&v.group_id, Vec::new()).await;
                     self.emit(DaemonEvent::VoicePresenceChanged(VoicePresenceSnapshot {
                         group_id: v.group_id,
                         channel_id: v.channel_id,
@@ -1312,10 +1465,28 @@ impl P2pDaemonBackend {
                                 None
                             }
                         };
+                    if let Some((wg, wc, streamer)) = self.video.watching_target()
+                        && wg == group_id
+                        && wc == channel_id
+                    {
+                        self.video
+                            .clear_viewer_watch_for_channel(&group_id, &channel_id);
+                        if let Some(transport) = self.video.media_transport() {
+                            let _ = transport
+                                .send_control_message(
+                                    &streamer,
+                                    &MediaControlMessage::UnsubscribeTrack {
+                                        rung: StreamQualityRung::Primary4k60,
+                                    },
+                                )
+                                .await;
+                        }
+                    }
                     if let Some(v) = left_voice {
                         self.video.stop_share();
                         self.video.clear_media_security();
                         voice.stop_voice_session();
+                        let _ = service.send_voice_roster(&v.group_id, Vec::new()).await;
                         self.emit(DaemonEvent::VoicePresenceChanged(VoicePresenceSnapshot {
                             group_id: v.group_id,
                             channel_id: v.channel_id,
@@ -1354,7 +1525,10 @@ impl P2pDaemonBackend {
                     // active media security context, so kicking from Group A never disrupts an
                     // active call in Group B where the peer remains an active member.
                     if self.video.security_group().as_ref() == Some(&group_id) {
-                        self.video.revoke_media_peer(&target_peer).await;
+                        self.video
+                            .revoke_media_peer_with_events(&target_peer, &self.events)
+                            .await;
+                        voice.remove_peer(target_peer.clone());
                         sync_media_security_for_group(service, &self.video, &group_id);
                     }
                     if let Ok(members) = service.list_members(&group_id)
@@ -1616,7 +1790,10 @@ impl P2pDaemonBackend {
                 blob_hash,
                 destination_path,
             } => {
-                let dest = Path::new(&destination_path);
+                let dest = match validate_download_destination(&destination_path) {
+                    Ok(p) => p,
+                    Err(msg) => return Self::err("invalid_destination", msg),
+                };
                 let filename = dest
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -1709,13 +1886,13 @@ impl P2pDaemonBackend {
                     .flatten()
                     .map(|g| g.current_epoch.value() as u32)
                     .unwrap_or(1);
-                voice.start_voice_session(epoch_id);
+                voice.start_voice_session_with_mode(epoch_id, self.live_audio);
                 sync_media_security_for_group(service, &self.video, &group_id);
                 let join_clips: Vec<SoundboardClip> = {
                     let mut rt = self.runtime.lock();
                     rt.voice = Some(ActiveVoiceState {
                         group_id: group_id.clone(),
-                        channel_id,
+                        channel_id: channel_id.clone(),
                         muted: false,
                         deafened: false,
                         screen_sharing: false,
@@ -1728,6 +1905,23 @@ impl P2pDaemonBackend {
                         .map(|clips| clips.iter().filter(|c| c.is_join_sound).cloned().collect())
                         .unwrap_or_default()
                 };
+                let my_peer = identity.peer_id();
+                let transport = self.video.media_transport();
+                for remote in service.ephemeral().active_voice_roster(&group_id) {
+                    if remote.channel_id == channel_id && remote.peer_id != my_peer {
+                        voice.add_peer(remote.peer_id.clone(), derive_local_ssrc(&remote.peer_id));
+                        if let Some(ref t) = transport
+                            && let Some(addr) = service.known_peer_addr(&group_id, &remote.peer_id)
+                        {
+                            let _ = t.connect_peer(addr).await;
+                        }
+                    }
+                }
+                if let Some(local_entry) = self.local_voice_roster_entry(my_peer) {
+                    let _ = service
+                        .send_voice_roster(&group_id, vec![local_entry])
+                        .await;
+                }
                 let Some(snap) = self.build_local_voice_snapshot(service, &group_id) else {
                     return Self::err("internal_error", "Failed to build voice snapshot");
                 };
@@ -1738,11 +1932,28 @@ impl P2pDaemonBackend {
                 DaemonResponse::VoiceJoined(snap)
             }
             DaemonRequest::LeaveVoiceChannel => {
+                let local_peer = identity.peer_id();
+                let remote_watch = self.video.watching_target();
+                self.video.clear_viewer_watch();
+                if let Some((_gid, _cid, streamer)) = remote_watch
+                    && streamer != local_peer
+                    && let Some(transport) = self.video.media_transport()
+                {
+                    let _ = transport
+                        .send_control_message(
+                            &streamer,
+                            &MediaControlMessage::UnsubscribeTrack {
+                                rung: StreamQualityRung::Primary4k60,
+                            },
+                        )
+                        .await;
+                }
                 self.video.stop_share();
                 self.video.clear_media_security();
                 voice.stop_voice_session();
                 let prev = self.runtime.lock().voice.take();
                 if let Some(v) = prev {
+                    let _ = service.send_voice_roster(&v.group_id, Vec::new()).await;
                     self.emit(DaemonEvent::VoicePresenceChanged(VoicePresenceSnapshot {
                         group_id: v.group_id,
                         channel_id: v.channel_id,
@@ -1768,6 +1979,11 @@ impl P2pDaemonBackend {
                     v.group_id.clone()
                 };
                 voice.set_voice_state(muted, deafened);
+                if let Some(local_entry) = self.local_voice_roster_entry(identity.peer_id()) {
+                    let _ = service
+                        .send_voice_roster(&group_id, vec![local_entry])
+                        .await;
+                }
                 if let Some(snap) = self.build_local_voice_snapshot(service, &group_id) {
                     self.emit(DaemonEvent::VoicePresenceChanged(snap));
                 }
@@ -1832,13 +2048,18 @@ impl P2pDaemonBackend {
                 sync_media_security_for_group(service, &self.video, &group_id);
                 let streamer = identity.peer_id();
                 let _ = self.video.start_share(
-                    streamer,
+                    streamer.clone(),
                     group_id.clone(),
                     channel_id,
                     config,
                     ws_handle,
                     self.events.clone(),
                 );
+                if let Some(local_entry) = self.local_voice_roster_entry(streamer) {
+                    let _ = service
+                        .send_voice_roster(&group_id, vec![local_entry])
+                        .await;
+                }
                 if let Some(snap) = self.build_local_voice_snapshot(service, &group_id) {
                     self.emit(DaemonEvent::VoicePresenceChanged(snap));
                 }
@@ -1856,6 +2077,11 @@ impl P2pDaemonBackend {
                     v.screen_resolution = None;
                     v.group_id.clone()
                 };
+                if let Some(local_entry) = self.local_voice_roster_entry(identity.peer_id()) {
+                    let _ = service
+                        .send_voice_roster(&group_id, vec![local_entry])
+                        .await;
+                }
                 if let Some(snap) = self.build_local_voice_snapshot(service, &group_id) {
                     self.emit(DaemonEvent::VoicePresenceChanged(snap));
                 }
@@ -1920,13 +2146,18 @@ impl P2pDaemonBackend {
                 sync_media_security_for_group(service, &self.video, &group_id);
                 let streamer = identity.peer_id();
                 let _ = self.video.start_share(
-                    streamer,
+                    streamer.clone(),
                     group_id.clone(),
                     channel_id,
                     config,
                     ws_handle,
                     self.events.clone(),
                 );
+                if let Some(local_entry) = self.local_voice_roster_entry(streamer) {
+                    let _ = service
+                        .send_voice_roster(&group_id, vec![local_entry])
+                        .await;
+                }
                 if let Some(snap) = self.build_local_voice_snapshot(service, &group_id) {
                     self.emit(DaemonEvent::VoicePresenceChanged(snap));
                 }
@@ -1939,19 +2170,61 @@ impl P2pDaemonBackend {
                 capabilities,
             } => {
                 let local_peer = identity.peer_id();
+                if streamer_peer_id != local_peer {
+                    sync_media_security_for_group(service, &self.video, &group_id);
+                }
                 let _ = self.video.watch_stream(
-                    local_peer,
-                    group_id,
+                    local_peer.clone(),
+                    group_id.clone(),
                     channel_id,
-                    streamer_peer_id,
-                    capabilities,
+                    streamer_peer_id.clone(),
+                    capabilities.clone(),
                     &self.events,
                 );
+                if streamer_peer_id != local_peer
+                    && let Some(transport) = self.video.media_transport()
+                    && let Some(addr) = service.known_peer_addr(&group_id, &streamer_peer_id)
+                    && transport.connect_peer(addr).await.is_ok()
+                {
+                    let _ = transport
+                        .send_control_message(
+                            &streamer_peer_id,
+                            &MediaControlMessage::SubscribeTrack {
+                                rung: StreamQualityRung::Primary4k60,
+                                viewer_caps: capabilities,
+                            },
+                        )
+                        .await;
+                    let _ = transport
+                        .send_control_message(
+                            &streamer_peer_id,
+                            &MediaControlMessage::PliKeyframeRequest {
+                                gop_id: 0,
+                                rung: StreamQualityRung::Primary4k60,
+                                requester: local_peer,
+                            },
+                        )
+                        .await;
+                }
                 DaemonResponse::Ack
             }
             DaemonRequest::StopWatchingStream => {
                 let local_peer = identity.peer_id();
+                let remote_target = self.video.watching_target();
                 self.video.stop_watching(&local_peer, &self.events);
+                if let Some((_gid, _cid, streamer)) = remote_target
+                    && streamer != local_peer
+                    && let Some(transport) = self.video.media_transport()
+                {
+                    let _ = transport
+                        .send_control_message(
+                            &streamer,
+                            &MediaControlMessage::UnsubscribeTrack {
+                                rung: StreamQualityRung::Primary4k60,
+                            },
+                        )
+                        .await;
+                }
                 DaemonResponse::Ack
             }
             DaemonRequest::GetStreamStats => {
@@ -2351,6 +2624,7 @@ impl DaemonBackend for P2pDaemonBackend {
     }
 
     fn set_loopback_ws_handle(&self, handle: LoopbackWsHandle) {
+        self.video.set_loopback_ws_handle(handle.clone());
         let mut rt = self.runtime.lock();
         rt.loopback_ws_url = Some(handle.url().to_owned());
         rt.loopback_ws_token = Some(handle.token().to_owned());
@@ -2366,15 +2640,22 @@ impl DaemonBackend for P2pDaemonBackend {
     fn shutdown(&self) -> BackendFuture<'_, ()> {
         Box::pin(async move {
             let taken = self.session.write().await.take();
+            self.video.clear_viewer_watch();
             let media = self.video.detach_media_transport();
             self.video.shutdown();
             if let Some(transport) = media {
                 let _ = transport.shutdown().await;
             }
             if let Some(mut unlocked) = taken {
+                unlocked.voice.set_outbound_datagram_sink(None);
                 unlocked.voice.shutdown();
+                if let Some(handle) = unlocked.media_pump.take() {
+                    handle.abort();
+                    let _ = handle.await;
+                }
                 if let Some(handle) = unlocked.event_forwarder.take() {
                     handle.abort();
+                    let _ = handle.await;
                 }
                 let _ = unlocked.service.shutdown().await;
                 if let Err(err) = unlocked
@@ -2418,6 +2699,130 @@ fn sync_media_security_for_group(
         Err(err) => {
             tracing::warn!(group = %group_id, error = %err, "failed to load group epoch key; failing closed on media security");
             video.clear_media_security();
+        }
+    }
+}
+
+fn zeroize_string(secret: String) {
+    let mut bytes = secret.into_bytes();
+    zeroize_bytes(&mut bytes);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_media_pump(
+    transport: Arc<IrohMediaTransport>,
+    mut media_rx: Option<tokio_mpsc::UnboundedReceiver<ReceivedMediaEvent>>,
+    mut out_voice_rx: tokio_mpsc::UnboundedReceiver<VoiceDatagramPacket>,
+    service: Arc<TruongP2pService>,
+    voice: Arc<VoiceController>,
+    video: Arc<VideoSessionManager>,
+    runtime: Arc<Mutex<RuntimeState>>,
+    events: broadcast::Sender<DaemonEvent>,
+    my_peer: PeerId,
+) {
+    let mut levels_tick = tokio::time::interval(Duration::from_millis(120));
+    levels_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            outbound = out_voice_rx.recv() => {
+                let Some(pkt) = outbound else {
+                    break;
+                };
+                let room = {
+                    let rt = runtime.lock();
+                    rt.voice.as_ref().map(|v| (v.group_id.clone(), v.channel_id.clone()))
+                };
+                let Some((group_id, channel_id)) = room else {
+                    continue;
+                };
+                let targets: Vec<PeerId> = service
+                    .ephemeral()
+                    .active_voice_roster(&group_id)
+                    .into_iter()
+                    .filter(|e| e.channel_id == channel_id && e.peer_id != my_peer)
+                    .map(|e| e.peer_id)
+                    .collect();
+                for target in targets {
+                    if let Err(truongchat_media_transport::MediaTransportError::PeerNotConnected(_)) =
+                        transport.send_voice_datagram(&target, &pkt).await
+                        && let Some(addr) = service.known_peer_addr(&group_id, &target)
+                        && transport.connect_peer(addr).await.is_ok()
+                    {
+                        let _ = transport.send_voice_datagram(&target, &pkt).await;
+                    }
+                }
+            }
+            inbound = async {
+                match media_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(evt) = inbound else {
+                    media_rx = None;
+                    continue;
+                };
+                match evt {
+                    ReceivedMediaEvent::VoiceDatagram { from, packet } => {
+                        let room = {
+                            let rt = runtime.lock();
+                            rt.voice
+                                .as_ref()
+                                .map(|v| (v.group_id.clone(), v.channel_id.clone()))
+                        };
+                        if let Some((group_id, channel_id)) = room
+                            && service
+                                .ephemeral()
+                                .active_voice_roster(&group_id)
+                                .iter()
+                                .any(|e| e.channel_id == channel_id && e.peer_id == from)
+                        {
+                            voice.add_peer(from.clone(), derive_local_ssrc(&from));
+                            voice.push_inbound_datagram(packet);
+                        }
+                    }
+                    ReceivedMediaEvent::ControlMessage { from, message } => {
+                        match message {
+                            MediaControlMessage::SubscribeTrack { viewer_caps, .. } => {
+                                video.register_remote_viewer(from, viewer_caps, &events);
+                            }
+                            MediaControlMessage::UnsubscribeTrack { .. } => {
+                                video.unregister_remote_viewer(&from, &events);
+                            }
+                            MediaControlMessage::PliKeyframeRequest { .. } => {
+                                if video.is_active_remote_viewer(&from) {
+                                    video.request_keyframe();
+                                }
+                            }
+                            MediaControlMessage::TelemetryHeartbeat(telemetry) => {
+                                if telemetry.peer_id == from {
+                                    video.update_viewer_telemetry(telemetry, &events);
+                                }
+                            }
+                            MediaControlMessage::TreeAssignment(tree) => {
+                                let _ = events.send(DaemonEvent::RelayTreeUpdated(tree));
+                            }
+                            MediaControlMessage::ActiveSpeaker { .. } => {}
+                        }
+                    }
+                    ReceivedMediaEvent::VideoFrame { from, frame } => {
+                        video.forward_remote_video_frame(&from, &frame);
+                    }
+                    ReceivedMediaEvent::VideoGopHeader { .. }
+                    | ReceivedMediaEvent::VideoGopReset { .. }
+                    | ReceivedMediaEvent::ScreenShareAudio { .. } => {}
+                }
+            }
+            _ = levels_tick.tick() => {
+                let in_voice = runtime.lock().voice.is_some();
+                if in_voice {
+                    let levels = voice.speaking_levels();
+                    if !levels.is_empty() {
+                        let _ = events.send(DaemonEvent::AudioLevels(levels));
+                    }
+                }
+            }
         }
     }
 }

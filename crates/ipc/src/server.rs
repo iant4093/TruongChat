@@ -278,7 +278,12 @@ async fn handle_client<F, Fut>(
                         });
                     }
                     Ok(Some(other)) => {
-                        tracing::warn!(?other, "ignoring unexpected client-to-daemon IPC frame");
+                        let kind = match other {
+                            IpcWireMessage::Request(_) => "request",
+                            IpcWireMessage::Response(_) => "response",
+                            IpcWireMessage::Event(_) => "event",
+                        };
+                        tracing::warn!(frame_kind = kind, "ignoring unexpected client-to-daemon IPC frame");
                     }
                     Ok(None) => break,
                     Err(err) => {
