@@ -28,6 +28,7 @@ export const RightInspector: React.FC<{
   const channelsByGroup = useChatStore((s) => s.channelsByGroup);
   const metricsByGroup = useChatStore((s) => s.metricsByGroup);
   const memberVolumes = useChatStore((s) => s.memberVolumes);
+  const audioLevelsByPeer = useChatStore((s) => s.audioLevelsByPeer);
   const setMemberVolume = useChatStore((s) => s.setMemberVolume);
   const setMemberRole = useChatStore((s) => s.setMemberRole);
   const kickMember = useChatStore((s) => s.kickMember);
@@ -60,10 +61,17 @@ export const RightInspector: React.FC<{
     const isSelf = m.peer_id === identity?.peer_id;
     const vol = memberVolumes[m.peer_id] ?? 100;
 
+    const isSpeaking = audioLevelsByPeer[m.peer_id]?.is_speaking ?? false;
     return (
       <div key={m.peer_id} className="chat-member-card">
         <div className="chat-member-top">
-          <Avatar name={m.profile.display_name} size="sm" status={m.profile.status} />
+          <Avatar
+            name={m.profile.display_name}
+            size="sm"
+            status={m.profile.status}
+            speaking={isSpeaking}
+            avatarBlob={m.profile.avatar_blob}
+          />
           <div className="chat-member-info">
             <div className="chat-member-name-row">
               <span className="chat-member-name">{m.profile.display_name}</span>

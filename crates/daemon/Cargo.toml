@@ -29,10 +29,13 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+truongchat-audio-engine.workspace = true
 truongchat-ipc.workspace = true
+truongchat-media-transport.workspace = true
 truongchat-net-p2p.workspace = true
 truongchat-protocol.workspace = true
 truongchat-state-crdt.workspace = true
+truongchat-video-engine.workspace = true
 uuid.workspace = true
 
 [target.'cfg(windows)'.dependencies]

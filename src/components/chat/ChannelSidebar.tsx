@@ -9,6 +9,7 @@ import {
   MicOff,
   Monitor,
   MonitorOff,
+  Music2,
   PhoneOff,
   Settings2,
   Ticket,
@@ -20,6 +21,7 @@ import { Dropdown } from '../Dropdown';
 import { StatusBanner } from '../Feedback';
 import { useChatStore, type NoiseSuppressionMode } from '../../store/useChatStore';
 import { Avatar } from './Avatar';
+import { SoundboardPopover } from './SoundboardPopover';
 
 const NOISE_OPTIONS: ReadonlyArray<readonly [NoiseSuppressionMode, string]> = [
   ['rnnoise', 'RNNoise'],
@@ -30,6 +32,7 @@ const NOISE_OPTIONS: ReadonlyArray<readonly [NoiseSuppressionMode, string]> = [
 export const ChannelSidebar: React.FC = () => {
   const [textCollapsed, setTextCollapsed] = useState(false);
   const [voiceCollapsed, setVoiceCollapsed] = useState(false);
+  const [soundboardOpen, setSoundboardOpen] = useState(false);
 
   const groups = useChatStore((s) => s.groups);
   const activeGroupId = useChatStore((s) => s.activeGroupId);
@@ -38,6 +41,8 @@ export const ChannelSidebar: React.FC = () => {
   const membersByGroup = useChatStore((s) => s.membersByGroup);
   const voiceByGroup = useChatStore((s) => s.voiceByGroup);
   const metricsByGroup = useChatStore((s) => s.metricsByGroup);
+  const audioLevelsByPeer = useChatStore((s) => s.audioLevelsByPeer);
+  const voiceConfig = useChatStore((s) => s.voiceConfig);
   const status = useChatStore((s) => s.status);
   const joinedVoiceChannelId = useChatStore((s) => s.joinedVoiceChannelId);
   const muted = useChatStore((s) => s.muted);
@@ -52,7 +57,9 @@ export const ChannelSidebar: React.FC = () => {
   const toggleMute = useChatStore((s) => s.toggleMute);
   const toggleDeafen = useChatStore((s) => s.toggleDeafen);
   const toggleScreenShare = useChatStore((s) => s.toggleScreenShare);
+  const setScreenShareModalOpen = useChatStore((s) => s.setScreenShareModalOpen);
   const updateAudioPrefs = useChatStore((s) => s.updateAudioPrefs);
+  const saveVoiceConfig = useChatStore((s) => s.saveVoiceConfig);
   const openModal = useChatStore((s) => s.openModal);
   const setSidebarWidth = useChatStore((s) => s.setSidebarWidth);
 
@@ -223,24 +230,32 @@ export const ChannelSidebar: React.FC = () => {
 
                     {participants.length > 0 && (
                       <div className="chat-voice-participants">
-                        {participants.map((p) => (
-                          <div key={p.peer_id} className="chat-voice-member">
-                            <Avatar
-                              name={memberName(p.peer_id)}
-                              size="xs"
-                              speaking={p.speaking}
-                            />
-                            <span className="chat-voice-member-name">{memberName(p.peer_id)}</span>
-                            <span className="chat-voice-member-icons">
-                              {p.screen_sharing && <Monitor size={11} className="is-live" />}
-                              {p.deafened ? (
-                                <HeadphoneOff size={11} className="is-muted" />
-                              ) : p.muted ? (
-                                <MicOff size={11} className="is-muted" />
-                              ) : null}
-                            </span>
-                          </div>
-                        ))}
+                        {participants.map((p) => {
+                          const isSpeaking = audioLevelsByPeer[p.peer_id]?.is_speaking ?? p.speaking;
+                          const member = members.find((m) => m.peer_id === p.peer_id);
+                          return (
+                            <div
+                              key={p.peer_id}
+                              className={`chat-voice-member${isSpeaking ? ' is-speaking' : ''}`}
+                            >
+                              <Avatar
+                                name={memberName(p.peer_id)}
+                                size="xs"
+                                speaking={isSpeaking}
+                                avatarBlob={member?.profile.avatar_blob}
+                              />
+                              <span className="chat-voice-member-name">{memberName(p.peer_id)}</span>
+                              <span className="chat-voice-member-icons">
+                                {p.screen_sharing && <Monitor size={11} className="is-live" />}
+                                {p.deafened ? (
+                                  <HeadphoneOff size={11} className="is-muted" />
+                                ) : p.muted ? (
+                                  <MicOff size={11} className="is-muted" />
+                                ) : null}
+                              </span>
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -276,11 +291,26 @@ export const ChannelSidebar: React.FC = () => {
               label="Noise suppression"
               value={audioPrefs.noiseSuppression}
               options={NOISE_OPTIONS}
-              onChange={(next) => updateAudioPrefs({ noiseSuppression: next })}
+              onChange={(next) => {
+                updateAudioPrefs({ noiseSuppression: next });
+                if (voiceConfig) {
+                  void saveVoiceConfig({
+                    ...voiceConfig,
+                    noise_suppression:
+                      next === 'off' ? 'Off' : next === 'studio' ? 'Studio' : 'RnNoise',
+                  });
+                }
+              }}
             />
           </div>
 
-          <div className="chat-voice-dock-controls">
+          <div className="chat-voice-dock-controls" style={{ position: 'relative' }}>
+            {soundboardOpen && activeGroupId && (
+              <SoundboardPopover
+                groupId={activeGroupId}
+                onClose={() => setSoundboardOpen(false)}
+              />
+            )}
             <button
               type="button"
               className={`chat-dock-btn${muted ? ' is-danger' : ''}`}
@@ -307,9 +337,26 @@ export const ChannelSidebar: React.FC = () => {
               aria-label={screenSharing ? 'Stop screen share' : 'Share screen'}
               aria-pressed={screenSharing}
               title={screenSharing ? 'Stop sharing' : 'Share screen (4K60)'}
-              onClick={() => void toggleScreenShare()}
+              onClick={() => {
+                if (screenSharing) {
+                  void toggleScreenShare();
+                } else {
+                  setScreenShareModalOpen(true);
+                }
+              }}
             >
               {screenSharing ? <MonitorOff size={15} /> : <Monitor size={15} />}
+            </button>
+            <button
+              type="button"
+              className={`chat-dock-btn${soundboardOpen ? ' is-active' : ''}`}
+              aria-label="Open soundboard"
+              aria-pressed={soundboardOpen}
+              title="Soundboard"
+              disabled={!activeGroupId}
+              onClick={() => setSoundboardOpen((v) => !v)}
+            >
+              <Music2 size={15} />
             </button>
             <button
               type="button"

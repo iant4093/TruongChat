@@ -3,13 +3,37 @@
 //! Platform bindings:
 //! - macOS: unified `cidre` (`ScreenCaptureKit` + `VideoToolbox` + `Metal` + `CoreAudio`, zero Swift bridge).
 //! - Windows: `windows-capture` (WGC + DXGI fallback + FP16 HDR) + Media Foundation (`windows 0.62`) / `rusty_nvenc`.
-//!
-//! Scaffolded for Phase 3 parallel implementation (Lane D).
+
+pub mod capture;
+#[cfg(target_os = "macos")]
+pub mod capture_macos;
+#[cfg(target_os = "windows")]
+pub mod capture_windows;
+pub mod clock;
+pub mod encoder;
+pub mod pacer;
+pub mod tonemap;
 
 use thiserror::Error;
 use truongchat_protocol::{
     CaptureSourceInfo, EncodedVideoFrame, ScreenShareConfig, StreamQualityRung, VideoCodec,
-    ViewerCodecCapabilities,
+};
+
+pub use capture::{
+    CapturePixelFormat, CaptureSessionConfig, CapturedVideoFrame, PlatformCaptureEnumerator,
+    SyntheticCaptureSource, enumerate_capture_sources,
+};
+pub use clock::{
+    AV_SYNC_THRESHOLD_US, AvSyncController, AvSyncDecision, MonotonicClock, monotonic_now_us,
+};
+pub use encoder::{
+    DualRungEncoder, MIN_GOP_FRAMES_60FPS, SyntheticEncoder, negotiate_codec, to_loopback_ws_bytes,
+};
+pub use pacer::{FramePacer, PacedFrame, PacerMetrics};
+pub use tonemap::{
+    DEFAULT_SDR_WHITE_NITS, HLSL_ACES_TONEMAP_SHADER, METAL_ACES_TONEMAP_SHADER, SCRGB_UNIT_NITS,
+    TonemapParams, WGSL_ACES_TONEMAP_SHADER, aces_filmic_channel, linear_to_bt709_oetf,
+    tonemap_hdr_pixel_to_rgb, tonemap_hdr_rgba_to_nv12,
 };
 
 /// Default GoP duration in frames at 60 fps (2 seconds = 120 frames).
@@ -60,21 +84,6 @@ impl DualRungConfig {
     }
 }
 
-/// Negotiates the highest-efficiency hardware codec supported by all active viewers.
-#[must_use]
-pub fn negotiate_codec(preferred: VideoCodec, viewers: &[ViewerCodecCapabilities]) -> VideoCodec {
-    if viewers.is_empty() {
-        return preferred;
-    }
-    let all_av1 = viewers.iter().all(|v| v.supports_av1_hw);
-    let all_hevc = viewers.iter().all(|v| v.supports_hevc_hw);
-    match preferred {
-        VideoCodec::Av1 if all_av1 => VideoCodec::Av1,
-        VideoCodec::Av1 | VideoCodec::Hevc if all_hevc => VideoCodec::Hevc,
-        _ => VideoCodec::H264,
-    }
-}
-
 /// Abstraction for enumerating capture targets on the host OS.
 pub trait CaptureEnumerator: Send + Sync {
     /// Lists displays, windows, and applications available to share.
@@ -95,47 +104,4 @@ pub trait VideoEncoder: Send {
 
     /// Drains any encoded frames ready for packetization and MoQ GoP transmission.
     fn drain_frames(&mut self) -> Vec<EncodedVideoFrame>;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn codec_negotiation_falls_back_to_common_hardware_denominator() {
-        let av1_viewer = ViewerCodecCapabilities {
-            supports_av1_hw: true,
-            supports_hevc_hw: true,
-            supports_h264_hw: true,
-            max_width: 3840,
-            max_height: 2160,
-        };
-        let hevc_viewer = ViewerCodecCapabilities {
-            supports_av1_hw: false,
-            supports_hevc_hw: true,
-            supports_h264_hw: true,
-            max_width: 3840,
-            max_height: 2160,
-        };
-        let h264_viewer = ViewerCodecCapabilities {
-            supports_av1_hw: false,
-            supports_hevc_hw: false,
-            supports_h264_hw: true,
-            max_width: 1920,
-            max_height: 1080,
-        };
-
-        assert_eq!(
-            negotiate_codec(VideoCodec::Av1, std::slice::from_ref(&av1_viewer)),
-            VideoCodec::Av1
-        );
-        assert_eq!(
-            negotiate_codec(VideoCodec::Av1, &[av1_viewer.clone(), hevc_viewer.clone()]),
-            VideoCodec::Hevc
-        );
-        assert_eq!(
-            negotiate_codec(VideoCodec::Hevc, &[hevc_viewer, h264_viewer]),
-            VideoCodec::H264
-        );
-    }
 }

@@ -56,6 +56,11 @@ impl LoopbackWsHandle {
     pub fn broadcast_binary(&self, frame: Vec<u8>) -> usize {
         self.binary_tx.send(frame).unwrap_or(0)
     }
+
+    /// Returns the number of currently connected loopback WebSocket subscribers.
+    pub fn subscriber_count(&self) -> usize {
+        self.binary_tx.receiver_count()
+    }
 }
 
 impl LoopbackWsServer {

@@ -21,6 +21,7 @@ import { SearchDrawer } from './components/chat/SearchDrawer';
 import { VoiceStage } from './components/chat/VoiceStage';
 import { RightInspector } from './components/chat/RightInspector';
 import { GroupModals } from './components/chat/GroupModals';
+import { ScreenShareModal } from './components/chat/ScreenShareModal';
 import { SettingsModal } from './components/chat/SettingsModal';
 
 const inTauri = () => '__TAURI_INTERNALS__' in window;
@@ -46,6 +47,11 @@ export const App: React.FC = () => {
   const setStageMode = useChatStore((s) => s.setStageMode);
   const inspectorOpen = useChatStore((s) => s.inspectorOpen);
   const sidebarWidth = useChatStore((s) => s.sidebarWidth);
+  const screenShareModalOpen = useChatStore((s) => s.screenShareModalOpen);
+  const setScreenShareModalOpen = useChatStore((s) => s.setScreenShareModalOpen);
+  const pttEnabled = useChatStore((s) => s.audioPrefs.pttEnabled);
+  const pttKeybind = useChatStore((s) => s.audioPrefs.pttKeybind);
+  const setPttActive = useChatStore((s) => s.setPttActive);
   const selectChannel = useChatStore((s) => s.selectChannel);
   const closeSearch = useChatStore((s) => s.closeSearch);
 
@@ -72,6 +78,41 @@ export const App: React.FC = () => {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
+
+  // Live Push-to-Talk (PTT) keyboard listener when PTT mode is enabled.
+  useEffect(() => {
+    if (!pttEnabled || !pttKeybind) return;
+    const targetKey = pttKeybind.toLowerCase();
+    const isEditable = (target: EventTarget | null) => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable;
+    };
+    const matches = (e: KeyboardEvent) =>
+      e.key.toLowerCase() === targetKey || e.code.toLowerCase() === targetKey;
+
+    const onDown = (e: KeyboardEvent) => {
+      if (e.repeat || isEditable(e.target) || !matches(e)) return;
+      void setPttActive(true);
+    };
+    const onUp = (e: KeyboardEvent) => {
+      if (!matches(e)) return;
+      void setPttActive(false);
+    };
+    const onBlur = () => {
+      void setPttActive(false);
+    };
+
+    window.addEventListener('keydown', onDown);
+    window.addEventListener('keyup', onUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onDown);
+      window.removeEventListener('keyup', onUp);
+      window.removeEventListener('blur', onBlur);
+      void setPttActive(false);
+    };
+  }, [pttEnabled, pttKeybind, setPttActive]);
 
   const channels = activeGroupId ? (channelsByGroup[activeGroupId] ?? []) : [];
   const activeChannel = channels.find((c) => c.id === activeChannelId);
@@ -175,6 +216,10 @@ export const App: React.FC = () => {
       </div>
 
       <GroupModals />
+      <ScreenShareModal
+        open={screenShareModalOpen}
+        onClose={() => setScreenShareModalOpen(false)}
+      />
       <SettingsModal open={page === 'settings'} onClose={() => setPage('home')} />
 
       <FeedbackHost floatingToasts={true} />

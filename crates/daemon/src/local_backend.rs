@@ -16,12 +16,16 @@ use truongchat_protocol::{
     DeviceRecord, EpochId, GroupId, GroupSummary, IdentityRecoveryBundle, InviteTicket,
     LocalIdentitySummary, MAX_ATTACHMENTS_PER_MESSAGE, MAX_EMOTE_NAME_LEN, MAX_GROUP_MEMBERS,
     MAX_LINK_PREVIEW_THUMB_BYTES, MAX_MESSAGE_BYTES, MemberRecord, MemberRole, MessageId,
-    PROTOCOL_VERSION, PeerId, ReactionSummary, ReactionUpdate, SearchResult, SignatureHex,
-    SoundboardClip, StorageQuotaConfig, UserProfile, UserStatus, VoiceConfig,
-    VoicePresenceSnapshot, VoiceRosterEntry, X25519PublicKey,
+    PROTOCOL_VERSION, PeerId, ReactionSummary, ReactionUpdate, ScreenShareConfig, SearchResult,
+    SignatureHex, SoundboardClip, StorageQuotaConfig, UserProfile, UserStatus, VideoCodec,
+    VoiceConfig, VoicePresenceSnapshot, VoiceRosterEntry, X25519PublicKey,
 };
 
 use crate::backend::{BackendFuture, DaemonBackend};
+use crate::link_preview::{LinkPreviewError, generate_link_preview};
+use crate::loopback_ws::LoopbackWsHandle;
+use crate::video_session::VideoSessionManager;
+use crate::voice_controller::sanitize_voice_config;
 
 const IDENTITY_FILE: &str = "daemon_identity.json";
 const MAX_MESSAGES_PAGE: usize = 200;
@@ -62,9 +66,11 @@ struct LocalState {
     ptt_active: bool,
     soundboard_clips: BTreeMap<GroupId, Vec<SoundboardClip>>,
     storage_quotas: BTreeMap<GroupId, StorageQuotaConfig>,
+    pending_pairings: BTreeMap<String, u64>,
     active_transfers: usize,
     loopback_ws_url: Option<String>,
     loopback_ws_token: Option<String>,
+    loopback_ws_handle: Option<LoopbackWsHandle>,
 }
 
 /// Self-contained in-memory + local-blob [`DaemonBackend`] handling every [`DaemonRequest`].
@@ -75,6 +81,7 @@ pub struct LocalDaemonBackend {
     data_dir: PathBuf,
     started_at: Instant,
     state: Arc<RwLock<LocalState>>,
+    video: VideoSessionManager,
     events: broadcast::Sender<DaemonEvent>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -128,10 +135,13 @@ impl LocalDaemonBackend {
                 ptt_active: false,
                 soundboard_clips: BTreeMap::new(),
                 storage_quotas: BTreeMap::new(),
+                pending_pairings: BTreeMap::new(),
                 active_transfers: 0,
                 loopback_ws_url: None,
                 loopback_ws_token: None,
+                loopback_ws_handle: None,
             })),
+            video: VideoSessionManager::new(),
             events,
             shutdown_tx,
         }
@@ -498,6 +508,7 @@ impl LocalDaemonBackend {
                     group_id: group_id.clone(),
                 });
                 if left_voice {
+                    self.video.stop_share();
                     self.emit(DaemonEvent::VoicePresenceChanged(VoicePresenceSnapshot {
                         group_id,
                         channel_id: ChannelId::new(""),
@@ -1059,7 +1070,7 @@ impl LocalDaemonBackend {
                 group_id,
                 channel_id,
             } => {
-                let snap = {
+                let (snap, join_clips, played_by) = {
                     let mut state = self.state.write();
                     let Some(group) = state.groups.get(&group_id) else {
                         return Self::err("group_not_found", "Group not found");
@@ -1081,12 +1092,36 @@ impl LocalDaemonBackend {
                         screen_resolution: None,
                         joined_at_ms: unix_now_ms(),
                     });
-                    Self::build_voice_snapshot(&state, &group_id).unwrap()
+                    let join_clips: Vec<String> = state
+                        .soundboard_clips
+                        .get(&group_id)
+                        .map(|clips| {
+                            clips
+                                .iter()
+                                .filter(|c| c.is_join_sound)
+                                .map(|c| c.id.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let played_by = state.identity.peer_id.clone();
+                    (
+                        Self::build_voice_snapshot(&state, &group_id).unwrap(),
+                        join_clips,
+                        played_by,
+                    )
                 };
                 self.emit(DaemonEvent::VoicePresenceChanged(snap.clone()));
+                for clip_id in join_clips {
+                    self.emit(DaemonEvent::SoundboardPlayed {
+                        group_id: group_id.clone(),
+                        clip_id,
+                        played_by: played_by.clone(),
+                    });
+                }
                 DaemonResponse::VoiceJoined(snap)
             }
             DaemonRequest::LeaveVoiceChannel => {
+                self.video.stop_share();
                 let prev = {
                     let mut state = self.state.write();
                     state.voice.take()
@@ -1130,12 +1165,12 @@ impl LocalDaemonBackend {
                 DaemonResponse::VoicePresence(snapshots)
             }
             DaemonRequest::StartScreenShare {
-                target_id: _,
+                target_id,
                 fps,
-                max_bitrate_kbps: _,
-                capture_audio: _,
+                max_bitrate_kbps,
+                capture_audio,
             } => {
-                let snap = {
+                let (snap, streamer, group_id, channel_id, ws_handle) = {
                     let mut state = self.state.write();
                     let Some(ref mut v) = state.voice else {
                         return Self::err(
@@ -1147,14 +1182,40 @@ impl LocalDaemonBackend {
                     v.screen_fps = Some(fps);
                     v.screen_resolution = Some("3840x2160".into());
                     let group_id = v.group_id.clone();
-                    Self::build_voice_snapshot(&state, &group_id)
+                    let channel_id = v.channel_id.clone();
+                    let streamer = state.identity.peer_id.clone();
+                    let ws_handle = state.loopback_ws_handle.clone();
+                    (
+                        Self::build_voice_snapshot(&state, &group_id),
+                        streamer,
+                        group_id,
+                        channel_id,
+                        ws_handle,
+                    )
                 };
+                let config = ScreenShareConfig {
+                    source_id: target_id,
+                    include_app_audio: capture_audio,
+                    target_fps: fps,
+                    max_bitrate_kbps,
+                    preferred_codec: VideoCodec::Hevc,
+                    hdr_to_sdr: false,
+                };
+                let _ = self.video.start_share(
+                    streamer,
+                    group_id,
+                    channel_id,
+                    config,
+                    ws_handle,
+                    self.events.clone(),
+                );
                 if let Some(snap) = snap {
                     self.emit(DaemonEvent::VoicePresenceChanged(snap));
                 }
                 DaemonResponse::Ack
             }
             DaemonRequest::StopScreenShare => {
+                self.video.stop_share();
                 let snap = {
                     let mut state = self.state.write();
                     let Some(ref mut v) = state.voice else {
@@ -1175,32 +1236,39 @@ impl LocalDaemonBackend {
                 let _ = self.shutdown_tx.send(true);
                 DaemonResponse::Ack
             }
-            DaemonRequest::ListAudioDevices => DaemonResponse::AudioDevices(Vec::new()),
+            DaemonRequest::ListAudioDevices => DaemonResponse::AudioDevices(
+                truongchat_audio_engine::enumerate_audio_devices().unwrap_or_default(),
+            ),
             DaemonRequest::GetVoiceConfig => {
                 DaemonResponse::VoiceConfig(self.state.read().voice_config.clone())
             }
             DaemonRequest::UpdateVoiceConfig(config) => {
-                self.state.write().voice_config = config.clone();
-                DaemonResponse::VoiceConfig(config)
+                let sanitized = sanitize_voice_config(config);
+                self.state.write().voice_config = sanitized.clone();
+                DaemonResponse::VoiceConfig(sanitized)
             }
             DaemonRequest::SetPeerVolume { peer_id, volume } => {
-                self.state
-                    .write()
-                    .peer_volumes
-                    .insert(peer_id, volume.clamp(0.0, 2.0));
+                let clamped = if volume.is_finite() {
+                    volume.clamp(0.0, 2.0)
+                } else {
+                    1.0
+                };
+                self.state.write().peer_volumes.insert(peer_id, clamped);
                 DaemonResponse::Ack
             }
             DaemonRequest::SetPttActive(active) => {
                 self.state.write().ptt_active = active;
                 DaemonResponse::Ack
             }
-            DaemonRequest::ListCaptureSources => DaemonResponse::CaptureSources(Vec::new()),
+            DaemonRequest::ListCaptureSources => {
+                DaemonResponse::CaptureSources(VideoSessionManager::list_capture_sources())
+            }
             DaemonRequest::StartScreenShareWithConfig {
                 group_id,
                 channel_id,
                 config,
             } => {
-                let snap = {
+                let (snap, streamer, ws_handle) = {
                     let mut state = self.state.write();
                     let Some(ref mut v) = state.voice else {
                         return Self::err(
@@ -1217,17 +1285,52 @@ impl LocalDaemonBackend {
                     v.screen_sharing = true;
                     v.screen_fps = Some(config.target_fps);
                     v.screen_resolution = Some("3840x2160".into());
-                    Self::build_voice_snapshot(&state, &group_id)
+                    let streamer = state.identity.peer_id.clone();
+                    let ws_handle = state.loopback_ws_handle.clone();
+                    (
+                        Self::build_voice_snapshot(&state, &group_id),
+                        streamer,
+                        ws_handle,
+                    )
                 };
+                let _ = self.video.start_share(
+                    streamer,
+                    group_id,
+                    channel_id,
+                    config,
+                    ws_handle,
+                    self.events.clone(),
+                );
                 if let Some(snap) = snap {
                     self.emit(DaemonEvent::VoicePresenceChanged(snap));
                 }
                 DaemonResponse::Ack
             }
-            DaemonRequest::WatchStream { .. } | DaemonRequest::StopWatchingStream => {
+            DaemonRequest::WatchStream {
+                group_id,
+                channel_id,
+                streamer_peer_id,
+                capabilities,
+            } => {
+                let local_peer = self.state.read().identity.peer_id.clone();
+                let _ = self.video.watch_stream(
+                    local_peer,
+                    group_id,
+                    channel_id,
+                    streamer_peer_id,
+                    capabilities,
+                    &self.events,
+                );
                 DaemonResponse::Ack
             }
-            DaemonRequest::GetStreamStats => DaemonResponse::StreamStats(None),
+            DaemonRequest::StopWatchingStream => {
+                let local_peer = self.state.read().identity.peer_id.clone();
+                self.video.stop_watching(&local_peer, &self.events);
+                DaemonResponse::Ack
+            }
+            DaemonRequest::GetStreamStats => {
+                DaemonResponse::StreamStats(self.video.current_stats())
+            }
             DaemonRequest::ListSoundboardClips { group_id } => {
                 let clips = self
                     .state
@@ -1269,6 +1372,11 @@ impl LocalDaemonBackend {
                 };
                 let mut state = self.state.write();
                 let clips = state.soundboard_clips.entry(group_id).or_default();
+                if is_join_sound {
+                    for existing in clips.iter_mut() {
+                        existing.is_join_sound = false;
+                    }
+                }
                 clips.push(clip);
                 DaemonResponse::SoundboardClips(clips.clone())
             }
@@ -1305,13 +1413,50 @@ impl LocalDaemonBackend {
                 let mut raw = [0u8; 4];
                 rand::rng().fill_bytes(&mut raw);
                 let num = u32::from_le_bytes(raw) % 1_000_000;
+                let code = format!("{num:06}");
+                let now = unix_now_ms();
+                let expires_at_ms = now.saturating_add(5 * 60 * 1000);
+                {
+                    let mut state = self.state.write();
+                    state.pending_pairings.retain(|_, exp| *exp > now);
+                    state.pending_pairings.insert(code.clone(), expires_at_ms);
+                }
                 DaemonResponse::DevicePairing(DevicePairingChallenge {
-                    code: format!("{num:06}"),
+                    code,
                     device_name: std::env::consts::OS.to_string(),
-                    expires_at_ms: unix_now_ms().saturating_add(5 * 60 * 1000),
+                    expires_at_ms,
                 })
             }
-            DaemonRequest::CompleteDevicePairing { .. } => DaemonResponse::Ack,
+            DaemonRequest::CompleteDevicePairing { code, device_name } => {
+                let trimmed_name = device_name.trim();
+                if trimmed_name.is_empty() {
+                    return Self::err("invalid_device_name", "Device name cannot be empty");
+                }
+                let now = unix_now_ms();
+                let mut state = self.state.write();
+                let Some(expires_at_ms) = state.pending_pairings.remove(code.trim()) else {
+                    return Self::err("invalid_pairing_code", "Invalid or unknown pairing code");
+                };
+                if now > expires_at_ms {
+                    return Self::err("pairing_expired", "Pairing code has expired");
+                }
+                let mut peer_bytes = [0u8; 32];
+                let mut x_bytes = [0u8; 32];
+                rand::rng().fill_bytes(&mut peer_bytes);
+                rand::rng().fill_bytes(&mut x_bytes);
+                state.identity.devices.push(DeviceRecord {
+                    device_id: DeviceId::generate(),
+                    device_name: trimmed_name.to_string(),
+                    platform: std::env::consts::OS.to_string(),
+                    ed25519_pubkey: PeerId::from_bytes(peer_bytes),
+                    x25519_pubkey: X25519PublicKey::from_bytes(x_bytes),
+                    added_at_ms: now,
+                    last_seen_ms: now,
+                    revoked: false,
+                    owner_signature: SignatureHex::from_bytes([0u8; 64]),
+                });
+                DaemonResponse::Ack
+            }
         }
     }
 
@@ -1401,6 +1546,16 @@ impl LocalDaemonBackend {
 
 impl DaemonBackend for LocalDaemonBackend {
     fn handle_request(&self, request: DaemonRequest) -> BackendFuture<'_, DaemonResponse> {
+        if let DaemonRequest::GenerateLinkPreview { url } = request {
+            return Box::pin(async move {
+                match generate_link_preview(&url).await {
+                    Ok(preview) => DaemonResponse::LinkPreview(preview),
+                    Err(LinkPreviewError::SsrfBlocked(msg)) => Self::err("ssrf_blocked", msg),
+                    Err(LinkPreviewError::InvalidUrl(msg)) => Self::err("invalid_url", msg),
+                    Err(LinkPreviewError::FetchFailed(_)) => DaemonResponse::LinkPreview(None),
+                }
+            });
+        }
         let response = self.handle_sync(request);
         Box::pin(async move { response })
     }
@@ -1411,6 +1566,9 @@ impl DaemonBackend for LocalDaemonBackend {
     }
 
     fn busy_reason(&self) -> Option<String> {
+        if self.video.is_sharing() {
+            return Some("Screen sharing is active".into());
+        }
         let state = self.state.read();
         if let Some(ref v) = state.voice {
             if v.screen_sharing {
@@ -1428,6 +1586,18 @@ impl DaemonBackend for LocalDaemonBackend {
         let mut state = self.state.write();
         state.loopback_ws_url = Some(url);
         state.loopback_ws_token = Some(token);
+    }
+
+    fn set_loopback_ws_handle(&self, handle: LoopbackWsHandle) {
+        let mut state = self.state.write();
+        state.loopback_ws_url = Some(handle.url().to_owned());
+        state.loopback_ws_token = Some(handle.token().to_owned());
+        state.loopback_ws_handle = Some(handle);
+    }
+
+    fn shutdown(&self) -> BackendFuture<'_, ()> {
+        self.video.shutdown();
+        Box::pin(async {})
     }
 }
 

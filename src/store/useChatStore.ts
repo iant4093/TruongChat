@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import type {
   AttachmentMeta,
+  AudioDeviceInfo,
   BlobTransferProgress,
   ChannelId,
   ChannelKind,
@@ -11,13 +12,21 @@ import type {
   DaemonStatus,
   GroupId,
   GroupSummary,
+  LinkPreview,
   LocalIdentitySummary,
   MemberRecord,
   MemberRole,
   MessageId,
+  PeerAudioLevel,
   PeerId,
   PeerNetworkMetrics,
+  RelayTreeSnapshot,
+  ScreenShareConfig,
   SearchResult,
+  SoundboardClip,
+  StorageQuotaConfig,
+  StreamStatsSnapshot,
+  VoiceConfig,
   VoicePresenceSnapshot,
 } from '../types/ipc';
 import {
@@ -27,6 +36,8 @@ import {
   subscribeDaemonEvents,
 } from '../lib/daemonClient';
 import { DEMO_BLOB_TRANSFERS, DEMO_PEER_METRICS } from '../lib/demoData';
+import { probeViewerCodecCapabilities } from '../lib/videoStageClient';
+import { toast } from './feedback';
 
 export type StageMode = 'text' | 'voice' | 'split';
 export type InspectorTab = 'members' | 'pins' | 'media';
@@ -87,6 +98,19 @@ interface ChatStore {
   memberVolumes: Record<PeerId, number>;
   streamVolume: number;
 
+  // Phase 2/3/4 live media state
+  audioDevices: AudioDeviceInfo[];
+  voiceConfig: VoiceConfig | null;
+  audioLevelsByPeer: Record<PeerId, PeerAudioLevel>;
+  pttActive: boolean;
+  relayTree: RelayTreeSnapshot | null;
+  streamStats: StreamStatsSnapshot | null;
+  soundboardClipsByGroup: Record<GroupId, SoundboardClip[]>;
+  lastSoundboardEvent: { group_id: GroupId; clip_id: string; played_by: PeerId; at_ms: number } | null;
+  storageQuotasByGroup: Record<GroupId, StorageQuotaConfig>;
+  screenShareModalOpen: boolean;
+  streamPopout: boolean;
+
   activeGroupId: GroupId | null;
   activeChannelId: ChannelId | null;
   stageMode: StageMode;
@@ -133,8 +157,37 @@ interface ChatStore {
   setSettingsTab: (tab: SettingsTab) => void;
   setStatsForNerds: (enabled: boolean) => void;
   setWatchingStreamPeerId: (peerId: PeerId | null) => void;
+  setScreenShareModalOpen: (open: boolean) => void;
+  setStreamPopout: (popout: boolean) => void;
+  setStreamStats: (stats: StreamStatsSnapshot | null) => void;
+  setRelayTree: (tree: RelayTreeSnapshot | null) => void;
   setMemberVolume: (peerId: PeerId, volumePct: number) => void;
   setStreamVolume: (volumePct: number) => void;
+
+  loadAudioState: () => Promise<void>;
+  saveVoiceConfig: (config: VoiceConfig) => Promise<void>;
+  setPttActive: (active: boolean) => Promise<void>;
+  watchStream: (groupId: GroupId, channelId: ChannelId, streamerPeerId: PeerId) => Promise<void>;
+  stopWatchingStream: () => Promise<void>;
+  startScreenShareWithConfig: (
+    groupId: GroupId,
+    channelId: ChannelId,
+    config: ScreenShareConfig,
+  ) => Promise<{ ok: boolean; error?: string }>;
+  loadSoundboardClips: (groupId: GroupId) => Promise<void>;
+  playSoundboardClip: (groupId: GroupId, clipId: string) => Promise<void>;
+  addSoundboardClip: (
+    groupId: GroupId,
+    name: string,
+    filePath: string,
+    isJoinSound: boolean,
+  ) => Promise<void>;
+  loadStorageQuota: (groupId: GroupId) => Promise<void>;
+  updateStorageQuota: (
+    groupId: GroupId,
+    maxCacheBytes: number,
+    maxBlobAgeDays: number,
+  ) => Promise<void>;
 
   createGroup: (name: string, description: string | null) => Promise<{ ok: boolean; error?: string }>;
   joinGroupByTicket: (ticket: string) => Promise<{ ok: boolean; error?: string }>;
@@ -153,7 +206,7 @@ interface ChatStore {
   kickMember: (groupId: GroupId, targetPeer: PeerId, reason: string | null) => Promise<void>;
   addCustomEmote: (groupId: GroupId, name: string) => Promise<void>;
 
-  sendMessage: (content: string) => Promise<void>;
+  sendMessage: (content: string, linkPreview?: LinkPreview | null) => Promise<void>;
   editMessage: (messageId: MessageId, newContent: string) => Promise<void>;
   deleteMessage: (messageId: MessageId) => Promise<void>;
   toggleReaction: (messageId: MessageId, emoji: string, emoteId?: string | null) => Promise<void>;
@@ -211,6 +264,18 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   typingByChannel: {},
   memberVolumes: {},
   streamVolume: 100,
+
+  audioDevices: [],
+  voiceConfig: null,
+  audioLevelsByPeer: {},
+  pttActive: false,
+  relayTree: null,
+  streamStats: null,
+  soundboardClipsByGroup: {},
+  lastSoundboardEvent: null,
+  storageQuotasByGroup: {},
+  screenShareModalOpen: false,
+  streamPopout: false,
 
   activeGroupId: null,
   activeChannelId: null,
@@ -497,6 +562,60 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       set((s) => ({
         groups: s.groups.map((g) => (g.id === group_id ? { ...g, current_epoch: epoch_id } : g)),
       }));
+      return;
+    }
+    if ('AudioLevels' in event) {
+      const levels = event.AudioLevels;
+      set((s) => {
+        const nextLevels: Record<PeerId, PeerAudioLevel> = { ...s.audioLevelsByPeer };
+        const speakingMap = new Map<PeerId, boolean>();
+        for (const lvl of levels) {
+          nextLevels[lvl.peer_id] = lvl;
+          speakingMap.set(lvl.peer_id, lvl.is_speaking);
+        }
+        const nextVoiceByGroup: Record<GroupId, VoicePresenceSnapshot[]> = {};
+        let voiceChanged = false;
+        for (const [gid, snaps] of Object.entries(s.voiceByGroup)) {
+          nextVoiceByGroup[gid] = snaps.map((snap) => ({
+            ...snap,
+            participants: snap.participants.map((p) => {
+              const speaking = speakingMap.get(p.peer_id);
+              if (speaking !== undefined && speaking !== p.speaking) {
+                voiceChanged = true;
+                return { ...p, speaking };
+              }
+              return p;
+            }),
+          }));
+        }
+        return voiceChanged
+          ? { audioLevelsByPeer: nextLevels, voiceByGroup: nextVoiceByGroup }
+          : { audioLevelsByPeer: nextLevels };
+      });
+      return;
+    }
+    if ('AudioDeviceChanged' in event) {
+      set({ audioDevices: event.AudioDeviceChanged });
+      return;
+    }
+    if ('RelayTreeUpdated' in event) {
+      set({ relayTree: event.RelayTreeUpdated });
+      return;
+    }
+    if ('StreamStatsUpdated' in event) {
+      set({ streamStats: event.StreamStatsUpdated });
+      return;
+    }
+    if ('SoundboardPlayed' in event) {
+      const ev = event.SoundboardPlayed;
+      const clips = get().soundboardClipsByGroup[ev.group_id] ?? [];
+      const clipName = clips.find((c) => c.id === ev.clip_id)?.name ?? 'Soundboard clip';
+      const members = get().membersByGroup[ev.group_id] ?? [];
+      const actor =
+        members.find((m) => m.peer_id === ev.played_by)?.profile.display_name ??
+        ev.played_by.slice(0, 8);
+      set({ lastSoundboardEvent: { ...ev, at_ms: Date.now() } });
+      toast.info(`Soundboard: ${actor} played “${clipName}”`);
     }
   },
 
@@ -582,14 +701,212 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   setSettingsTab: (tab) => set({ settingsTab: tab }),
   setStatsForNerds: (enabled) => set({ statsForNerds: enabled }),
   setWatchingStreamPeerId: (peerId) => set({ watchingStreamPeerId: peerId }),
-  setMemberVolume: (peerId, volumePct) =>
+  setScreenShareModalOpen: (open) => set({ screenShareModalOpen: open }),
+  setStreamPopout: (popout) => set({ streamPopout: popout }),
+  setStreamStats: (stats) => set({ streamStats: stats }),
+  setRelayTree: (tree) => set({ relayTree: tree }),
+  setMemberVolume: (peerId, volumePct) => {
+    const clamped = Math.max(0, Math.min(200, volumePct));
     set((s) => ({
       memberVolumes: {
         ...s.memberVolumes,
-        [peerId]: Math.max(0, Math.min(200, volumePct)),
+        [peerId]: clamped,
       },
-    })),
+    }));
+    void daemonRequest({ SetPeerVolume: { peer_id: peerId, volume: clamped / 100 } }).catch(
+      () => null,
+    );
+  },
   setStreamVolume: (volumePct) => set({ streamVolume: Math.max(0, Math.min(200, volumePct)) }),
+
+  loadAudioState: async () => {
+    const [devicesRes, configRes] = await Promise.all([
+      daemonRequest('ListAudioDevices').catch(() => null),
+      daemonRequest('GetVoiceConfig').catch(() => null),
+    ]);
+    const devices = hasVariant(devicesRes, 'AudioDevices') ? devicesRes.AudioDevices : [];
+    const config = hasVariant(configRes, 'VoiceConfig') ? configRes.VoiceConfig : null;
+    set((s) => {
+      if (!config) return { audioDevices: devices };
+      const noiseMap = {
+        Off: 'off',
+        RnNoise: 'rnnoise',
+        Studio: 'studio',
+      } as const;
+      return {
+        audioDevices: devices,
+        voiceConfig: config,
+        audioPrefs: {
+          ...s.audioPrefs,
+          inputDevice: config.input_device_id ?? s.audioPrefs.inputDevice,
+          outputDevice: config.output_device_id ?? s.audioPrefs.outputDevice,
+          noiseSuppression: noiseMap[config.noise_suppression],
+          pttEnabled: config.ptt_enabled,
+          pttKeybind: config.ptt_keybind ?? s.audioPrefs.pttKeybind,
+        },
+      };
+    });
+  },
+
+  saveVoiceConfig: async (config) => {
+    const noiseMap = {
+      Off: 'off',
+      RnNoise: 'rnnoise',
+      Studio: 'studio',
+    } as const;
+    set((s) => ({
+      voiceConfig: config,
+      audioPrefs: {
+        ...s.audioPrefs,
+        inputDevice: config.input_device_id ?? s.audioPrefs.inputDevice,
+        outputDevice: config.output_device_id ?? s.audioPrefs.outputDevice,
+        noiseSuppression: noiseMap[config.noise_suppression],
+        pttEnabled: config.ptt_enabled,
+        pttKeybind: config.ptt_keybind ?? s.audioPrefs.pttKeybind,
+      },
+    }));
+    const res = await daemonRequest({ UpdateVoiceConfig: config }).catch(() => null);
+    if (hasVariant(res, 'VoiceConfig')) {
+      set({ voiceConfig: res.VoiceConfig });
+    }
+  },
+
+  setPttActive: async (active) => {
+    if (get().pttActive === active) return;
+    set({ pttActive: active });
+    await daemonRequest({ SetPttActive: active }).catch(() => null);
+  },
+
+  watchStream: async (groupId, channelId, streamerPeerId) => {
+    const capabilities = await probeViewerCodecCapabilities();
+    set({ watchingStreamPeerId: streamerPeerId });
+    await daemonRequest({
+      WatchStream: {
+        group_id: groupId,
+        channel_id: channelId,
+        streamer_peer_id: streamerPeerId,
+        capabilities,
+      },
+    }).catch(() => null);
+  },
+
+  stopWatchingStream: async () => {
+    set({ watchingStreamPeerId: null, streamPopout: false, streamStats: null });
+    await daemonRequest('StopWatchingStream').catch(() => null);
+  },
+
+  startScreenShareWithConfig: async (groupId, channelId, config) => {
+    if (get().joinedVoiceChannelId !== channelId) {
+      await get().joinVoice(groupId, channelId);
+    }
+    const res = await daemonRequest({
+      StartScreenShareWithConfig: {
+        group_id: groupId,
+        channel_id: channelId,
+        config,
+      },
+    }).catch((err) => ({
+      Error: { code: 'SHARE_FAILED', message: err instanceof Error ? err.message : String(err) },
+    }));
+    if (hasVariant(res, 'Error')) {
+      return { ok: false, error: res.Error.message };
+    }
+    set({
+      screenSharing: true,
+      screenShareModalOpen: false,
+      stageMode: 'voice',
+      videoPrefs: {
+        codec: config.preferred_codec === 'Av1' ? 'av1' : config.preferred_codec === 'Hevc' ? 'hevc' : 'h264',
+        maxBitrateKbps: config.max_bitrate_kbps,
+        fps: config.target_fps === 30 ? 30 : 60,
+        hdrToSdr: config.hdr_to_sdr,
+      },
+    });
+    return { ok: true };
+  },
+
+  loadSoundboardClips: async (groupId) => {
+    const res = await daemonRequest({ ListSoundboardClips: { group_id: groupId } }).catch(() => null);
+    if (hasVariant(res, 'SoundboardClips')) {
+      set((s) => ({
+        soundboardClipsByGroup: {
+          ...s.soundboardClipsByGroup,
+          [groupId]: res.SoundboardClips,
+        },
+      }));
+    }
+  },
+
+  playSoundboardClip: async (groupId, clipId) => {
+    await daemonRequest({ PlaySoundboardClip: { group_id: groupId, clip_id: clipId } }).catch(
+      () => null,
+    );
+  },
+
+  addSoundboardClip: async (groupId, name, filePath, isJoinSound) => {
+    const res = await daemonRequest({
+      AddSoundboardClip: {
+        group_id: groupId,
+        name,
+        file_path: filePath,
+        is_join_sound: isJoinSound,
+      },
+    }).catch(() => null);
+    if (hasVariant(res, 'SoundboardClips')) {
+      set((s) => ({
+        soundboardClipsByGroup: {
+          ...s.soundboardClipsByGroup,
+          [groupId]: res.SoundboardClips,
+        },
+      }));
+    }
+  },
+
+  loadStorageQuota: async (groupId) => {
+    const res = await daemonRequest({ GetStorageQuota: { group_id: groupId } }).catch(() => null);
+    if (hasVariant(res, 'StorageQuota')) {
+      const q = res.StorageQuota;
+      set((s) => ({
+        storageQuotasByGroup: { ...s.storageQuotasByGroup, [groupId]: q },
+        storagePrefs: {
+          groupQuotaMb: {
+            ...s.storagePrefs.groupQuotaMb,
+            [groupId]: Math.max(256, Math.round(q.max_cache_bytes / (1024 * 1024))),
+          },
+          usedBytesByGroup: {
+            ...s.storagePrefs.usedBytesByGroup,
+            [groupId]: q.used_cache_bytes,
+          },
+        },
+      }));
+    }
+  },
+
+  updateStorageQuota: async (groupId, maxCacheBytes, maxBlobAgeDays) => {
+    const res = await daemonRequest({
+      UpdateStorageQuota: {
+        group_id: groupId,
+        max_cache_bytes: maxCacheBytes,
+        max_blob_age_days: maxBlobAgeDays,
+      },
+    }).catch(() => null);
+    if (hasVariant(res, 'StorageQuota')) {
+      const q = res.StorageQuota;
+      set((s) => ({
+        storageQuotasByGroup: { ...s.storageQuotasByGroup, [groupId]: q },
+        storagePrefs: {
+          groupQuotaMb: {
+            ...s.storagePrefs.groupQuotaMb,
+            [groupId]: Math.max(256, Math.round(q.max_cache_bytes / (1024 * 1024))),
+          },
+          usedBytesByGroup: {
+            ...s.storagePrefs.usedBytesByGroup,
+            [groupId]: q.used_cache_bytes,
+          },
+        },
+      }));
+    }
+  },
 
   createGroup: async (name, description) => {
     const res = await daemonRequest({ CreateGroup: { name, description } });
@@ -704,7 +1021,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     }
   },
 
-  sendMessage: async (content) => {
+  sendMessage: async (content, linkPreview = null) => {
     const { activeGroupId, activeChannelId, replyToMessage, pendingAttachments } = get();
     if (!activeGroupId || !activeChannelId) return;
     const trimmed = content.trim();
@@ -717,7 +1034,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         content: trimmed,
         reply_to: replyToMessage?.id ?? null,
         attachments: pendingAttachments,
-        link_preview: null,
+        link_preview: linkPreview,
       },
     });
 
@@ -970,16 +1287,28 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       },
     })),
 
-  clearGroupCache: (groupId) =>
-    set((s) => ({
-      storagePrefs: {
-        ...s.storagePrefs,
-        usedBytesByGroup: {
-          ...s.storagePrefs.usedBytesByGroup,
-          [groupId]: 0,
+  clearGroupCache: (groupId) => {
+    void daemonRequest({ ClearGroupBlobCache: { group_id: groupId } }).catch(() => null);
+    set((s) => {
+      const existing = s.storageQuotasByGroup[groupId];
+      const nextUsed = existing ? existing.pinned_bytes : 0;
+      return {
+        storageQuotasByGroup: existing
+          ? {
+              ...s.storageQuotasByGroup,
+              [groupId]: { ...existing, used_cache_bytes: nextUsed },
+            }
+          : s.storageQuotasByGroup,
+        storagePrefs: {
+          ...s.storagePrefs,
+          usedBytesByGroup: {
+            ...s.storagePrefs.usedBytesByGroup,
+            [groupId]: nextUsed,
+          },
         },
-      },
-    })),
+      };
+    });
+  },
 }));
 
 export function getGroupQuotaMb(store: StoragePrefs, groupId: GroupId): number {

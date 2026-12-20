@@ -1,10 +1,44 @@
-//! Real-time audio capture, DSP (RNNoise, Sonora NS/AEC3), resampling (`rubato`),
-//! lock-free SPSC ring buffers (`rtrb`), and pure-Rust Opus (`opus-pure`) engine.
-//!
-//! Scaffolded for Phase 2 parallel implementation (Lane C).
+//! Real-time 48 kHz Opus voice engine, DSP (`nnnoiseless` RNNoise, `sonora-ns`, `sonora-aec3`),
+//! clock-drift resampling (`rubato`), lock-free SPSC ring buffers (`rtrb`), device hot-swap &
+//! Bluetooth HFP detection (`cpal` + Windows `wasapi` process loopback), global Push-to-Talk,
+//! and soundboard mixer for TruongChat.
+
+pub mod capture_dsp;
+pub mod devices;
+pub mod engine;
+pub mod graph;
+pub mod io;
+pub mod jitter;
+pub mod mixer;
+pub mod ptt;
+pub mod soundboard;
 
 use thiserror::Error;
 use truongchat_protocol::{AudioDeviceInfo, NoiseSuppressionMode, VoiceConfig};
+
+pub use capture_dsp::{CaptureDspPipeline, CaptureFrameStats, DriftResampler, EchoCanceller};
+pub use devices::{
+    AudioDeviceWatcher, detect_bluetooth_hfp, detect_bluetooth_output, did_devices_change,
+    enumerate_audio_devices, has_bluetooth_hfp_conflict,
+};
+pub use engine::{VoiceEngine, VoiceEngineMode};
+pub use graph::{
+    AudioCallbackEndpoints, AudioGraphChannels, EncodedOpusFrame, MAX_OPUS_BITRATE_KBPS,
+    MAX_VOICE_PEERS, MIN_OPUS_BITRATE_KBPS, SILENCE_FLOOR_DB, SPEAKING_THRESHOLD_DB, VoiceDecoder,
+    VoiceEncoder, VoicePacketMeta, compute_rms_db, create_audio_graph_buffers, mono_to_stereo_into,
+    soft_clip_tanh, stereo_to_mono_into,
+};
+pub use io::LiveAudioStreams;
+pub use jitter::{
+    AdaptiveJitterBuffer, FRAME_DURATION_MS, JitterOutput, JitterStats, MAX_JITTER_TARGET_MS,
+    MIN_JITTER_TARGET_MS, seq_diff,
+};
+pub use mixer::{
+    AudioMixer, MAX_VOLUME_GAIN, MIN_VOLUME_GAIN, MixerControls, PEER_QUEUE_CAPACITY_SAMPLES,
+    PeerMeterHandle, PeerMixerProducer, create_render_ref_channel,
+};
+pub use ptt::{PttController, PttMonitorHandle, check_input_monitoring_permission};
+pub use soundboard::{DecodedSoundboardClip, SoundboardTrack};
 
 /// Canonical internal voice processing sample rate (48 kHz, matching Opus RFC 6716).
 pub const AUDIO_SAMPLE_RATE_HZ: u32 = 48_000;
@@ -28,7 +62,9 @@ pub enum AudioEngineError {
     Codec(String),
 }
 
-/// Runtime state and configuration handle for the local voice engine.
+/// Lightweight backward-compatible configuration handle retained for Phase 1 callers.
+///
+/// For the full real-time voice pipeline, use [`VoiceEngine`].
 #[derive(Debug, Clone)]
 pub struct AudioEngine {
     config: VoiceConfig,
@@ -36,7 +72,7 @@ pub struct AudioEngine {
 }
 
 impl AudioEngine {
-    /// Creates a new audio engine with the supplied [`VoiceConfig`].
+    /// Creates a new audio engine handle with the supplied [`VoiceConfig`].
     #[must_use]
     pub fn new(config: VoiceConfig) -> Self {
         Self {
@@ -67,9 +103,9 @@ impl AudioEngine {
         !self.config.ptt_enabled || self.ptt_active
     }
 
-    /// Enumerates audio devices (Phase 2 Lane C replaces with live `cpal`/`wasapi` enumeration).
+    /// Enumerates live OS audio devices via `cpal`.
     pub fn list_devices(&self) -> Result<Vec<AudioDeviceInfo>, AudioEngineError> {
-        Ok(Vec::new())
+        enumerate_audio_devices()
     }
 
     /// Returns the active noise suppression mode.
@@ -82,29 +118,5 @@ impl AudioEngine {
 impl Default for AudioEngine {
     fn default() -> Self {
         Self::new(VoiceConfig::default())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn audio_engine_scaffold_and_dsp_deps_link() {
-        let mut engine = AudioEngine::default();
-        assert!(engine.is_mic_open());
-        let mut cfg = engine.config().clone();
-        cfg.ptt_enabled = true;
-        engine.update_config(cfg);
-        assert!(!engine.is_mic_open());
-        engine.set_ptt_active(true);
-        assert!(engine.is_mic_open());
-
-        // Verify lock-free SPSC ring buffer & RNNoise state instantiate cleanly.
-        let (mut prod, mut cons) = rtrb::RingBuffer::<f32>::new(AUDIO_FRAME_SAMPLES_20MS);
-        prod.push(0.5).unwrap();
-        assert_eq!(cons.pop().unwrap(), 0.5);
-
-        let _denoise = nnnoiseless::DenoiseState::new();
     }
 }

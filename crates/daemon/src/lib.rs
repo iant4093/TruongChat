@@ -4,10 +4,13 @@
 //! desktop executable when launched with `--daemon`.
 
 pub mod backend;
+pub mod link_preview;
 pub mod local_backend;
 pub mod loopback_ws;
 pub mod p2p_backend;
 pub mod power;
+pub mod video_session;
+pub mod voice_controller;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -138,7 +141,7 @@ pub async fn run_daemon_with_backend(
 ) -> Result<(), DaemonError> {
     let ws = LoopbackWsServer::bind().await?;
     let ws_handle = ws.handle();
-    backend.set_loopback_ws(ws_handle.url().to_string(), ws_handle.token().to_string());
+    backend.set_loopback_ws_handle(ws_handle.clone());
 
     let ready = DaemonReadyInfo {
         ipc_endpoint: server.endpoint().clone(),

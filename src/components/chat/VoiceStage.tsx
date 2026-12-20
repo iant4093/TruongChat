@@ -1,9 +1,10 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   ExternalLink,
   Eye,
   EyeOff,
+  GitBranch,
   HeadphoneOff,
   Maximize2,
   MicOff,
@@ -12,26 +13,65 @@ import {
   Volume2,
 } from 'lucide-react';
 import { useChatStore } from '../../store/useChatStore';
+import {
+  VideoStageClient,
+  type DecoderBackend,
+  type WorkerStreamMetrics,
+} from '../../lib/videoStageClient';
 import { Avatar } from './Avatar';
+
+function formatRung(rung?: string): string {
+  if (rung === 'Fallback1080p60') return '1080p60';
+  return '4K60';
+}
+
+function formatBackend(backend: string): string {
+  switch (backend.toLowerCase()) {
+    case 'webgpu':
+      return 'WebGPU';
+    case 'webgl2':
+      return 'WebGL2';
+    case '2d':
+      return 'Canvas 2D';
+    default:
+      return backend || 'WebGPU / WebGL2';
+  }
+}
 
 export const VoiceStage: React.FC = () => {
   const stageContainerRef = useRef<HTMLDivElement>(null);
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const clientRef = useRef<VideoStageClient | null>(null);
 
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [workerStats, setWorkerStats] = useState<WorkerStreamMetrics | null>(null);
+  const [workerBackend, setWorkerBackend] = useState<DecoderBackend>('none');
+  const [workerStatus, setWorkerStatus] = useState<
+    'idle' | 'connecting' | 'connected' | 'disconnected' | 'error'
+  >('idle');
+  const [workerMessage, setWorkerMessage] = useState<string | null>(null);
+
+  const identity = useChatStore((s) => s.identity);
   const activeGroupId = useChatStore((s) => s.activeGroupId);
   const activeChannelId = useChatStore((s) => s.activeChannelId);
   const channelsByGroup = useChatStore((s) => s.channelsByGroup);
   const membersByGroup = useChatStore((s) => s.membersByGroup);
   const voiceByGroup = useChatStore((s) => s.voiceByGroup);
   const metricsByGroup = useChatStore((s) => s.metricsByGroup);
+  const audioLevelsByPeer = useChatStore((s) => s.audioLevelsByPeer);
   const videoPrefs = useChatStore((s) => s.videoPrefs);
   const statsForNerds = useChatStore((s) => s.statsForNerds);
   const streamVolume = useChatStore((s) => s.streamVolume);
   const watchingStreamPeerId = useChatStore((s) => s.watchingStreamPeerId);
+  const streamPopout = useChatStore((s) => s.streamPopout);
+  const streamStats = useChatStore((s) => s.streamStats);
+  const relayTree = useChatStore((s) => s.relayTree);
 
   const setStatsForNerds = useChatStore((s) => s.setStatsForNerds);
   const setStreamVolume = useChatStore((s) => s.setStreamVolume);
-  const setWatchingStreamPeerId = useChatStore((s) => s.setWatchingStreamPeerId);
+  const setStreamPopout = useChatStore((s) => s.setStreamPopout);
+  const watchStream = useChatStore((s) => s.watchStream);
+  const stopWatchingStream = useChatStore((s) => s.stopWatchingStream);
 
   const channels = activeGroupId ? (channelsByGroup[activeGroupId] ?? []) : [];
   const voiceChannel =
@@ -53,6 +93,77 @@ export const VoiceStage: React.FC = () => {
   const sharerEntry = participants.find((p) => p.peer_id === sharerId);
   const sharerMetrics = sharerId ? metrics.find((m) => m.peer_id === sharerId) : undefined;
 
+  const localRelayNode = relayTree?.nodes.find((n) => n.peer_id === identity?.peer_id) ?? null;
+
+  // Manage dedicated WebCodecs worker lifecycle when watching a stream with a loopback WS URL.
+  useEffect(() => {
+    const wsUrl = snapshot?.loopback_ws_url ?? null;
+    const wsToken = snapshot?.loopback_ws_token ?? null;
+    const canvas = canvasRef.current;
+
+    if (!isWatching || !wsUrl || !wsToken || !canvas) {
+      clientRef.current?.stop();
+      setWorkerStats(null);
+      setWorkerStatus('idle');
+      setWorkerMessage(null);
+      return;
+    }
+
+    if (!clientRef.current) {
+      clientRef.current = new VideoStageClient({
+        onStats: (stats) => {
+          setWorkerStats(stats);
+          if (stats.decoderBackend !== 'none') {
+            setWorkerBackend(stats.decoderBackend);
+          }
+        },
+        onStatus: (status, backend, message) => {
+          setWorkerStatus(status);
+          if (backend !== 'none') setWorkerBackend(backend);
+          setWorkerMessage(message ?? null);
+        },
+      });
+    }
+
+    const started = clientRef.current.start(canvas, wsUrl, wsToken, {
+      codec: videoPrefs.codec === 'av1' ? 'Av1' : videoPrefs.codec === 'hevc' ? 'Hevc' : 'H264',
+    });
+
+    if (!started) {
+      return;
+    }
+
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver((entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+        clientRef.current?.resize(
+          entry.contentRect.width * dpr,
+          entry.contentRect.height * dpr,
+        );
+      });
+      resizeObserver.observe(canvas);
+    }
+
+    return () => {
+      resizeObserver?.disconnect();
+      clientRef.current?.stop();
+    };
+  }, [isWatching, snapshot?.loopback_ws_url, snapshot?.loopback_ws_token, videoPrefs.codec]);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      clientRef.current?.stop();
+    };
+  }, []);
+
   const toggleFullscreen = () => {
     const el = stageContainerRef.current;
     if (!el) return;
@@ -63,11 +174,54 @@ export const VoiceStage: React.FC = () => {
     }
   };
 
+  const handleToggleWatch = () => {
+    if (!sharerId) return;
+    if (isWatching) {
+      void stopWatchingStream();
+    } else if (activeGroupId && voiceChannel) {
+      void watchStream(activeGroupId, voiceChannel.id, sharerId);
+    }
+  };
+
+  // Merge real daemon StreamStatsSnapshot + worker metrics for Stats for Nerds.
+  const codecLabel = (workerStats?.codec ?? streamStats?.codec ?? videoPrefs.codec).toUpperCase();
+  const resWidth = workerStats?.width || streamStats?.width || 3840;
+  const resHeight = workerStats?.height || streamStats?.height || 2160;
+  const resolutionLabel =
+    workerStats?.width || streamStats?.width
+      ? `${resWidth}x${resHeight}`
+      : (sharerEntry?.screen_resolution ?? '3840x2160');
+  const fpsValue = workerStats?.fps || streamStats?.fps || sharerEntry?.screen_fps || 60;
+  const bitrateKbps =
+    streamStats?.bitrate_kbps ??
+    workerStats?.bitrateKbps ??
+    sharerMetrics?.video_bitrate_kbps ??
+    18400;
+  const hopDepth =
+    streamStats?.hop_depth ??
+    localRelayNode?.hop_depth ??
+    (sharerMetrics?.direct === false ? 1 : 0);
+  const rttMs = streamStats?.rtt_ms ?? sharerMetrics?.rtt_ms ?? 14;
+  const lossPct = streamStats?.packet_loss_pct ?? sharerMetrics?.packet_loss_pct ?? 0;
+  const jitterMs = streamStats?.jitter_ms ?? 1.8;
+  const droppedGops = streamStats?.dropped_gops ?? workerStats?.droppedGops ?? 0;
+  const activeRung = formatRung(streamStats?.active_rung ?? workerStats?.activeRung);
+  const backendLabel = formatBackend(
+    workerStats?.decoderBackend && workerStats.decoderBackend !== 'none'
+      ? workerStats.decoderBackend
+      : (streamStats?.decoder_backend ?? workerBackend),
+  );
+
   return (
-    <section ref={stageContainerRef} className="chat-voice-stage" aria-label="Voice and screen share stage">
-      {/* Screen-share viewport container ready for Phase 3 WebCodecs OffscreenCanvas */}
+    <section
+      ref={stageContainerRef}
+      className={`chat-voice-stage${streamPopout ? ' is-popout' : ''}`}
+      aria-label="Voice and screen share stage"
+    >
+      {/* Screen-share viewport backed by dedicated WebCodecs OffscreenCanvas worker */}
       <div className="chat-stream-viewport">
         <canvas
+          ref={canvasRef}
           className="chat-stream-canvas"
           data-role="webcodecs-canvas"
           aria-label="4K60 screen share canvas"
@@ -77,13 +231,31 @@ export const VoiceStage: React.FC = () => {
           <div className="chat-stream-overlay">
             <div className="chat-stream-top-bar">
               <div className="row">
-                <span className="chat-live-badge">LIVE 4K60</span>
+                <span className="chat-live-badge">LIVE {activeRung}</span>
                 <span className="chat-stream-sharer-name">
                   {memberName(sharerId)}&apos;s screen
                 </span>
                 <span className="muted tabular">
-                  {sharerEntry?.screen_resolution ?? '3840x2160'} · {sharerEntry?.screen_fps ?? 60} fps
+                  {resolutionLabel} · {Math.round(fpsValue)} fps
                 </span>
+                {relayTree && (
+                  <span
+                    className="badge badge-info chat-relay-pill"
+                    title={
+                      localRelayNode?.parent_peer_id
+                        ? `Relayed via ${memberName(localRelayNode.parent_peer_id)}`
+                        : 'Direct from streamer'
+                    }
+                  >
+                    <GitBranch size={11} />
+                    <span>
+                      Hop {hopDepth}
+                      {localRelayNode?.parent_peer_id
+                        ? ` · via ${memberName(localRelayNode.parent_peer_id)}`
+                        : ' · Direct'}
+                    </span>
+                  </span>
+                )}
               </div>
 
               <div className="row">
@@ -96,20 +268,17 @@ export const VoiceStage: React.FC = () => {
                   <Activity size={13} />
                   <span>Stats for Nerds</span>
                 </button>
-                <button
-                  type="button"
-                  className="button"
-                  onClick={() => setWatchingStreamPeerId(isWatching ? null : sharerId)}
-                >
+                <button type="button" className="button" onClick={handleToggleWatch}>
                   {isWatching ? <EyeOff size={13} /> : <Eye size={13} />}
                   <span>{isWatching ? 'Stop Watching' : 'Watch Stream'}</span>
                 </button>
                 <button
                   type="button"
-                  className="icon-button"
-                  aria-label="Pop out stream"
-                  title="Pop out (Phase 3)"
-                  onClick={() => setWatchingStreamPeerId(sharerId)}
+                  className={`icon-button${streamPopout ? ' is-active' : ''}`}
+                  aria-label={streamPopout ? 'Dock stream' : 'Pop out stream'}
+                  aria-pressed={streamPopout}
+                  title={streamPopout ? 'Dock stream' : 'Pop out stream'}
+                  onClick={() => setStreamPopout(!streamPopout)}
                 >
                   <ExternalLink size={14} />
                 </button>
@@ -134,32 +303,71 @@ export const VoiceStage: React.FC = () => {
                 <button
                   type="button"
                   className="button button-primary"
-                  onClick={() => setWatchingStreamPeerId(sharerId)}
+                  onClick={handleToggleWatch}
                 >
                   Watch Stream
                 </button>
               </div>
             )}
 
-            {isWatching && (
+            {isWatching && workerStatus !== 'connected' && (
               <div className="chat-stream-center-cta is-watching">
                 <span className="badge badge-info">
-                  WebCodecs zero-copy surface ready · {videoPrefs.codec.toUpperCase()}
+                  WebCodecs zero-copy surface · {codecLabel} · {backendLabel}
                 </span>
                 <span className="muted">
-                  Awaiting Phase 3 loopback NAL stream ({snapshot?.loopback_ws_url ?? 'standby'})
+                  {workerMessage ??
+                    (snapshot?.loopback_ws_url
+                      ? `Connecting loopback WebSocket (${snapshot.loopback_ws_url})…`
+                      : 'Waiting for daemon loopback video stream…')}
                 </span>
               </div>
             )}
 
             {statsForNerds && (
               <div className="chat-stats-hud mono" role="region" aria-label="Stats for Nerds">
-                <div><span>Codec</span><strong>{videoPrefs.codec.toUpperCase()}</strong></div>
-                <div><span>Resolution</span><strong>{sharerEntry?.screen_resolution ?? '3840x2160'} @ {sharerEntry?.screen_fps ?? 60}fps</strong></div>
-                <div><span>Bitrate</span><strong>{((sharerMetrics?.video_bitrate_kbps ?? 18400) / 1000).toFixed(1)} Mbps</strong></div>
-                <div><span>Relay hop</span><strong>{sharerMetrics?.direct === false ? '1 (Relayed)' : '0 (Direct P2P)'}</strong></div>
-                <div><span>Packet loss</span><strong>{(sharerMetrics?.packet_loss_pct ?? 0).toFixed(2)}%</strong></div>
-                <div><span>RTT / Jitter</span><strong>{sharerMetrics?.rtt_ms ?? 14} ms / 1.8 ms</strong></div>
+                <div>
+                  <span>Codec</span>
+                  <strong>{codecLabel}</strong>
+                </div>
+                <div>
+                  <span>Resolution</span>
+                  <strong>
+                    {resolutionLabel} @ {Math.round(fpsValue)}fps
+                  </strong>
+                </div>
+                <div>
+                  <span>Active rung</span>
+                  <strong>{activeRung}</strong>
+                </div>
+                <div>
+                  <span>Bitrate</span>
+                  <strong>{(bitrateKbps / 1000).toFixed(1)} Mbps</strong>
+                </div>
+                <div>
+                  <span>Relay hop</span>
+                  <strong>
+                    {hopDepth === 0 ? '0 (Direct P2P)' : `${hopDepth} (k=2 Relay)`}
+                  </strong>
+                </div>
+                <div>
+                  <span>RTT / Jitter</span>
+                  <strong>
+                    {rttMs.toFixed(0)} ms / {jitterMs.toFixed(1)} ms
+                  </strong>
+                </div>
+                <div>
+                  <span>Packet loss</span>
+                  <strong>{lossPct.toFixed(2)}%</strong>
+                </div>
+                <div>
+                  <span>Dropped GoPs</span>
+                  <strong>{droppedGops}</strong>
+                </div>
+                <div>
+                  <span>GPU backend</span>
+                  <strong>{backendLabel}</strong>
+                </div>
               </div>
             )}
 
@@ -189,30 +397,39 @@ export const VoiceStage: React.FC = () => {
         )}
       </div>
 
-      {/* Compact participant grid */}
+      {/* Compact participant grid with live AudioLevels speaking rings */}
       <div className="chat-participant-grid" aria-label="Voice participants">
         {participants.length === 0 ? (
           <div className="muted chat-participants-empty">
             Click a Voice Room in the sidebar to join.
           </div>
         ) : (
-          participants.map((p) => (
-            <div
-              key={p.peer_id}
-              className={`chat-participant-tile${p.speaking ? ' is-speaking' : ''}`}
-            >
-              <Avatar name={memberName(p.peer_id)} size="lg" speaking={p.speaking} />
-              <div className="chat-participant-name">{memberName(p.peer_id)}</div>
-              <div className="chat-participant-flags">
-                {p.screen_sharing && <span className="chat-live-badge">LIVE</span>}
-                {p.deafened ? (
-                  <HeadphoneOff size={12} className="muted" />
-                ) : p.muted ? (
-                  <MicOff size={12} className="muted" />
-                ) : null}
+          participants.map((p) => {
+            const isSpeaking = audioLevelsByPeer[p.peer_id]?.is_speaking ?? p.speaking;
+            const member = members.find((m) => m.peer_id === p.peer_id);
+            return (
+              <div
+                key={p.peer_id}
+                className={`chat-participant-tile${isSpeaking ? ' is-speaking' : ''}`}
+              >
+                <Avatar
+                  name={memberName(p.peer_id)}
+                  size="lg"
+                  speaking={isSpeaking}
+                  avatarBlob={member?.profile.avatar_blob}
+                />
+                <div className="chat-participant-name">{memberName(p.peer_id)}</div>
+                <div className="chat-participant-flags">
+                  {p.screen_sharing && <span className="chat-live-badge">LIVE</span>}
+                  {p.deafened ? (
+                    <HeadphoneOff size={12} className="muted" />
+                  ) : p.muted ? (
+                    <MicOff size={12} className="muted" />
+                  ) : null}
+                </div>
               </div>
-            </div>
-          ))
+            );
+          })
         )}
       </div>
     </section>

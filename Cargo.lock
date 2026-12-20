@@ -7526,6 +7526,8 @@ dependencies = [
 name = "truongchat-chaos-sim"
 version = "1.0.0"
 dependencies = [
+ "bytes",
+ "iroh",
  "parking_lot",
  "rand 0.10.5",
  "serde",
@@ -7533,9 +7535,13 @@ dependencies = [
  "tokio",
  "tracing",
  "truongchat-audio-engine",
+ "truongchat-ipc",
  "truongchat-media-transport",
+ "truongchat-net-p2p",
  "truongchat-protocol",
+ "truongchat-state-crdt",
  "truongchat-video-engine",
+ "uuid",
 ]
 
 [[package]]
@@ -7552,10 +7558,13 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "truongchat-audio-engine",
  "truongchat-ipc",
+ "truongchat-media-transport",
  "truongchat-net-p2p",
  "truongchat-protocol",
  "truongchat-state-crdt",
+ "truongchat-video-engine",
  "uuid",
  "windows",
 ]

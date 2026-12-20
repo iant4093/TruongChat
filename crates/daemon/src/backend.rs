@@ -5,6 +5,8 @@ use std::pin::Pin;
 
 use truongchat_protocol::{DaemonRequest, DaemonResponse, DaemonStatus};
 
+use crate::loopback_ws::LoopbackWsHandle;
+
 /// Boxed future returned by [`DaemonBackend`] methods so implementations are object-safe.
 pub type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -29,6 +31,11 @@ pub trait DaemonBackend: Send + Sync {
 
     /// Registers the per-launch loopback WebSocket URL and bearer token for 4K60 WebCodecs frames.
     fn set_loopback_ws(&self, _url: String, _token: String) {}
+
+    /// Registers the full [`LoopbackWsHandle`] so backends can broadcast `TCV1` binary video frames.
+    fn set_loopback_ws_handle(&self, handle: LoopbackWsHandle) {
+        self.set_loopback_ws(handle.url().to_string(), handle.token().to_string());
+    }
 
     /// Performs graceful backend shutdown (flushing CRDT snapshots, leaving voice, etc.).
     fn shutdown(&self) -> BackendFuture<'_, ()> {

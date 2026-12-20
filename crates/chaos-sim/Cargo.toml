@@ -4,13 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-authors.workspace = true
+authors = ["Ian Truong"]
 description = "Deterministic network impairment, packet loss, jitter, and relay-tree failover simulator for TruongChat"
 
 [lints]
 workspace = true
 
 [dependencies]
+bytes.workspace = true
+iroh.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
 serde.workspace = true
@@ -18,6 +20,10 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 truongchat-audio-engine.workspace = true
+truongchat-ipc.workspace = true
 truongchat-media-transport.workspace = true
+truongchat-net-p2p.workspace = true
 truongchat-protocol.workspace = true
+truongchat-state-crdt.workspace = true
 truongchat-video-engine.workspace = true
+uuid.workspace = true
