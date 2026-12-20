@@ -925,6 +925,10 @@ async fn full_two_peer_real_stack_e2e_all_eight_stages() {
     )
     .await;
 
+    // Shut down Alice cleanly so Windows releases byte-range locks on SQLite/redb files and
+    // every buffer is flushed before we scan the ENTIRE data_dir on disk for plaintext leaks.
+    alice.shutdown().await;
+
     // Scan EVERY file in Alice's data_dir asserting 0 plaintext hits!
     let mut files = Vec::new();
     collect_files_recursive(&alice_dir, &mut files);
@@ -959,7 +963,6 @@ async fn full_two_peer_real_stack_e2e_all_eight_stages() {
     );
 
     // Restart Alice's daemon on the SAME data_dir -> starts locked & rejects protected RPCs!
-    alice.shutdown().await;
     let alice = PeerHarness::start(alice_dir.clone(), Arc::clone(&alice_store), "alice-2").await;
 
     let DaemonResponse::LockStatus(restarted_lock) = alice.req(DaemonRequest::GetLockStatus).await
