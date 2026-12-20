@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowRight, Check, MessageSquarePlus, UserPlus } from 'lucide-react';
+import { AlertCircle, ArrowRight, Check, MessageSquarePlus, RefreshCw, UserPlus } from 'lucide-react';
 import { INVITE_TICKET_PREFIX } from '../../types/ipc';
 import { extractInviteTicket } from '../../lib/inviteUtils';
 import { useChatStore } from '../../store/useChatStore';
@@ -7,6 +7,10 @@ import { toast } from '../../store/feedback';
 
 export const WelcomeView: React.FC = () => {
   const identity = useChatStore((s) => s.identity);
+  const daemonConnected = useChatStore((s) => s.daemonConnected);
+  const bootstrapError = useChatStore((s) => s.bootstrapError);
+  const retryingBootstrap = useChatStore((s) => s.retryingBootstrap);
+  const retryBootstrap = useChatStore((s) => s.retryBootstrap);
   const updateProfile = useChatStore((s) => s.updateProfile);
   const createGroup = useChatStore((s) => s.createGroup);
   const joinGroupByTicket = useChatStore((s) => s.joinGroupByTicket);
@@ -15,6 +19,7 @@ export const WelcomeView: React.FC = () => {
   const [displayName, setDisplayName] = useState(currentName);
   const [nameSaved, setNameSaved] = useState(false);
   const [savingName, setSavingName] = useState(false);
+  const [nameError, setNameError] = useState<string | null>(null);
 
   const [groupName, setGroupName] = useState('');
   const [creating, setCreating] = useState(false);
@@ -34,16 +39,26 @@ export const WelcomeView: React.FC = () => {
     }
   }, [currentName, displayName]);
 
+  const showConnectionBanner = Boolean(bootstrapError) || !daemonConnected || !identity;
+  const connectionMessage =
+    bootstrapError ??
+    (!daemonConnected
+      ? 'TruongChat is still connecting to its background service. Wait a moment or click Retry.'
+      : 'Your profile is still loading. Click Retry to refresh your account.');
+
   const handleSaveName = async () => {
     if (savingNameRef.current || savingName) return;
     const trimmed = displayName.trim();
     if (!trimmed || trimmed === currentName) return;
     savingNameRef.current = true;
+    setNameError(null);
     setSavingName(true);
     try {
       const res = await updateProfile({ display_name: trimmed });
       if (!res.ok) {
-        toast.error(res.error ?? 'Could not save your name.');
+        const msg = res.error ?? 'Could not save your name.';
+        setNameError(msg);
+        toast.error(msg);
         return;
       }
       setNameSaved(true);
@@ -130,6 +145,25 @@ export const WelcomeView: React.FC = () => {
           </p>
         </div>
 
+        {/* Connection / Profile Retry Banner */}
+        {showConnectionBanner && (
+          <div className="chat-welcome-status-banner" role="alert">
+            <div className="chat-welcome-status-copy">
+              <AlertCircle size={16} aria-hidden="true" />
+              <span>{connectionMessage}</span>
+            </div>
+            <button
+              type="button"
+              className="button"
+              disabled={retryingBootstrap}
+              onClick={() => void retryBootstrap()}
+            >
+              <RefreshCw size={14} className={retryingBootstrap ? 'spin' : undefined} aria-hidden="true" />
+              <span>{retryingBootstrap ? 'Retrying…' : 'Retry'}</span>
+            </button>
+          </div>
+        )}
+
         {/* Step 1: Display Name */}
         <section className="chat-welcome-step" aria-labelledby="welcome-step-name">
           <div className="chat-welcome-step-label">
@@ -153,6 +187,7 @@ export const WelcomeView: React.FC = () => {
               onChange={(e) => {
                 setDisplayName(e.target.value);
                 setNameSaved(false);
+                setNameError(null);
               }}
               onBlur={() => void handleSaveName()}
             />
@@ -171,6 +206,11 @@ export const WelcomeView: React.FC = () => {
               )}
             </button>
           </form>
+          {nameError && (
+            <div className="error-banner" role="alert">
+              {nameError}
+            </div>
+          )}
         </section>
 
         {/* Step 2: Create or Join */}

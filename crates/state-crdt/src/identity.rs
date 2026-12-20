@@ -2,7 +2,10 @@
 //! Argon2id + ChaCha20-Poly1305 recovery bundles, and multi-device authorization helpers.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine as _;
@@ -90,6 +93,12 @@ impl SecretStore for MemorySecretStore {
     }
 }
 
+/// Filename for the owner-only (`0600`) local secret store fallback inside `<data_dir>`.
+pub const LOCAL_SECRETS_FILENAME: &str = "local_secrets.json";
+
+/// Default timeout for OS keychain operations so a blocked authorization prompt cannot hang startup.
+pub const DEFAULT_KEYRING_TIMEOUT: Duration = Duration::from_millis(1_500);
+
 /// OS Keychain / Credential Manager / Secret Service backend via `keyring 4.2`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct KeyringSecretStore;
@@ -133,6 +142,298 @@ impl SecretStore for KeyringSecretStore {
             Err(e) => Err(StateCrdtError::SecretStore(e.to_string())),
         }
     }
+}
+
+/// Owner-only (`0600` on Unix) file-backed [`SecretStore`] stored inside the app's data dir.
+///
+/// Used as a seamless, non-blocking fallback when the OS keychain is unavailable, denied, or
+/// would block on an ad-hoc signed macOS bundle.
+#[derive(Debug, Clone)]
+pub struct FileSecretStore {
+    path: PathBuf,
+    lock: Arc<Mutex<()>>,
+}
+
+impl FileSecretStore {
+    pub fn new(data_dir: impl AsRef<Path>) -> Self {
+        Self::at_path(data_dir.as_ref().join(LOCAL_SECRETS_FILENAME))
+    }
+
+    pub fn at_path(path: PathBuf) -> Self {
+        Self {
+            path,
+            lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn exists(&self) -> bool {
+        self.path.is_file()
+    }
+
+    fn read_map(&self) -> Result<BTreeMap<String, String>, StateCrdtError> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(raw) => {
+                crate::app_lock::restrict_file_permissions(&self.path);
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Ok(BTreeMap::new());
+                }
+                serde_json::from_str(trimmed).map_err(|e| {
+                    StateCrdtError::SecretStore(format!("corrupt local secret store: {e}"))
+                })
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(err) => Err(StateCrdtError::Io(err)),
+        }
+    }
+
+    fn write_map(&self, map: &BTreeMap<String, String>) -> Result<(), StateCrdtError> {
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut bytes = serde_json::to_vec_pretty(map)
+            .map_err(|e| StateCrdtError::Codec(format!("encode local secret store: {e}")))?;
+        let res = crate::app_lock::atomic_write_private(&self.path, &bytes);
+        crate::crypto::zeroize_bytes(&mut bytes);
+        res
+    }
+
+    fn entry_key(service: &str, account: &str) -> String {
+        format!("{service}\0{account}")
+    }
+}
+
+impl SecretStore for FileSecretStore {
+    fn get(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, StateCrdtError> {
+        let _guard = self.lock.lock();
+        let map = self.read_map()?;
+        let Some(encoded) = map.get(&Self::entry_key(service, account)) else {
+            return Ok(None);
+        };
+        let bytes = BASE64_STD
+            .decode(encoded.trim())
+            .map_err(|e| StateCrdtError::SecretStore(format!("corrupt local secret: {e}")))?;
+        Ok(Some(bytes))
+    }
+
+    fn set(&self, service: &str, account: &str, secret: &[u8]) -> Result<(), StateCrdtError> {
+        let _guard = self.lock.lock();
+        let mut map = self.read_map()?;
+        map.insert(Self::entry_key(service, account), BASE64_STD.encode(secret));
+        self.write_map(&map)
+    }
+
+    fn delete(&self, service: &str, account: &str) -> Result<(), StateCrdtError> {
+        let _guard = self.lock.lock();
+        let mut map = self.read_map()?;
+        if map.remove(&Self::entry_key(service, account)).is_some() {
+            self.write_map(&map)?;
+        }
+        Ok(())
+    }
+}
+
+/// Resilient [`SecretStore`] that prefers the OS keychain when available and responsive, and
+/// seamlessly falls back to an owner-only (`0600`) [`FileSecretStore`] inside `data_dir` if:
+///
+/// - The macOS bundle is ad-hoc signed (where legacy Keychain ACL prompts deadlock headless
+///   `--daemon` launches across updates because the CDHash changes on every build),
+/// - A local fallback secret store file already exists in `data_dir`,
+/// - The OS keychain returns an error (missing daemon, access denied, headless service), or
+/// - The OS keychain call exceeds [`Self::timeout`].
+///
+/// Full at-rest encryption (`TCAT` ChaCha20-Poly1305) and Argon2id passcode lock remain 100%
+/// active regardless of which backing store holds the transparent key.
+#[derive(Clone)]
+pub struct KeyringWithFallbackStore {
+    primary: Arc<dyn SecretStore>,
+    fallback: FileSecretStore,
+    timeout: Duration,
+    use_fallback: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for KeyringWithFallbackStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyringWithFallbackStore")
+            .field("fallback_path", &self.fallback.path())
+            .field("timeout", &self.timeout)
+            .field("use_fallback", &self.use_fallback.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl KeyringWithFallbackStore {
+    /// Creates a production store rooted at `data_dir`.
+    ///
+    /// Automatically uses the local `0600` file store immediately on ad-hoc signed macOS builds
+    /// (preventing Keychain ACL hangs and password prompts) or when `local_secrets.json` already
+    /// exists in `data_dir`.
+    pub fn new(data_dir: impl AsRef<Path>) -> Self {
+        let fallback = FileSecretStore::new(data_dir);
+        let skip_keyring = fallback.exists() || is_adhoc_signed_macos();
+        if skip_keyring {
+            tracing::info!(
+                fallback_path = %fallback.path().display(),
+                adhoc_macos = is_adhoc_signed_macos(),
+                "using owner-only local secret store instead of OS keychain"
+            );
+        }
+        Self {
+            primary: Arc::new(KeyringSecretStore::new()),
+            fallback,
+            timeout: DEFAULT_KEYRING_TIMEOUT,
+            use_fallback: Arc::new(AtomicBool::new(skip_keyring)),
+        }
+    }
+
+    /// Creates a fallback-wrapped store with an injectable `primary` backend and `timeout`.
+    pub fn with_primary_and_timeout(
+        primary: Arc<dyn SecretStore>,
+        data_dir: impl AsRef<Path>,
+        timeout: Duration,
+    ) -> Self {
+        let fallback = FileSecretStore::new(data_dir);
+        let pre_latched = fallback.exists();
+        Self {
+            primary,
+            fallback,
+            timeout,
+            use_fallback: Arc::new(AtomicBool::new(pre_latched)),
+        }
+    }
+
+    /// Returns `true` once the store has latched onto the local `0600` fallback file.
+    pub fn is_using_fallback(&self) -> bool {
+        self.use_fallback.load(Ordering::Acquire)
+    }
+
+    fn run_primary_with_timeout<T, F>(&self, op: F) -> Result<T, StateCrdtError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&dyn SecretStore) -> Result<T, StateCrdtError> + Send + 'static,
+    {
+        let primary = Arc::clone(&self.primary);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("tc-keyring".into())
+            .spawn(move || {
+                let _ = tx.send(op(primary.as_ref()));
+            })
+            .map_err(|e| StateCrdtError::SecretStore(format!("spawn keyring worker: {e}")))?;
+
+        match rx.recv_timeout(self.timeout) {
+            Ok(res) => res,
+            Err(_) => Err(StateCrdtError::SecretStore(format!(
+                "OS keychain timed out after {}ms",
+                self.timeout.as_millis()
+            ))),
+        }
+    }
+}
+
+impl SecretStore for KeyringWithFallbackStore {
+    fn get(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, StateCrdtError> {
+        if self.use_fallback.load(Ordering::Acquire) {
+            return self.fallback.get(service, account);
+        }
+        if let Some(bytes) = self.fallback.get(service, account)? {
+            self.use_fallback.store(true, Ordering::Release);
+            return Ok(Some(bytes));
+        }
+
+        let svc = service.to_owned();
+        let acct = account.to_owned();
+        match self.run_primary_with_timeout(move |store| store.get(&svc, &acct)) {
+            Ok(val) => Ok(val),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    service,
+                    "OS keychain unavailable; falling back to local secret store"
+                );
+                self.use_fallback.store(true, Ordering::Release);
+                self.fallback.get(service, account)
+            }
+        }
+    }
+
+    fn set(&self, service: &str, account: &str, secret: &[u8]) -> Result<(), StateCrdtError> {
+        if self.use_fallback.load(Ordering::Acquire) {
+            return self.fallback.set(service, account, secret);
+        }
+
+        let svc = service.to_owned();
+        let acct = account.to_owned();
+        let payload = secret.to_vec();
+        match self.run_primary_with_timeout(move |store| store.set(&svc, &acct, &payload)) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    service,
+                    "OS keychain write failed; persisting secret to local secret store"
+                );
+                self.use_fallback.store(true, Ordering::Release);
+                self.fallback.set(service, account, secret)
+            }
+        }
+    }
+
+    fn delete(&self, service: &str, account: &str) -> Result<(), StateCrdtError> {
+        // Always delete from the local fallback file so enabling passcode lock scrubs any copy.
+        let fallback_res = self.fallback.delete(service, account);
+        if self.use_fallback.load(Ordering::Acquire) {
+            return fallback_res;
+        }
+
+        let svc = service.to_owned();
+        let acct = account.to_owned();
+        if let Err(err) = self.run_primary_with_timeout(move |store| store.delete(&svc, &acct)) {
+            tracing::warn!(
+                error = %err,
+                service,
+                "OS keychain delete failed; local fallback entry cleared"
+            );
+            self.use_fallback.store(true, Ordering::Release);
+        }
+        fallback_res
+    }
+}
+
+/// Detects whether the current macOS executable is ad-hoc signed (`Signature=adhoc`).
+///
+/// Ad-hoc signed macOS bundles change CDHash on every build/update, causing legacy
+/// `SecKeychainFindGenericPassword` ACLs to hang headless `--daemon` launches indefinitely.
+#[cfg(target_os = "macos")]
+fn is_adhoc_signed_macos() -> bool {
+    use std::sync::OnceLock;
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let Ok(output) = std::process::Command::new("/usr/bin/codesign")
+            .args(["-dv"])
+            .arg(&exe)
+            .output()
+        else {
+            return false;
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        stderr.contains("Signature=adhoc") || stdout.contains("Signature=adhoc")
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_adhoc_signed_macos() -> bool {
+    false
 }
 
 #[derive(Serialize, Deserialize)]
@@ -522,4 +823,172 @@ fn device_record_signing_bytes(record: &DeviceRecord) -> Result<Vec<u8>, StateCr
         postcard::to_allocvec(&signable).map_err(|e| StateCrdtError::Codec(e.to_string()))?;
     out.extend_from_slice(&encoded);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct FailingStore;
+    impl SecretStore for FailingStore {
+        fn get(&self, _service: &str, _account: &str) -> Result<Option<Vec<u8>>, StateCrdtError> {
+            Err(StateCrdtError::SecretStore("keychain denied".into()))
+        }
+        fn set(
+            &self,
+            _service: &str,
+            _account: &str,
+            _secret: &[u8],
+        ) -> Result<(), StateCrdtError> {
+            Err(StateCrdtError::SecretStore("keychain denied".into()))
+        }
+        fn delete(&self, _service: &str, _account: &str) -> Result<(), StateCrdtError> {
+            Err(StateCrdtError::SecretStore("keychain denied".into()))
+        }
+    }
+
+    struct HangingStore {
+        calls: Arc<AtomicUsize>,
+    }
+    impl SecretStore for HangingStore {
+        fn get(&self, _service: &str, _account: &str) -> Result<Option<Vec<u8>>, StateCrdtError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_secs(5));
+            Ok(None)
+        }
+        fn set(
+            &self,
+            _service: &str,
+            _account: &str,
+            _secret: &[u8],
+        ) -> Result<(), StateCrdtError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_secs(5));
+            Ok(())
+        }
+        fn delete(&self, _service: &str, _account: &str) -> Result<(), StateCrdtError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_secs(5));
+            Ok(())
+        }
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tc-secret-store-{label}-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn file_secret_store_round_trips_with_private_permissions() {
+        let dir = temp_dir("file");
+        let store = FileSecretStore::new(&dir);
+        assert_eq!(store.get("svc", "acct").unwrap(), None);
+
+        let secret = b"super-secret-32-byte-key-1234567";
+        store.set("svc", "acct", secret).unwrap();
+        assert_eq!(
+            store.get("svc", "acct").unwrap().as_deref(),
+            Some(secret.as_slice())
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(store.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "local_secrets.json must be owner-only 0600");
+        }
+
+        // Reloading from disk preserves stored secrets.
+        let reloaded = FileSecretStore::new(&dir);
+        assert_eq!(
+            reloaded.get("svc", "acct").unwrap().as_deref(),
+            Some(secret.as_slice())
+        );
+
+        reloaded.delete("svc", "acct").unwrap();
+        assert_eq!(reloaded.get("svc", "acct").unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fallback_store_recovers_from_primary_error_and_persists_across_restarts() {
+        let dir = temp_dir("err-fallback");
+        let store = KeyringWithFallbackStore::with_primary_and_timeout(
+            Arc::new(FailingStore),
+            &dir,
+            Duration::from_millis(200),
+        );
+        assert!(!store.is_using_fallback());
+        assert_eq!(store.get("svc", "default").unwrap(), None);
+        assert!(store.is_using_fallback());
+
+        let id = LocalIdentity::load_or_create(&store, "default").unwrap();
+        // Restarting with a new store instance reads local_secrets.json immediately without
+        // touching the failing primary keychain.
+        let restarted = KeyringWithFallbackStore::with_primary_and_timeout(
+            Arc::new(FailingStore),
+            &dir,
+            Duration::from_millis(200),
+        );
+        assert!(restarted.is_using_fallback());
+        let id2 = LocalIdentity::load_or_create(&restarted, "default").unwrap();
+        assert_eq!(id.peer_id(), id2.peer_id());
+
+        restarted
+            .delete(DEFAULT_KEYRING_SERVICE, "default")
+            .unwrap();
+        assert_eq!(
+            restarted.get(DEFAULT_KEYRING_SERVICE, "default").unwrap(),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fallback_store_times_out_blocked_primary_without_hanging() {
+        let dir = temp_dir("timeout-fallback");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let store = KeyringWithFallbackStore::with_primary_and_timeout(
+            Arc::new(HangingStore {
+                calls: Arc::clone(&calls),
+            }),
+            &dir,
+            Duration::from_millis(80),
+        );
+
+        let started = std::time::Instant::now();
+        assert_eq!(
+            store.get("truongchat-storage-key", "default").unwrap(),
+            None
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "hanging keychain must fall back quickly, took {:?}",
+            started.elapsed()
+        );
+        assert!(store.is_using_fallback());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Subsequent calls go straight to fallback without invoking the hung primary again.
+        store
+            .set("truongchat-storage-key", "default", &[7u8; 32])
+            .unwrap();
+        assert_eq!(
+            store.get("truongchat-storage-key", "default").unwrap(),
+            Some(vec![7u8; 32])
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

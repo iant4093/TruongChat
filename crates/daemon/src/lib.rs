@@ -164,17 +164,19 @@ pub async fn run_daemon_with_p2p_options(
     ready_tx: Option<oneshot::Sender<DaemonReadyInfo>>,
 ) -> Result<(), DaemonError> {
     std::fs::create_dir_all(&config.data_dir)?;
-    // Bind the socket BEFORE writing ipc.token so a second daemon hitting AddrInUse never
-    // overwrites or deletes the live daemon's auth token file.
+    // Bind the socket BEFORE starting the backend or writing ipc.token so a second daemon hitting
+    // AddrInUse never overwrites or deletes the live daemon's auth token file.
     let server = IpcServer::bind(config.ipc_endpoint.clone())?;
+    let events = server.event_sender();
+    let backend: Arc<dyn DaemonBackend> =
+        Arc::new(P2pDaemonBackend::start(options, events, shutdown_tx.clone()).await?);
+    // Write ipc.token only after backend initialization completes so connecting clients do not
+    // time out in the IPC auth handshake while the backend is still opening SQLite/P2P state.
     let ipc_auth_token = generate_ipc_auth_token();
     let token_path = ipc_auth_token_path(&config.data_dir);
     write_auth_token_atomic(&token_path, &ipc_auth_token)?;
     let _token_guard = TokenFileGuard(token_path);
     let server = server.with_auth_token(ipc_auth_token);
-    let events = server.event_sender();
-    let backend: Arc<dyn DaemonBackend> =
-        Arc::new(P2pDaemonBackend::start(options, events, shutdown_tx.clone()).await?);
     run_daemon_with_backend(server, backend, shutdown_tx, shutdown_rx, ready_tx).await
 }
 

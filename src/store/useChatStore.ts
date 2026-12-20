@@ -583,8 +583,11 @@ interface ChatStore {
   safetyNumberPeerId: PeerId | null;
 
   unlistenEvents: (() => void) | null;
+  bootstrapError: string | null;
+  retryingBootstrap: boolean;
 
   bootstrap: () => Promise<void>;
+  retryBootstrap: () => Promise<void>;
   dispose: () => void;
   handleDaemonEvent: (event: DaemonEvent) => void;
 
@@ -863,58 +866,37 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   },
 
   unlistenEvents: null,
+  bootstrapError: null,
+  retryingBootstrap: false,
   lockStatus: DEFAULT_LOCK_STATUS,
   verifiedPeers: {},
   safetyNumberPeerId: null,
 
   bootstrap: async () => {
     if (get().initialized) return;
-    set({ initialized: true });
+    set({ initialized: true, bootstrapError: null });
 
     const unlisten = await subscribeDaemonEvents((evt) => {
       get().handleDaemonEvent(evt);
     });
     set({ unlistenEvents: unlisten });
 
-    const lockRes = await daemonRequest('GetLockStatus').catch(() => null);
-    const lockStatus: AppLockStatus = hasVariant(lockRes, 'LockStatus')
-      ? lockRes.LockStatus
-      : DEFAULT_LOCK_STATUS;
+    await loadInitialWorkspace(set, get, [250, 600, 1200]);
+  },
 
-    if (lockStatus.locked) {
-      if (draftPersistTimerId !== null) {
-        clearTimeout(draftPersistTimerId);
-        draftPersistTimerId = null;
+  retryBootstrap: async () => {
+    if (get().retryingBootstrap) return;
+    set({ retryingBootstrap: true, bootstrapError: null });
+    try {
+      if (!get().unlistenEvents) {
+        const unlisten = await subscribeDaemonEvents((evt) => {
+          get().handleDaemonEvent(evt);
+        });
+        set({ unlistenEvents: unlisten });
       }
-      pendingDraftsSnapshot = null;
-      resetCoalesceBuffers();
-      useAppStore.getState().setPage('home');
-      set({
-        lockStatus,
-        ready: true,
-        daemonConnected: true,
-        ...buildClearedSensitiveState(get().attachmentPreviewUrls),
-      });
-      return;
-    }
-
-    const [status, identityRes, groupsRes] = await Promise.all([
-      getDaemonStatus().catch(() => null),
-      daemonRequest('GetIdentity').catch(() => null),
-      daemonRequest('ListGroups').catch(() => null),
-    ]);
-
-    if (get().lockStatus.locked) return;
-
-    const identity = hasVariant(identityRes, 'Identity') ? identityRes.Identity : null;
-    const groups = hasVariant(groupsRes, 'Groups') ? groupsRes.Groups : [];
-    const daemonConnected = status ? status.running !== false : identityRes !== null || groupsRes !== null;
-
-    set({ status, identity, groups, lockStatus, ready: true, daemonConnected });
-
-    const firstGroup = groups[0];
-    if (firstGroup) {
-      await get().selectGroup(firstGroup.id);
+      await loadInitialWorkspace(set, get, [0]);
+    } finally {
+      set({ retryingBootstrap: false });
     }
   },
 
@@ -926,7 +908,14 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     unlockReloadPromise = null;
     const fn = get().unlistenEvents;
     if (fn) fn();
-    set({ unlistenEvents: null, initialized: false, ready: false, loadingOlderByChannel: {} });
+    set({
+      unlistenEvents: null,
+      initialized: false,
+      ready: false,
+      bootstrapError: null,
+      retryingBootstrap: false,
+      loadingOlderByChannel: {},
+    });
   },
 
   flushPendingEvents: () => {
@@ -2917,6 +2906,122 @@ function buildClearedSensitiveState(prevPreviews: Record<string, string>): Parti
     searchLoading: false,
     searchResults: [],
   };
+}
+
+const BOOTSTRAP_UNAVAILABLE_MESSAGE =
+  "Couldn't connect to TruongChat's background service. Please try again.";
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+async function loadInitialWorkspace(
+  set: (partial: Partial<ChatStore> | ((s: ChatStore) => Partial<ChatStore>)) => void,
+  get: () => ChatStore,
+  retryDelaysMs: number[],
+): Promise<void> {
+  let lockRes: Awaited<ReturnType<typeof daemonRequest>> | null = null;
+  let lockFailed = false;
+  for (let attempt = 0; attempt < retryDelaysMs.length; attempt += 1) {
+    const delay = retryDelaysMs[attempt];
+    if (attempt > 0 && delay > 0) {
+      await sleepMs(delay);
+    }
+    try {
+      lockRes = await daemonRequest('GetLockStatus');
+      lockFailed = false;
+      if (hasVariant(lockRes, 'LockStatus') || !hasVariant(lockRes, 'Error')) {
+        break;
+      }
+    } catch {
+      lockRes = null;
+      lockFailed = true;
+    }
+  }
+
+  if (lockFailed || hasVariant(lockRes, 'Error')) {
+    set({
+      lockStatus: DEFAULT_LOCK_STATUS,
+      ready: true,
+      daemonConnected: false,
+      bootstrapError: BOOTSTRAP_UNAVAILABLE_MESSAGE,
+    });
+    return;
+  }
+
+  const lockStatus: AppLockStatus = hasVariant(lockRes, 'LockStatus')
+    ? lockRes.LockStatus
+    : DEFAULT_LOCK_STATUS;
+  if (lockStatus.locked) {
+    if (draftPersistTimerId !== null) {
+      clearTimeout(draftPersistTimerId);
+      draftPersistTimerId = null;
+    }
+    pendingDraftsSnapshot = null;
+    resetCoalesceBuffers();
+    useAppStore.getState().setPage('home');
+    set({
+      lockStatus,
+      ready: true,
+      daemonConnected: true,
+      bootstrapError: null,
+      ...buildClearedSensitiveState(get().attachmentPreviewUrls),
+    });
+    return;
+  }
+
+  let [status, identityRes, groupsRes] = await Promise.all([
+    getDaemonStatus().catch(() => null),
+    daemonRequest('GetIdentity').catch(() => null),
+    daemonRequest('ListGroups').catch(() => null),
+  ]);
+
+  if (!hasVariant(identityRes, 'Identity') || !hasVariant(groupsRes, 'Groups')) {
+    await sleepMs(250);
+    [status, identityRes, groupsRes] = await Promise.all([
+      status ? Promise.resolve(status) : getDaemonStatus().catch(() => null),
+      hasVariant(identityRes, 'Identity')
+        ? Promise.resolve(identityRes)
+        : daemonRequest('GetIdentity').catch(() => null),
+      hasVariant(groupsRes, 'Groups')
+        ? Promise.resolve(groupsRes)
+        : daemonRequest('ListGroups').catch(() => null),
+    ]);
+  }
+
+  if (get().lockStatus.locked) return;
+
+  const identity = hasVariant(identityRes, 'Identity') ? identityRes.Identity : null;
+  const groups = hasVariant(groupsRes, 'Groups') ? groupsRes.Groups : [];
+  const anySucceeded = status !== null || identityRes !== null || groupsRes !== null;
+  const daemonConnected = identity !== null
+    ? status
+      ? status.running !== false
+      : true
+    : status !== null
+      ? status.running !== false
+      : anySucceeded && !hasVariant(identityRes, 'Error') && !hasVariant(groupsRes, 'Error');
+  const bootstrapError =
+    identity !== null || (!lockFailed && anySucceeded && !hasVariant(identityRes, 'Error') && !hasVariant(groupsRes, 'Error'))
+      ? null
+      : "Your profile couldn't be loaded yet. Click Retry to reconnect.";
+
+  set({
+    status,
+    identity,
+    groups,
+    lockStatus,
+    ready: true,
+    daemonConnected,
+    bootstrapError,
+  });
+
+  const firstGroup = groups[0];
+  if (firstGroup) {
+    await get().selectGroup(firstGroup.id);
+  }
 }
 
 function reloadUnlockedWorkspace(

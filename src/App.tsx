@@ -127,7 +127,8 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
-  // Silently retry daemon status while disconnected so the Reconnecting pill clears automatically.
+  // Silently retry daemon status while disconnected so the Reconnecting pill clears automatically,
+  // and re-run workspace bootstrap if identity/profile failed to load during initial startup.
   useEffect(() => {
     if (daemonConnected) return;
     let cancelled = false;
@@ -140,6 +141,10 @@ export const App: React.FC = () => {
           if (!cancelled && next?.running !== false) {
             setDaemonConnected(true);
             useChatStore.setState({ status: next });
+            const st = useChatStore.getState();
+            if (!st.lockStatus.locked && (!st.identity || st.bootstrapError)) {
+              void st.retryBootstrap();
+            }
           }
         })
         .catch(() => {})

@@ -33,7 +33,8 @@ pub use crypto::{
 };
 pub use db::{BlobCacheEntry, KnownPeerRecord, StateDb};
 pub use identity::{
-    DEFAULT_KEYRING_SERVICE, KeyringSecretStore, LocalIdentity, MemorySecretStore, SecretStore,
+    DEFAULT_KEYRING_SERVICE, FileSecretStore, KeyringSecretStore, KeyringWithFallbackStore,
+    LOCAL_SECRETS_FILENAME, LocalIdentity, MemorySecretStore, SecretStore,
     derive_x25519_secret_bytes, verify_device_record, verify_peer_signature,
 };
 pub use media_guard::{

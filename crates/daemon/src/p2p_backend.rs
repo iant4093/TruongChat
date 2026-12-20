@@ -25,9 +25,9 @@ use truongchat_protocol::{
     VoiceConfig, VoiceDatagramPacket, VoicePresenceSnapshot, VoiceRosterEntry,
 };
 use truongchat_state_crdt::{
-    AppVault, KeyringSecretStore, LocalIdentity, MemorySecretStore, SecretStore, StateCrdtError,
-    StateStore, StorageKey, VaultKdfParams, now_ms, sweep_orphan_temp_files, verify_device_record,
-    verify_peer_signature, zeroize_bytes,
+    AppVault, KeyringWithFallbackStore, LocalIdentity, MemorySecretStore, SecretStore,
+    StateCrdtError, StateStore, StorageKey, VaultKdfParams, now_ms, sweep_orphan_temp_files,
+    verify_device_record, verify_peer_signature, zeroize_bytes,
 };
 
 use crate::backend::{BackendFuture, DaemonBackend};
@@ -93,9 +93,10 @@ impl P2pBackendOptions {
     /// Production persistent configuration rooted at `data_dir` with OS keychain identity storage,
     /// SQLite WAL/FTS5, on-disk `iroh-blobs` `FsStore`, and n0 relays enabled.
     pub fn persistent(data_dir: PathBuf) -> Self {
+        let secret_store = Arc::new(KeyringWithFallbackStore::new(&data_dir));
         Self {
             data_dir: Some(data_dir),
-            secret_store: Arc::new(KeyringSecretStore::new()),
+            secret_store,
             secret_account: DEFAULT_SECRET_ACCOUNT.to_owned(),
             use_relays: true,
             live_audio: true,

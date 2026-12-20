@@ -290,11 +290,29 @@ impl DaemonBridge {
                     *guard = Some(client.clone());
                     return Ok(client);
                 }
+                // Only kill the child if it is still running after failing to answer IPC in time
+                // (e.g. hung child), so it cannot hold the IPC socket open and block fallback.
+                if let Ok(None) = child.try_wait() {
+                    tracing::warn!("detached --daemon did not become ready in time; terminating child before in-process fallback");
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
             }
         }
 
         // 3. Fallback: start the daemon in-process (useful in tests or restricted environments).
-        let ready = self.start_in_process_fallback().await?;
+        let ready = match self.start_in_process_fallback().await {
+            Ok(ready) => ready,
+            Err(fallback_err) => {
+                // Another daemon instance may have finished binding right before our fallback.
+                if let Ok(client) = self.connect_authenticated().await {
+                    self.spawn_event_forwarder(app.clone(), &client);
+                    *guard = Some(client.clone());
+                    return Ok(client);
+                }
+                return Err(fallback_err);
+            }
+        };
         let token_path = ipc_auth_token_path(&self.data_dir);
         let client = match ready.ipc_auth_token {
             Some(token) => {
