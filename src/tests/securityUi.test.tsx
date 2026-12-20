@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App } from '../App';
 import { useAppStore } from '../store/useAppStore';
 import { DEFAULT_LOCK_STATUS, useChatStore } from '../store/useChatStore';
@@ -59,30 +59,32 @@ describe('Minimalist Passcode Lock, Zero-Leak RAM Wipe & Safety Numbers', () => 
     expect(screen.queryByRole('button', { name: 'Lock app' })).toBeNull();
 
     // Seed transient sensitive state in RAM to verify lock wipes all of it.
-    useChatStore.setState({
-      draftByChannel: { 'ch-general': 'super secret draft' },
-      attachmentPreviewUrls: { hash1: 'data:image/png;base64,abc' },
-      searchResults: [
-        {
-          message: {
-            id: 'tmp-1',
-            group_id: 'grp-lab',
-            channel_id: 'ch-general',
-            author_id: DEMO_LOCAL_IDENTITY.peer_id,
-            timestamp_ms: Date.now(),
-            content: 'secret search hit',
-            edited_at_ms: null,
-            deleted: false,
-            reply_to: null,
-            attachments: [],
-            link_preview: null,
-            reactions: [],
-            pinned: false,
+    act(() => {
+      useChatStore.setState({
+        draftByChannel: { 'ch-general': 'super secret draft' },
+        attachmentPreviewUrls: { hash1: 'data:image/png;base64,abc' },
+        searchResults: [
+          {
+            message: {
+              id: 'tmp-1',
+              group_id: 'grp-lab',
+              channel_id: 'ch-general',
+              author_id: DEMO_LOCAL_IDENTITY.peer_id,
+              timestamp_ms: Date.now(),
+              content: 'secret search hit',
+              edited_at_ms: null,
+              deleted: false,
+              reply_to: null,
+              attachments: [],
+              link_preview: null,
+              reactions: [],
+              pinned: false,
+            },
+            snippet: 'secret search hit',
+            rank: 100,
           },
-          snippet: 'secret search hit',
-          rank: 100,
-        },
-      ],
+        ],
+      });
     });
 
     expect(useChatStore.getState().groups.length).toBeGreaterThan(0);

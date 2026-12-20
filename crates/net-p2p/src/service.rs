@@ -34,7 +34,7 @@ use crate::node::{
     known_peer_to_endpoint_addr, peer_id_to_endpoint_id,
 };
 use crate::sync::{
-    join_via_bootstrap_peer, perform_version_handshake, sync_group_snapshot_with_peer,
+    join_via_bootstrap_peer, perform_version_handshake, sync_group_snapshot_with_peer_inner,
     sync_shard_with_peer_messages,
 };
 
@@ -76,13 +76,14 @@ pub struct TruongP2pService {
     state: Arc<StateStore>,
     node: P2pNode,
     ephemeral: EphemeralCache,
-    topics: Mutex<BTreeMap<GroupId, GroupGossipHandle>>,
+    topics: Arc<Mutex<BTreeMap<GroupId, GroupGossipHandle>>>,
     events: broadcast::Sender<DaemonEvent>,
     started_at: Instant,
     maintenance: MaintenanceConfig,
     gc_shutdown: watch::Sender<bool>,
     gc_task: Mutex<Option<JoinHandle<()>>>,
     catchup_task: Mutex<Option<JoinHandle<()>>>,
+    cap_broadcast_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for TruongP2pService {
@@ -92,6 +93,9 @@ impl Drop for TruongP2pService {
             handle.abort();
         }
         if let Some(handle) = self.catchup_task.lock().take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.cap_broadcast_task.lock().take() {
             handle.abort();
         }
     }
@@ -204,20 +208,61 @@ impl TruongP2pService {
             None
         };
 
+        let cap_rx = node.take_admitted_cap_rx();
         let svc = Self {
             identity,
             profile: Mutex::new(profile),
             state,
             node,
             ephemeral: EphemeralCache::new(),
-            topics: Mutex::new(BTreeMap::new()),
+            topics: Arc::new(Mutex::new(BTreeMap::new())),
             events,
             started_at: Instant::now(),
             maintenance,
             gc_shutdown,
             gc_task: Mutex::new(gc_task),
             catchup_task: Mutex::new(None),
+            cap_broadcast_task: Mutex::new(None),
         };
+        if let Some(mut rx) = cap_rx {
+            let task_identity = svc.identity.clone();
+            let task_state = Arc::clone(&svc.state);
+            let task_topics = Arc::clone(&svc.topics);
+            let mut shutdown_rx = svc.gc_shutdown.subscribe();
+            let handle = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        maybe_cap = rx.recv() => {
+                            let Some((group_id, capability)) = maybe_cap else {
+                                break;
+                            };
+                            let Ok(Some((epoch_id, epoch_key))) = task_state.current_epoch_key(&group_id) else {
+                                continue;
+                            };
+                            let tx = task_topics.lock().get(&group_id).map(GroupGossipHandle::sender_clone);
+                            if let Some(tx) = tx {
+                                let frame = GossipFrame::CapabilityBroadcast { capability };
+                                if let Ok(bytes) = encrypt_gossip_envelope(
+                                    &task_identity,
+                                    &epoch_key,
+                                    &group_id,
+                                    epoch_id,
+                                    &frame,
+                                ) {
+                                    let _ = tx.broadcast(bytes::Bytes::from(bytes)).await;
+                                }
+                            }
+                        }
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            *svc.cap_broadcast_task.lock() = Some(handle);
+        }
 
         // Re-subscribe to previously known groups immediately using persisted peer addresses,
         // then kick off non-blocking 1-RTT anti-entropy catch-up in the background.
@@ -731,6 +776,7 @@ impl TruongP2pService {
             ts,
         )?;
         self.state.store_epoch_key(group_id, next_epoch, &new_key)?;
+        self.state.store_epoch_key_bundle(&bundle)?;
 
         // Wrap both the KickAndRevoke capability and EpochRotation bundle inside `current_epoch`'s
         // TCGE envelope so outsiders see zero metadata while remaining members transition cleanly
@@ -1336,6 +1382,10 @@ impl TruongP2pService {
         if let Some(handle) = catchup_task {
             let _ = handle.await;
         }
+        let cap_task = self.cap_broadcast_task.lock().take();
+        if let Some(handle) = cap_task {
+            let _ = handle.await;
+        }
         let handles = std::mem::take(&mut *self.topics.lock());
         for (_, h) in handles {
             h.leave();
@@ -1355,7 +1405,7 @@ async fn sync_group_and_shards_with_peer(
     if state.group_doc(group_id)?.is_none() {
         return Ok(0);
     }
-    let summary = sync_group_snapshot_with_peer(
+    let (summary, rotated_epoch) = sync_group_snapshot_with_peer_inner(
         node.endpoint(),
         peer_addr.clone(),
         identity,
@@ -1367,6 +1417,12 @@ async fn sync_group_and_shards_with_peer(
         return Ok(0);
     }
     let _ = events.send(DaemonEvent::GroupUpdated(summary));
+    if let Some(epoch_id) = rotated_epoch {
+        let _ = events.send(DaemonEvent::EpochRotated {
+            group_id: group_id.clone(),
+            epoch_id,
+        });
+    }
 
     let mut shard_keys: BTreeMap<String, ShardKey> = BTreeMap::new();
     for sk in state.list_group_shards(group_id)? {

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App } from '../App';
 import { useAppStore } from '../store/useAppStore';
 import { DEFAULT_LOCK_STATUS, useChatStore } from '../store/useChatStore';
@@ -77,8 +77,10 @@ describe('Round 4 UX parity, edge cases & polish', () => {
     });
 
     // Never opens while locked.
-    useChatStore.setState({
-      lockStatus: { ...DEFAULT_LOCK_STATUS, enabled: true, locked: true },
+    act(() => {
+      useChatStore.setState({
+        lockStatus: { ...DEFAULT_LOCK_STATUS, enabled: true, locked: true },
+      });
     });
     fireEvent.keyDown(window, { key: '/', metaKey: true });
     expect(screen.queryByRole('dialog', { name: 'Keyboard Shortcuts' })).toBeNull();
@@ -253,12 +255,14 @@ describe('Round 4 UX parity, edge cases & polish', () => {
       pinned: false,
     };
 
-    useChatStore.setState((s) => ({
-      messagesByChannel: {
-        ...s.messagesByChannel,
-        [channelId]: [...(s.messagesByChannel[channelId] ?? []), withFile, withLink],
-      },
-    }));
+    act(() => {
+      useChatStore.setState((s) => ({
+        messagesByChannel: {
+          ...s.messagesByChannel,
+          [channelId]: [...(s.messagesByChannel[channelId] ?? []), withFile, withLink],
+        },
+      }));
+    });
 
     // Cmd/Ctrl+F focuses the search input cleanly.
     fireEvent.keyDown(window, { key: 'f', ctrlKey: true });
@@ -318,12 +322,14 @@ describe('Round 4 UX parity, edge cases & polish', () => {
       pinned: false,
     };
 
-    useChatStore.setState((s) => ({
-      messagesByChannel: {
-        ...s.messagesByChannel,
-        [channelId]: [...(s.messagesByChannel[channelId] ?? []), reactedMsg],
-      },
-    }));
+    act(() => {
+      useChatStore.setState((s) => ({
+        messagesByChannel: {
+          ...s.messagesByChannel,
+          [channelId]: [...(s.messagesByChannel[channelId] ?? []), reactedMsg],
+        },
+      }));
+    });
 
     const expectedNames =
       second.peer_id !== first.peer_id
@@ -349,9 +355,11 @@ describe('Round 4 UX parity, edge cases & polish', () => {
       (c) => c.id === channelId,
     )!;
 
-    useChatStore.setState({
-      unreadByChannel: { 'ch-other': 3, 'ch-muted': 9 },
-      mutedChannelIds: { 'ch-muted': true },
+    act(() => {
+      useChatStore.setState({
+        unreadByChannel: { 'ch-other': 3, 'ch-muted': 9 },
+        mutedChannelIds: { 'ch-muted': true },
+      });
     });
 
     await waitFor(() => {
@@ -359,10 +367,12 @@ describe('Round 4 UX parity, edge cases & polish', () => {
     });
 
     // If only muted channels have unread messages, title must NOT leak group unread_count.
-    useChatStore.setState({
-      unreadByChannel: { 'ch-muted': 9 },
-      mutedChannelIds: { 'ch-muted': true },
-      groups: useChatStore.getState().groups.map((g, i) => (i === 0 ? { ...g, unread_count: 9 } : g)),
+    act(() => {
+      useChatStore.setState({
+        unreadByChannel: { 'ch-muted': 9 },
+        mutedChannelIds: { 'ch-muted': true },
+        groups: useChatStore.getState().groups.map((g, i) => (i === 0 ? { ...g, unread_count: 9 } : g)),
+      });
     });
     await waitFor(() => {
       expect(document.title).toBe(`TruongChat · #${channel.name}`);
@@ -375,8 +385,10 @@ describe('Round 4 UX parity, edge cases & polish', () => {
     });
 
     // When locked, document.title MUST reset strictly to "TruongChat".
-    useChatStore.setState({
-      lockStatus: { ...DEFAULT_LOCK_STATUS, enabled: true, locked: true },
+    act(() => {
+      useChatStore.setState({
+        lockStatus: { ...DEFAULT_LOCK_STATUS, enabled: true, locked: true },
+      });
     });
 
     await waitFor(() => {
@@ -416,7 +428,9 @@ describe('Round 4 UX parity, edge cases & polish', () => {
     });
 
     // First open records verified fingerprint in session memory without warning.
-    useChatStore.getState().openSafetyNumber(friend.peer_id);
+    act(() => {
+      useChatStore.getState().openSafetyNumber(friend.peer_id);
+    });
     const dialog1 = await screen.findByRole(
       'dialog',
       { name: `Safety Number for ${friend.profile.display_name}` },
@@ -427,14 +441,18 @@ describe('Round 4 UX parity, edge cases & polish', () => {
     expect(getSessionVerifiedFingerprint(friend.peer_id)).toBe('1'.repeat(64));
 
     // Close modal, simulate key rotation, reopen -> amber warning MUST appear!
-    useChatStore.getState().openSafetyNumber(null);
+    act(() => {
+      useChatStore.getState().openSafetyNumber(null);
+    });
     await waitFor(() => {
       expect(screen.queryByRole('dialog', { name: /Safety Number for/i })).toBeNull();
     });
 
     currentFp = '9'.repeat(64);
     currentVerified = false;
-    useChatStore.getState().openSafetyNumber(friend.peer_id);
+    act(() => {
+      useChatStore.getState().openSafetyNumber(friend.peer_id);
+    });
     const dialog2 = await screen.findByRole('dialog', {
       name: `Safety Number for ${friend.profile.display_name}`,
     });
@@ -449,7 +467,9 @@ describe('Round 4 UX parity, edge cases & polish', () => {
     });
 
     // Locking clears session fingerprints from RAM.
-    useChatStore.getState().handleDaemonEvent('AppLocked');
+    act(() => {
+      useChatStore.getState().handleDaemonEvent('AppLocked');
+    });
     expect(getSessionVerifiedFingerprint(friend.peer_id)).toBeUndefined();
   });
 

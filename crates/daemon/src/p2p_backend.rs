@@ -17,8 +17,9 @@ use truongchat_protocol::{
     AppLockStatus, BlobHash, BlobTransferDirection, BlobTransferProgress, BlobTransferState,
     ChannelId, ChannelKind, ConnectionHealth, DaemonEvent, DaemonRequest, DaemonResponse,
     DaemonStatus, DeviceId, DevicePairingChallenge, DeviceRecord, GroupId, LocalIdentitySummary,
-    MAX_ATTACHMENTS_PER_MESSAGE, MAX_EMOTE_NAME_LEN, MAX_GROUP_MEMBERS,
-    MAX_LINK_PREVIEW_THUMB_BYTES, MAX_MESSAGE_BYTES, PROTOCOL_VERSION, PeerId, ScreenShareConfig,
+    MAX_ATTACHMENTS_PER_MESSAGE, MAX_CHANNEL_NAME_LEN, MAX_CHANNELS_PER_GROUP, MAX_EMOTE_NAME_LEN,
+    MAX_EMOTES_PER_GROUP, MAX_GROUP_MEMBERS, MAX_GROUP_NAME_LEN, MAX_LINK_PREVIEW_THUMB_BYTES,
+    MAX_MESSAGE_BYTES, MAX_SOUNDBOARD_CLIPS_PER_GROUP, PROTOCOL_VERSION, PeerId, ScreenShareConfig,
     SignatureHex, SoundboardClip, StorageQuotaConfig, StreamQualityRung, UserProfile, UserStatus,
     VideoCodec, VoiceConfig, VoiceDatagramPacket, VoicePresenceSnapshot, VoiceRosterEntry,
 };
@@ -1279,6 +1280,14 @@ impl P2pDaemonBackend {
                 if trimmed.is_empty() {
                     return Self::err("invalid_name", "Please enter a group name.");
                 }
+                if trimmed.chars().count() > MAX_GROUP_NAME_LEN
+                    || trimmed.len() > MAX_GROUP_NAME_LEN * 4
+                {
+                    return Self::err(
+                        "invalid_name",
+                        format!("Group name must be {MAX_GROUP_NAME_LEN} characters or fewer."),
+                    );
+                }
                 let summary = match service.create_group(trimmed.to_owned(), description).await {
                     Ok(s) => s,
                     Err(err) => return Self::map_p2p_err(err),
@@ -1439,7 +1448,25 @@ impl P2pDaemonBackend {
             } => {
                 let trimmed = name.trim();
                 if trimmed.is_empty() {
-                    return Self::err("invalid_name", "Channel name cannot be empty");
+                    return Self::err("invalid_name", "Channel name cannot be empty.");
+                }
+                if trimmed.chars().count() > MAX_CHANNEL_NAME_LEN
+                    || trimmed.len() > MAX_CHANNEL_NAME_LEN * 4
+                {
+                    return Self::err(
+                        "invalid_name",
+                        format!("Channel name must be {MAX_CHANNEL_NAME_LEN} characters or fewer."),
+                    );
+                }
+                if let Ok(existing) = service.list_channels(&group_id)
+                    && existing.len() >= MAX_CHANNELS_PER_GROUP
+                {
+                    return Self::err(
+                        "channel_limit_reached",
+                        format!(
+                            "This group already has the maximum of {MAX_CHANNELS_PER_GROUP} channels."
+                        ),
+                    );
                 }
                 match service
                     .create_channel(&group_id, trimmed.to_owned(), kind, topic)
@@ -1844,10 +1871,23 @@ impl P2pDaemonBackend {
                 mime_type,
             } => {
                 let trimmed = name.trim();
-                if trimmed.is_empty() || trimmed.len() > MAX_EMOTE_NAME_LEN {
+                if trimmed.is_empty()
+                    || trimmed.chars().count() > MAX_EMOTE_NAME_LEN
+                    || trimmed.len() > MAX_EMOTE_NAME_LEN * 4
+                {
                     return Self::err(
                         "invalid_emote_name",
-                        format!("Emote name must be 1..={MAX_EMOTE_NAME_LEN} characters"),
+                        format!("Emote name must be 1 to {MAX_EMOTE_NAME_LEN} characters."),
+                    );
+                }
+                if let Ok(existing) = service.list_custom_emotes(&group_id)
+                    && existing.len() >= MAX_EMOTES_PER_GROUP
+                {
+                    return Self::err(
+                        "emote_limit_reached",
+                        format!(
+                            "This group already has the maximum of {MAX_EMOTES_PER_GROUP} custom emotes."
+                        ),
                     );
                 }
                 if let Err(err) = service.add_custom_emote(
@@ -2269,7 +2309,32 @@ impl P2pDaemonBackend {
             } => {
                 let trimmed = name.trim();
                 if trimmed.is_empty() {
-                    return Self::err("invalid_name", "Soundboard clip name cannot be empty");
+                    return Self::err("invalid_name", "Soundboard clip name cannot be empty.");
+                }
+                if trimmed.chars().count() > MAX_CHANNEL_NAME_LEN
+                    || trimmed.len() > MAX_CHANNEL_NAME_LEN * 4
+                {
+                    return Self::err(
+                        "invalid_name",
+                        format!(
+                            "Soundboard clip name must be {MAX_CHANNEL_NAME_LEN} characters or fewer."
+                        ),
+                    );
+                }
+                {
+                    let rt = self.runtime.lock();
+                    if rt
+                        .soundboard_clips
+                        .get(&group_id)
+                        .is_some_and(|clips| clips.len() >= MAX_SOUNDBOARD_CLIPS_PER_GROUP)
+                    {
+                        return Self::err(
+                            "soundboard_limit_reached",
+                            format!(
+                                "This group already has the maximum of {MAX_SOUNDBOARD_CLIPS_PER_GROUP} soundboard clips."
+                            ),
+                        );
+                    }
                 }
                 let path = PathBuf::from(&file_path);
                 let (blob_hash, duration_ms) = if path.is_file() {
@@ -2785,14 +2850,43 @@ async fn run_media_pump(
                     ReceivedMediaEvent::ControlMessage { from, message } => {
                         match message {
                             MediaControlMessage::SubscribeTrack { viewer_caps, .. } => {
-                                video.register_remote_viewer(from, viewer_caps, &events);
+                                if let Some(upstream_peer) = video
+                                    .register_remote_viewer_with_relay_pli(
+                                        from,
+                                        viewer_caps,
+                                        &events,
+                                    )
+                                    .1
+                                {
+                                    let _ = transport
+                                        .send_control_message(
+                                            &upstream_peer,
+                                            &MediaControlMessage::PliKeyframeRequest {
+                                                gop_id: 0,
+                                                rung: StreamQualityRung::Primary4k60,
+                                                requester: my_peer.clone(),
+                                            },
+                                        )
+                                        .await;
+                                }
                             }
                             MediaControlMessage::UnsubscribeTrack { .. } => {
                                 video.unregister_remote_viewer(&from, &events);
                             }
-                            MediaControlMessage::PliKeyframeRequest { .. } => {
-                                if video.is_active_remote_viewer(&from) {
-                                    video.request_keyframe();
+                            MediaControlMessage::PliKeyframeRequest { gop_id, rung, .. } => {
+                                if video.is_active_remote_viewer(&from)
+                                    && let Some(upstream_peer) = video.request_keyframe_or_upstream()
+                                {
+                                    let _ = transport
+                                        .send_control_message(
+                                            &upstream_peer,
+                                            &MediaControlMessage::PliKeyframeRequest {
+                                                gop_id,
+                                                rung,
+                                                requester: my_peer.clone(),
+                                            },
+                                        )
+                                        .await;
                                 }
                             }
                             MediaControlMessage::TelemetryHeartbeat(telemetry) => {
@@ -2807,7 +2901,23 @@ async fn run_media_pump(
                         }
                     }
                     ReceivedMediaEvent::VideoFrame { from, frame } => {
-                        video.forward_remote_video_frame(&from, &frame);
+                        let relay_children =
+                            video.forward_remote_video_frame_with_relay(&from, &frame);
+                        if !relay_children.is_empty() {
+                            let ttl = transport.gop_ttl();
+                            for child in relay_children {
+                                if let Err(err) = transport
+                                    .send_video_frame_with_ttl(&child, &frame, ttl, None)
+                                    .await
+                                {
+                                    tracing::debug!(
+                                        child = %child,
+                                        error = %err,
+                                        "multi-hop relay frame forward skipped"
+                                    );
+                                }
+                            }
+                        }
                     }
                     ReceivedMediaEvent::VideoGopHeader { .. }
                     | ReceivedMediaEvent::VideoGopReset { .. }

@@ -21,13 +21,21 @@ pub fn enumerate_sources() -> Vec<CaptureSourceInfo> {
     let mut sources = Vec::new();
 
     // Main display metadata is always safe to inspect even before TCC grant.
+    let has_permission = has_screen_recording_permission();
     let main_id = cg::DirectDisplayId::main();
     let main_width = main_id.pixels_wide() as u32;
     let main_height = main_id.pixels_high() as u32;
     if main_width > 0 && main_height > 0 {
+        let name = if has_permission {
+            format!("Main Display ({main_width}x{main_height})")
+        } else {
+            format!(
+                "Main Display ({main_width}x{main_height}) — allow Screen Recording for windows"
+            )
+        };
         sources.push(CaptureSourceInfo {
             id: format!("display:{}", main_id.0),
-            name: format!("Main Display ({main_width}x{main_height})"),
+            name,
             kind: CaptureSourceKind::Display,
             width: main_width,
             height: main_height,
@@ -37,7 +45,7 @@ pub fn enumerate_sources() -> Vec<CaptureSourceInfo> {
     }
 
     // Enumerating window titles / contents requires Screen Recording permission.
-    if !has_screen_recording_permission() {
+    if !has_permission {
         tracing::debug!(
             "macOS Screen Recording permission not granted; returning display list only"
         );
@@ -56,8 +64,12 @@ pub fn enumerate_sources() -> Vec<CaptureSourceInfo> {
         }
         let owner_pid = get_dict_i32(dict, cg::window_keys::owner_pid());
         let owner_name = get_dict_string(dict, cg::window_keys::owner_name())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Application".to_owned());
-        let title = get_dict_string(dict, cg::window_keys::name()).unwrap_or_default();
+        let title = get_dict_string(dict, cg::window_keys::name())
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
 
         let name = if title.is_empty() {
             owner_name.clone()

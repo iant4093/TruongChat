@@ -16,9 +16,10 @@ use flate2::write::GzEncoder;
 use loro::{ExportMode, LoroDoc, LoroMap, LoroValue, ValueOrContainer, VersionVector};
 use truongchat_protocol::{
     AttachmentMeta, CapabilityMutation, ChannelId, ChannelMeta, ChatMessage, CustomEmote, EpochId,
-    GroupId, GroupSummary, LinkPreview, MAX_ATTACHMENTS_PER_MESSAGE, MAX_GROUP_MEMBERS,
-    MAX_LINK_PREVIEW_THUMB_BYTES, MAX_MESSAGE_BYTES, MemberRecord, MemberRole, MessageId, PeerId,
-    ReactionSummary, ReactionUpdate, ShardKey, SignedCapability,
+    GroupId, GroupSummary, LinkPreview, MAX_ATTACHMENTS_PER_MESSAGE, MAX_CHANNEL_NAME_LEN,
+    MAX_CHANNELS_PER_GROUP, MAX_EMOTE_NAME_LEN, MAX_EMOTES_PER_GROUP, MAX_GROUP_MEMBERS,
+    MAX_GROUP_NAME_LEN, MAX_LINK_PREVIEW_THUMB_BYTES, MAX_MESSAGE_BYTES, MemberRecord, MemberRole,
+    MessageId, PeerId, ReactionSummary, ReactionUpdate, ShardKey, SignedCapability,
 };
 
 use crate::StateCrdtError;
@@ -75,6 +76,11 @@ impl GroupCrdtDoc {
         owner: MemberRecord,
         created_at_ms: u64,
     ) -> Result<Self, StateCrdtError> {
+        if exceeds_char_len(&name, MAX_GROUP_NAME_LEN) {
+            return Err(StateCrdtError::InvalidArgument(format!(
+                "group name must be {MAX_GROUP_NAME_LEN} characters or fewer"
+            )));
+        }
         let me = Self::new(group_id.clone(), Some(&owner.peer_id));
         let meta = me.doc.get_map("meta");
         meta.insert("name", name.as_str()).map_err(crdt_err)?;
@@ -153,6 +159,20 @@ impl GroupCrdtDoc {
                         "channel group_id mismatch".into(),
                     ));
                 }
+                if channel.name.trim().is_empty()
+                    || exceeds_char_len(&channel.name, MAX_CHANNEL_NAME_LEN)
+                {
+                    return Err(StateCrdtError::InvalidArgument(format!(
+                        "channel name must be 1 to {MAX_CHANNEL_NAME_LEN} characters"
+                    )));
+                }
+                if self.get_channel(&channel.id).is_none()
+                    && self.list_channels().len() >= MAX_CHANNELS_PER_GROUP
+                {
+                    return Err(StateCrdtError::InvalidArgument(format!(
+                        "channel limit reached (maximum {MAX_CHANNELS_PER_GROUP} channels per group)"
+                    )));
+                }
                 self.put_channel(channel)?;
             }
             CapabilityMutation::DeleteChannel { channel_id } => {
@@ -181,6 +201,11 @@ impl GroupCrdtDoc {
                     StateCrdtError::NotFound(format!("channel {channel_id} not found"))
                 })?;
                 if let Some(n) = name {
+                    if n.trim().is_empty() || exceeds_char_len(n, MAX_CHANNEL_NAME_LEN) {
+                        return Err(StateCrdtError::InvalidArgument(format!(
+                            "channel name must be 1 to {MAX_CHANNEL_NAME_LEN} characters"
+                        )));
+                    }
                     channel.name = n.clone();
                 }
                 if topic.is_some() {
@@ -278,6 +303,11 @@ impl GroupCrdtDoc {
                 }
                 let meta = self.doc.get_map("meta");
                 if let Some(n) = name {
+                    if n.trim().is_empty() || exceeds_char_len(n, MAX_GROUP_NAME_LEN) {
+                        return Err(StateCrdtError::InvalidArgument(format!(
+                            "group name must be 1 to {MAX_GROUP_NAME_LEN} characters"
+                        )));
+                    }
                     meta.insert("name", n.as_str()).map_err(crdt_err)?;
                 }
                 if let Some(d) = description {
@@ -325,10 +355,20 @@ impl GroupCrdtDoc {
     }
 
     pub fn add_emote(&self, emote: &CustomEmote) -> Result<(), StateCrdtError> {
+        if emote.name.trim().is_empty() || exceeds_char_len(&emote.name, MAX_EMOTE_NAME_LEN) {
+            return Err(StateCrdtError::InvalidArgument(format!(
+                "emote name must be 1 to {MAX_EMOTE_NAME_LEN} characters"
+            )));
+        }
+        let emotes_map = self.doc.get_map("emotes");
+        if emotes_map.get(&emote.id).is_none() && self.list_emotes().len() >= MAX_EMOTES_PER_GROUP {
+            return Err(StateCrdtError::InvalidArgument(format!(
+                "custom emote limit reached (maximum {MAX_EMOTES_PER_GROUP} emotes per group)"
+            )));
+        }
         let json =
             serde_json::to_string(emote).map_err(|e| StateCrdtError::Codec(e.to_string()))?;
-        self.doc
-            .get_map("emotes")
+        emotes_map
             .insert(&emote.id, json.as_str())
             .map_err(crdt_err)?;
         self.doc.commit();
@@ -954,6 +994,141 @@ fn voc_as_bool(voc: &ValueOrContainer) -> Option<bool> {
     }
 }
 
+fn exceeds_char_len(s: &str, max_chars: usize) -> bool {
+    s.chars().count() > max_chars || s.len() > max_chars.saturating_mul(4)
+}
+
 fn crdt_err(e: impl std::fmt::Display) -> StateCrdtError {
     StateCrdtError::Crdt(e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::sign_capability;
+    use crate::identity::LocalIdentity;
+    use truongchat_protocol::{BlobHash, ChannelKind, DeviceId, UserProfile};
+
+    #[test]
+    fn resource_bounds_enforced_in_group_crdt_doc() {
+        let owner_id = LocalIdentity::generate(DeviceId::generate());
+        let gid = GroupId::generate();
+        let owner = MemberRecord {
+            peer_id: owner_id.peer_id(),
+            x25519_pubkey: owner_id.x25519_pubkey(),
+            role: MemberRole::Owner,
+            profile: UserProfile::default(),
+            joined_at_ms: 1_000,
+            revoked: false,
+            revoked_at_ms: None,
+            devices: Vec::new(),
+        };
+
+        // Oversized group name rejected at genesis.
+        assert!(
+            GroupCrdtDoc::create_genesis(
+                gid.clone(),
+                "g".repeat(MAX_GROUP_NAME_LEN + 1),
+                None,
+                owner.clone(),
+                1_000,
+            )
+            .is_err()
+        );
+
+        let doc = GroupCrdtDoc::create_genesis(gid.clone(), "Squad".into(), None, owner, 1_000)
+            .expect("valid genesis");
+
+        // Oversized channel name rejected.
+        let bad_ch = ChannelMeta {
+            id: ChannelId::generate(),
+            group_id: gid.clone(),
+            name: "c".repeat(MAX_CHANNEL_NAME_LEN + 1),
+            topic: None,
+            kind: ChannelKind::Text,
+            position: 0,
+            created_at_ms: 1_000,
+            archived: false,
+        };
+        let bad_cap = sign_capability(
+            &owner_id,
+            "cap-bad-ch".into(),
+            gid.clone(),
+            EpochId::INITIAL,
+            1_001,
+            CapabilityMutation::CreateChannel { channel: bad_ch },
+        )
+        .unwrap();
+        assert!(doc.apply_capability(&bad_cap).is_err());
+
+        // Exactly MAX_CHANNELS_PER_GROUP allowed; 51st rejected.
+        for i in 0..MAX_CHANNELS_PER_GROUP {
+            let ch = ChannelMeta {
+                id: ChannelId::generate(),
+                group_id: gid.clone(),
+                name: format!("ch-{i}"),
+                topic: None,
+                kind: ChannelKind::Text,
+                position: i as u32,
+                created_at_ms: 1_000 + i as u64,
+                archived: false,
+            };
+            let cap = sign_capability(
+                &owner_id,
+                format!("cap-ch-{i}"),
+                gid.clone(),
+                EpochId::INITIAL,
+                1_002 + i as u64,
+                CapabilityMutation::CreateChannel { channel: ch },
+            )
+            .unwrap();
+            assert!(doc.apply_capability(&cap).unwrap());
+        }
+        let extra_ch = ChannelMeta {
+            id: ChannelId::generate(),
+            group_id: gid.clone(),
+            name: "overflow".into(),
+            topic: None,
+            kind: ChannelKind::Text,
+            position: MAX_CHANNELS_PER_GROUP as u32,
+            created_at_ms: 2_000,
+            archived: false,
+        };
+        let extra_cap = sign_capability(
+            &owner_id,
+            "cap-ch-overflow".into(),
+            gid.clone(),
+            EpochId::INITIAL,
+            2_000,
+            CapabilityMutation::CreateChannel { channel: extra_ch },
+        )
+        .unwrap();
+        assert!(doc.apply_capability(&extra_cap).is_err());
+
+        // Exactly MAX_EMOTES_PER_GROUP allowed; 101st rejected.
+        for i in 0..MAX_EMOTES_PER_GROUP {
+            let emote = CustomEmote {
+                id: format!("emote-{i}"),
+                group_id: gid.clone(),
+                name: format!("e{i}"),
+                blob_hash: BlobHash::from_bytes([i as u8; 32]),
+                animated: false,
+                mime_type: "image/png".into(),
+                uploader_id: owner_id.peer_id(),
+                created_at_ms: 1_000 + i as u64,
+            };
+            assert!(doc.add_emote(&emote).is_ok());
+        }
+        let extra_emote = CustomEmote {
+            id: "emote-overflow".into(),
+            group_id: gid,
+            name: "overflow".into(),
+            blob_hash: BlobHash::from_bytes([0xff; 32]),
+            animated: false,
+            mime_type: "image/png".into(),
+            uploader_id: owner_id.peer_id(),
+            created_at_ms: 2_000,
+        };
+        assert!(doc.add_emote(&extra_emote).is_err());
+    }
 }

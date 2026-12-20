@@ -66,16 +66,20 @@ pub fn enumerate_sources() -> Vec<CaptureSourceInfo> {
     let mut sources = Vec::new();
 
     if let Ok(monitors) = Monitor::enumerate() {
-        for monitor in monitors {
-            let id = monitor
-                .index()
-                .map(|i| format!("display:{i}"))
-                .unwrap_or_else(|_| "display:0".to_owned());
+        for (fallback_idx, monitor) in monitors.into_iter().enumerate() {
+            let idx = monitor.index().unwrap_or(fallback_idx + 1);
+            let id = format!("display:{idx}");
             let name = monitor
                 .name()
-                .unwrap_or_else(|_| "Windows Display".to_owned());
+                .ok()
+                .map(|n| n.trim().to_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| format!("Display {idx}"));
             let width = monitor.width().unwrap_or(0);
             let height = monitor.height().unwrap_or(0);
+            if width == 0 || height == 0 {
+                continue;
+            }
             sources.push(CaptureSourceInfo {
                 id,
                 name,
@@ -93,7 +97,11 @@ pub fn enumerate_sources() -> Vec<CaptureSourceInfo> {
             if !window.is_valid() {
                 continue;
             }
-            let title = window.title().unwrap_or_default();
+            let title = window
+                .title()
+                .ok()
+                .map(|t| t.trim().to_owned())
+                .unwrap_or_default();
             if title.is_empty() {
                 continue;
             }
@@ -101,8 +109,8 @@ pub fn enumerate_sources() -> Vec<CaptureSourceInfo> {
             let rect = window.rect().ok();
             let (width, height) = rect
                 .map(|r| {
-                    let w = (r.right - r.left).max(0) as u32;
-                    let h = (r.bottom - r.top).max(0) as u32;
+                    let w = r.right.saturating_sub(r.left).max(0) as u32;
+                    let h = r.bottom.saturating_sub(r.top).max(0) as u32;
                     (w, h)
                 })
                 .unwrap_or((0, 0));

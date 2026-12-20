@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
+  CheckCheck,
   Copy,
   CornerUpLeft,
   Hash,
@@ -529,6 +530,9 @@ export const MessageList: React.FC<{
   const lastReadMessageId = useChatStore((s) =>
     s.activeChannelId ? (s.lastReadMessageIdByChannel[s.activeChannelId] ?? null) : null,
   );
+  const unreadCount = useChatStore((s) =>
+    s.activeChannelId ? (s.unreadByChannel[s.activeChannelId] ?? 0) : 0,
+  );
   const messages = useChatStore((s) =>
     s.activeChannelId ? (s.messagesByChannel[s.activeChannelId] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES,
   );
@@ -556,6 +560,7 @@ export const MessageList: React.FC<{
   const downloadBlob = useChatStore((s) => s.downloadBlob);
   const openModal = useChatStore((s) => s.openModal);
   const joinVoice = useChatStore((s) => s.joinVoice);
+  const markChannelRead = useChatStore((s) => s.markChannelRead);
 
   const channels = activeGroupId ? (channelsByGroup[activeGroupId] ?? []) : [];
   const activeChannel = channels.find((c) => c.id === activeChannelId);
@@ -926,9 +931,46 @@ export const MessageList: React.FC<{
   }, [contextMenu, setReplyToMessage, togglePin, handleStartEdit, deleteMessage]);
 
   const lastReadIndex = lastReadMessageId ? (messageIndex.get(lastReadMessageId) ?? -1) : -1;
+  const unreadFromDivider =
+    lastReadIndex >= 0 ? Math.max(0, messages.length - 1 - lastReadIndex) : 0;
+  const effectiveUnreadCount = Math.max(unreadCount, unreadFromDivider);
+  const firstUnreadMsg = lastReadIndex >= 0 ? messages[lastReadIndex + 1] : undefined;
 
   return (
     <div className="chat-message-list-shell">
+      {activeChannelId && effectiveUnreadCount > 0 && (
+        <div
+          className="chat-unread-banner"
+          role="status"
+          aria-live="polite"
+        >
+          {firstUnreadMsg ? (
+            <button
+              type="button"
+              className="chat-unread-banner-label"
+              onClick={() => jumpToMessage(firstUnreadMsg.id)}
+            >
+              {effectiveUnreadCount === 1
+                ? '1 unread message'
+                : `${effectiveUnreadCount} unread messages`}
+            </button>
+          ) : (
+            <span className="chat-unread-banner-label">
+              {effectiveUnreadCount === 1
+                ? '1 unread message'
+                : `${effectiveUnreadCount} unread messages`}
+            </span>
+          )}
+          <button
+            type="button"
+            className="chat-unread-banner-btn"
+            onClick={() => markChannelRead(activeChannelId)}
+          >
+            <CheckCheck size={13} aria-hidden="true" />
+            <span>Mark as Read</span>
+          </button>
+        </div>
+      )}
       <div
         ref={containerRef}
         className={`chat-message-list${messageDisplay === 'compact' ? ' is-compact' : ''}`}

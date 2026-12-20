@@ -62,6 +62,21 @@ pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
 /// Maximum length of a custom emote shortcode name (excluding colons).
 pub const MAX_EMOTE_NAME_LEN: usize = 32;
 
+/// Maximum character length of a group name.
+pub const MAX_GROUP_NAME_LEN: usize = 64;
+
+/// Maximum character length of a channel name.
+pub const MAX_CHANNEL_NAME_LEN: usize = 48;
+
+/// Maximum number of channels allowed in a single group.
+pub const MAX_CHANNELS_PER_GROUP: usize = 50;
+
+/// Maximum number of custom emotes allowed in a single group.
+pub const MAX_EMOTES_PER_GROUP: usize = 100;
+
+/// Maximum number of soundboard clips allowed in a single group.
+pub const MAX_SOUNDBOARD_CLIPS_PER_GROUP: usize = 50;
+
 /// Maximum byte size of a sender-generated `data:image/...` link preview thumbnail.
 pub const MAX_LINK_PREVIEW_THUMB_BYTES: usize = 64 * 1024;
 

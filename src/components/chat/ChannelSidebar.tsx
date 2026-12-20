@@ -32,6 +32,7 @@ import { useChatStore } from '../../store/useChatStore';
 import { copyText } from '../../lib/clipboard';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { toast } from '../../store/feedback';
+import { AudioDevicePopover, type AudioDevicePopoverKind } from './AudioDevicePopover';
 import { Avatar } from './Avatar';
 import { ChatContextMenu, type ChatContextMenuEntry } from './ChatContextMenu';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -43,6 +44,7 @@ export const ChannelSidebar: React.FC = () => {
   const [voiceCollapsed, setVoiceCollapsed] = useState(false);
   const [soundboardOpen, setSoundboardOpen] = useState(false);
   const [statusMenuOpen, setStatusMenuOpen] = useState(false);
+  const [audioMenu, setAudioMenu] = useState<AudioDevicePopoverKind | null>(null);
   const [groupMenuOpen, setGroupMenuOpen] = useState(false);
   const [channelMenu, setChannelMenu] = useState<{
     x: number;
@@ -57,6 +59,8 @@ export const ChannelSidebar: React.FC = () => {
   const menuRef = useRef<HTMLDivElement>(null);
   const userBarRef = useRef<HTMLDivElement>(null);
   const profileButtonRef = useRef<HTMLButtonElement>(null);
+  const micButtonRef = useRef<HTMLButtonElement>(null);
+  const deafenButtonRef = useRef<HTMLButtonElement>(null);
 
   const setPage = useAppStore((s) => s.setPage);
 
@@ -651,6 +655,23 @@ export const ChannelSidebar: React.FC = () => {
               }}
             />
           )}
+          {audioMenu && (
+            <AudioDevicePopover
+              kind={audioMenu}
+              containerRef={userBarRef}
+              onClose={(restoreFocus) => {
+                const closingKind = audioMenu;
+                setAudioMenu(null);
+                if (restoreFocus) {
+                  if (closingKind === 'input') {
+                    micButtonRef.current?.focus();
+                  } else {
+                    deafenButtonRef.current?.focus();
+                  }
+                }
+              }}
+            />
+          )}
           <div className="chat-user-bar" aria-label="User controls">
             <button
               ref={profileButtonRef}
@@ -660,7 +681,10 @@ export const ChannelSidebar: React.FC = () => {
               aria-expanded={statusMenuOpen}
               aria-label={`Set status for ${myName}`}
               title="Set status"
-              onClick={() => setStatusMenuOpen((v) => !v)}
+              onClick={() => {
+                setAudioMenu(null);
+                setStatusMenuOpen((v) => !v);
+              }}
             >
               <Avatar
                 name={myName}
@@ -677,22 +701,46 @@ export const ChannelSidebar: React.FC = () => {
 
           <div className="chat-user-bar-actions">
             <button
+              ref={micButtonRef}
               type="button"
               className={`icon-button chat-user-btn${muted ? ' is-danger' : ''}`}
               aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
               aria-pressed={muted}
-              title={muted ? 'Unmute' : 'Mute'}
+              aria-haspopup="dialog"
+              aria-expanded={audioMenu === 'input'}
+              title={
+                muted
+                  ? 'Unmute (Right-click for input device)'
+                  : 'Mute (Right-click for input device)'
+              }
               onClick={() => void toggleMute()}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setStatusMenuOpen(false);
+                setAudioMenu((prev) => (prev === 'input' ? null : 'input'));
+              }}
             >
               {muted ? <MicOff size={15} /> : <Mic size={15} />}
             </button>
             <button
+              ref={deafenButtonRef}
               type="button"
               className={`icon-button chat-user-btn${deafened ? ' is-danger' : ''}`}
               aria-label={deafened ? 'Undeafen audio' : 'Deafen audio'}
               aria-pressed={deafened}
-              title={deafened ? 'Undeafen' : 'Deafen'}
+              aria-haspopup="dialog"
+              aria-expanded={audioMenu === 'output'}
+              title={
+                deafened
+                  ? 'Undeafen (Right-click for output device)'
+                  : 'Deafen (Right-click for output device)'
+              }
               onClick={() => void toggleDeafen()}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setStatusMenuOpen(false);
+                setAudioMenu((prev) => (prev === 'output' ? null : 'output'));
+              }}
             >
               {deafened ? <HeadphoneOff size={15} /> : <Headphones size={15} />}
             </button>

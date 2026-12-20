@@ -30,6 +30,21 @@ use crate::transport::{
 /// Prevents stalled receivers or GoP floods from spawning unbounded Tokio tasks.
 const MAX_CONCURRENT_UNI_STREAMS_PER_PEER: usize = 64;
 
+/// Hard maximum wire size of an inbound or outbound voice QUIC datagram (2 KiB).
+pub const MAX_VOICE_DATAGRAM_BYTES: usize = 2048;
+
+/// Hard maximum wire size of an inbound or outbound encoded video GoP frame payload (4 MiB).
+pub const MAX_VIDEO_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Hard maximum wire size of an inbound media control message (64 KiB).
+pub const MAX_CONTROL_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// Hard maximum wire size of an inbound screen-share stereo audio frame (16 KiB).
+pub const MAX_SSAUDIO_FRAME_BYTES: usize = 16 * 1024;
+
+/// Hard maximum wire size of an inbound GoP stream header (4 KiB).
+pub const MAX_GOP_HEADER_BYTES: usize = 4 * 1024;
+
 /// Configuration for [`IrohMediaTransport`].
 #[derive(Debug, Clone)]
 pub struct IrohMediaConfig {
@@ -113,7 +128,14 @@ pub fn send_iroh_voice_datagram(
     connection: &Connection,
     packet: &VoiceDatagramPacket,
 ) -> Result<(), MediaTransportError> {
-    let bytes = Bytes::from(packet.encode_datagram());
+    let raw = packet.encode_datagram();
+    if raw.len() > MAX_VOICE_DATAGRAM_BYTES {
+        return Err(MediaTransportError::Datagram(format!(
+            "voice datagram size {} exceeds {MAX_VOICE_DATAGRAM_BYTES}-byte limit",
+            raw.len()
+        )));
+    }
+    let bytes = Bytes::from(raw);
     connection
         .send_datagram(bytes)
         .map_err(|e| MediaTransportError::Datagram(e.to_string()))
@@ -168,7 +190,10 @@ async fn write_lp_postcard<T: serde::Serialize>(
     Ok(())
 }
 
-async fn read_lp_bytes(stream: &mut RecvStream) -> Result<Option<Vec<u8>>, MediaTransportError> {
+async fn read_lp_bytes(
+    stream: &mut RecvStream,
+    max_len: usize,
+) -> Result<Option<Vec<u8>>, MediaTransportError> {
     let mut len_buf = [0u8; 4];
     match stream.read_exact(&mut len_buf).await {
         Ok(()) => {}
@@ -181,9 +206,9 @@ async fn read_lp_bytes(stream: &mut RecvStream) -> Result<Option<Vec<u8>>, Media
         Err(e) => return Err(MediaTransportError::Stream(e.to_string())),
     }
     let len = u32::from_le_bytes(len_buf) as usize;
-    if len > 64 * 1024 * 1024 {
+    if len > max_len {
         return Err(MediaTransportError::Codec(format!(
-            "incoming frame length {len} exceeds 64 MiB safety cap"
+            "incoming frame length {len} exceeds {max_len}-byte safety cap"
         )));
     }
     let mut buf = vec![0u8; len];
@@ -196,6 +221,19 @@ async fn read_lp_bytes(stream: &mut RecvStream) -> Result<Option<Vec<u8>>, Media
         }
         Err(e) => Err(MediaTransportError::Stream(e.to_string())),
     }
+}
+
+/// Validates that an inbound voice datagram does not exceed [`MAX_VOICE_DATAGRAM_BYTES`]
+/// before decoding.
+fn decode_bounded_voice_datagram(bytes: &[u8]) -> Result<VoiceDatagramPacket, MediaTransportError> {
+    if bytes.len() > MAX_VOICE_DATAGRAM_BYTES {
+        return Err(MediaTransportError::Datagram(format!(
+            "voice datagram size {} exceeds {MAX_VOICE_DATAGRAM_BYTES}-byte limit",
+            bytes.len()
+        )));
+    }
+    VoiceDatagramPacket::decode_datagram(bytes)
+        .map_err(|e| MediaTransportError::Codec(e.to_string()))
 }
 
 /// Incoming `/truongchat/media/1` protocol handler spawning datagram and uni-stream readers.
@@ -257,7 +295,16 @@ fn spawn_connection_readers(
                 dg_conn.close(VarInt::from_u32(RESET_CODE_UNAUTHORIZED), b"revoked");
                 break;
             }
-            if let Ok(mut packet) = VoiceDatagramPacket::decode_datagram(&bytes) {
+            if bytes.len() > MAX_VOICE_DATAGRAM_BYTES {
+                tracing::warn!(
+                    peer = %dg_peer,
+                    len = bytes.len(),
+                    max = MAX_VOICE_DATAGRAM_BYTES,
+                    "dropping oversized voice datagram"
+                );
+                continue;
+            }
+            if let Ok(mut packet) = decode_bounded_voice_datagram(&bytes) {
                 if dg_cipher.require_encryption()
                     || MediaEpochCipher::is_envelope(&packet.opus_payload, MEDIA_VOICE_MAGIC)
                 {
@@ -322,14 +369,16 @@ fn spawn_connection_readers(
                         if !s_access.is_allowed(&from) {
                             return;
                         }
-                        if let Ok(Some(bytes)) = read_lp_bytes(&mut recv).await
+                        if let Ok(Some(bytes)) =
+                            read_lp_bytes(&mut recv, MAX_CONTROL_MESSAGE_BYTES).await
                             && let Ok(message) = postcard::from_bytes::<MediaControlMessage>(&bytes)
                         {
                             let _ = tx.send(ReceivedMediaEvent::ControlMessage { from, message });
                         }
                     }
                     Some(MediaStreamKind::ScreenShareAudio) => {
-                        if let Ok(Some(bytes)) = read_lp_bytes(&mut recv).await
+                        if let Ok(Some(bytes)) =
+                            read_lp_bytes(&mut recv, MAX_SSAUDIO_FRAME_BYTES).await
                             && let Ok(mut frame) =
                                 postcard::from_bytes::<ScreenShareAudioFrame>(&bytes)
                         {
@@ -360,7 +409,9 @@ fn spawn_connection_readers(
                         }
                     }
                     Some(MediaStreamKind::VideoGop) => {
-                        let Ok(Some(header_bytes)) = read_lp_bytes(&mut recv).await else {
+                        let Ok(Some(header_bytes)) =
+                            read_lp_bytes(&mut recv, MAX_GOP_HEADER_BYTES).await
+                        else {
                             return;
                         };
                         let Ok(header) = postcard::from_bytes::<GopStreamHeader>(&header_bytes)
@@ -373,7 +424,7 @@ fn spawn_connection_readers(
                             header,
                         });
                         loop {
-                            match read_lp_bytes(&mut recv).await {
+                            match read_lp_bytes(&mut recv, MAX_VIDEO_FRAME_BYTES).await {
                                 Ok(Some(frame_bytes)) => {
                                     if !s_access.is_allowed(&from) {
                                         break;
@@ -792,6 +843,12 @@ impl IrohMediaTransport {
         } else {
             std::borrow::Cow::Borrowed(frame)
         };
+        if outbound_frame.data.len() > MAX_VIDEO_FRAME_BYTES {
+            return Err(MediaTransportError::Codec(format!(
+                "video frame payload size {} exceeds {MAX_VIDEO_FRAME_BYTES}-byte limit",
+                outbound_frame.data.len()
+            )));
+        }
         match tokio::time::timeout(
             remaining,
             write_lp_postcard(&mut active.stream, outbound_frame.as_ref()),
@@ -1222,5 +1279,98 @@ mod tests {
         // Debug impl never leaks raw key bytes.
         let dbg = format!("{rx_cipher:?}");
         assert!(!dbg.contains("34, 34"));
+    }
+
+    #[tokio::test]
+    async fn oversized_voice_datagram_and_video_frame_are_rejected_cleanly() {
+        // 1. Oversized voice datagram rejected before decoding.
+        let oversized_dg = vec![0xaa; MAX_VOICE_DATAGRAM_BYTES + 1];
+        assert!(
+            decode_bounded_voice_datagram(&oversized_dg).is_err(),
+            "oversized voice datagram must be rejected"
+        );
+
+        let cfg = IrohMediaConfig {
+            use_relays: false,
+            gop_ttl: DEFAULT_GOP_TTL,
+        };
+        let sender = IrohMediaTransport::start(rand_secret(), cfg.clone())
+            .await
+            .expect("sender");
+        let receiver = IrohMediaTransport::start(rand_secret(), cfg)
+            .await
+            .expect("receiver");
+        let mut rx_events = receiver.take_event_rx().unwrap();
+
+        let rx_pid = sender
+            .connect_peer(receiver.endpoint_addr())
+            .await
+            .expect("connect");
+
+        // 2. Oversized outbound voice datagram rejected cleanly.
+        let big_pkt = VoiceDatagramPacket {
+            version: truongchat_protocol::VOICE_DATAGRAM_VERSION,
+            flags: 0,
+            sequence: 1,
+            timestamp_samples: 0,
+            epoch_id: 1,
+            sender_ssrc: 42,
+            opus_payload: vec![0x11; MAX_VOICE_DATAGRAM_BYTES],
+        };
+        assert!(sender.send_voice_datagram(&rx_pid, &big_pkt).await.is_err());
+
+        // 3. Oversized outbound video frame rejected cleanly.
+        let big_frame = EncodedVideoFrame {
+            track_rung: StreamQualityRung::Primary4k60,
+            gop_id: 1,
+            frame_index: 0,
+            is_keyframe: true,
+            codec: VideoCodec::H264,
+            width: 1920,
+            height: 1080,
+            pts_us: 0,
+            data: vec![0x22; MAX_VIDEO_FRAME_BYTES + 1],
+        };
+        assert!(sender.send_video_frame(&rx_pid, &big_frame).await.is_err());
+
+        // 4. Malicious peer claiming a >4 MiB GoP frame length prefix on the wire is rejected
+        //    before allocating or emitting VideoFrame!
+        let conn = sender.peer_connection(&rx_pid).expect("conn");
+        let mut uni = conn.open_uni().await.expect("open_uni");
+        uni.write_all(&[MediaStreamKind::VideoGop as u8])
+            .await
+            .expect("write kind");
+        let header = GopStreamHeader {
+            gop_id: 7,
+            rung: StreamQualityRung::Primary4k60,
+            codec: VideoCodec::H264,
+            width: 1920,
+            height: 1080,
+            ttl_ms: 500,
+        };
+        write_lp_postcard(&mut uni, &header).await.expect("header");
+        let bad_len = ((MAX_VIDEO_FRAME_BYTES + 1024) as u32).to_le_bytes();
+        uni.write_all(&bad_len).await.expect("write bad len");
+        let _ = uni.finish();
+
+        let mut saw_video_frame = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(50), rx_events.recv()).await {
+                Ok(Some(ReceivedMediaEvent::VideoFrame { .. })) => {
+                    saw_video_frame = true;
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(
+            !saw_video_frame,
+            "malicious >4 MiB video frame length prefix must never emit VideoFrame"
+        );
+
+        let _ = sender.shutdown().await;
+        let _ = receiver.shutdown().await;
     }
 }

@@ -1394,3 +1394,427 @@ async fn live_two_peer_voice_and_remote_video_e2e() {
     let _ = std::fs::remove_dir_all(&alice_dir);
     let _ = std::fs::remove_dir_all(&bob_dir);
 }
+
+#[tokio::test]
+async fn three_peer_multihop_video_relay_e2e() {
+    let alice_dir = unique_temp_dir("relay-alice");
+    let bob_dir = unique_temp_dir("relay-bob");
+    let charlie_dir = unique_temp_dir("relay-charlie");
+
+    let alice_store: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let bob_store: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let charlie_store: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+
+    let mut alice = PeerHarness::start(alice_dir.clone(), Arc::clone(&alice_store), "alice").await;
+    let mut bob = PeerHarness::start(bob_dir.clone(), Arc::clone(&bob_store), "bob").await;
+    let charlie =
+        PeerHarness::start(charlie_dir.clone(), Arc::clone(&charlie_store), "charlie").await;
+
+    let DaemonResponse::Identity(alice_id) = alice.req(DaemonRequest::GetIdentity).await else {
+        panic!("expected alice identity");
+    };
+    let DaemonResponse::Identity(bob_id) = bob.req(DaemonRequest::GetIdentity).await else {
+        panic!("expected bob identity");
+    };
+    let DaemonResponse::Identity(charlie_id) = charlie.req(DaemonRequest::GetIdentity).await else {
+        panic!("expected charlie identity");
+    };
+
+    // 1. Alice creates group; Bob joins via Alice's invite; Charlie joins via Bob's invite
+    //    so Bob explicitly knows Alice AND Charlie explicitly knows Bob.
+    let DaemonResponse::GroupCreated(group) = alice
+        .req(DaemonRequest::CreateGroup {
+            name: "MultiHop Relay Squad".into(),
+            description: Some("3-peer k=2 relay E2E".into()),
+        })
+        .await
+    else {
+        panic!("expected GroupCreated");
+    };
+    let group_id = group.id.clone();
+    let DaemonResponse::Channels(channels) = alice
+        .req(DaemonRequest::ListChannels {
+            group_id: group_id.clone(),
+        })
+        .await
+    else {
+        panic!("expected channels");
+    };
+    let voice_ch = channels
+        .iter()
+        .find(|c| c.kind == ChannelKind::Voice)
+        .expect("default voice channel")
+        .clone();
+
+    let DaemonResponse::InviteTicket {
+        ticket: alice_ticket,
+        ..
+    } = alice
+        .req(DaemonRequest::CreateInviteTicket {
+            group_id: group_id.clone(),
+            ttl_secs: 300,
+        })
+        .await
+    else {
+        panic!("expected alice invite");
+    };
+    assert!(matches!(
+        bob.req(DaemonRequest::JoinGroupByTicket {
+            ticket: alice_ticket
+        })
+        .await,
+        DaemonResponse::GroupCreated(_)
+    ));
+
+    // Wait for Bob to be promoted as active member before issuing Charlie's invite.
+    wait_for(
+        Duration::from_secs(15),
+        "alice and bob see 2 members",
+        || async {
+            let a_ok = matches!(
+                alice.req(DaemonRequest::ListMembers { group_id: group_id.clone() }).await,
+                DaemonResponse::Members(ref m) if m.len() == 2
+            );
+            let b_ok = matches!(
+                bob.req(DaemonRequest::ListMembers { group_id: group_id.clone() }).await,
+                DaemonResponse::Members(ref m) if m.len() == 2
+            );
+            a_ok && b_ok
+        },
+    )
+    .await;
+
+    // Promote Bob to Admin so Bob can admit Charlie directly as Charlie's Level-1 bootstrap peer.
+    assert_eq!(
+        alice
+            .req(DaemonRequest::SetMemberRole {
+                group_id: group_id.clone(),
+                target_peer: bob_id.peer_id.clone(),
+                role: truongchat_protocol::MemberRole::Admin,
+            })
+            .await,
+        DaemonResponse::Ack
+    );
+    wait_for(
+        Duration::from_secs(15),
+        "bob sees Admin role",
+        || async {
+            matches!(
+                bob.req(DaemonRequest::ListMembers { group_id: group_id.clone() }).await,
+                DaemonResponse::Members(ref m)
+                    if m.iter().any(|r| r.peer_id == bob_id.peer_id && r.role == truongchat_protocol::MemberRole::Admin)
+            )
+        },
+    )
+    .await;
+
+    let DaemonResponse::InviteTicket {
+        ticket: bob_ticket, ..
+    } = bob
+        .req(DaemonRequest::CreateInviteTicket {
+            group_id: group_id.clone(),
+            ttl_secs: 300,
+        })
+        .await
+    else {
+        panic!("expected bob invite");
+    };
+    assert!(matches!(
+        charlie
+            .req(DaemonRequest::JoinGroupByTicket { ticket: bob_ticket })
+            .await,
+        DaemonResponse::GroupCreated(_)
+    ));
+
+    wait_for(
+        Duration::from_secs(15),
+        "all 3 peers see 3 members",
+        || async {
+            let a_ok = matches!(
+                alice.req(DaemonRequest::ListMembers { group_id: group_id.clone() }).await,
+                DaemonResponse::Members(ref m) if m.len() == 3
+            );
+            let b_ok = matches!(
+                bob.req(DaemonRequest::ListMembers { group_id: group_id.clone() }).await,
+                DaemonResponse::Members(ref m) if m.len() == 3
+            );
+            let c_ok = matches!(
+                charlie.req(DaemonRequest::ListMembers { group_id: group_id.clone() }).await,
+                DaemonResponse::Members(ref m) if m.len() == 3
+            );
+            a_ok && b_ok && c_ok
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // 2. All 3 join Lounge voice channel.
+    for (name, p) in [("alice", &alice), ("bob", &bob), ("charlie", &charlie)] {
+        assert!(
+            matches!(
+                p.req(DaemonRequest::JoinVoiceChannel {
+                    group_id: group_id.clone(),
+                    channel_id: voice_ch.id.clone(),
+                })
+                .await,
+                DaemonResponse::VoiceJoined(_)
+            ),
+            "{name} failed to join Lounge"
+        );
+    }
+
+    let caps = ViewerCodecCapabilities {
+        supports_av1_hw: true,
+        supports_hevc_hw: true,
+        supports_h264_hw: true,
+        max_width: 3840,
+        max_height: 2160,
+    };
+
+    // 3. Alice starts streaming; Bob watches Alice directly and verifies Bob receives TCV1 keyframe.
+    let mut bob_ws =
+        connect_loopback_ws(&bob.ready.loopback_ws_url, &bob.ready.loopback_ws_token).await;
+    let mut charlie_ws = connect_loopback_ws(
+        &charlie.ready.loopback_ws_url,
+        &charlie.ready.loopback_ws_token,
+    )
+    .await;
+
+    assert_eq!(
+        alice
+            .req(DaemonRequest::StartScreenShareWithConfig {
+                group_id: group_id.clone(),
+                channel_id: voice_ch.id.clone(),
+                config: ScreenShareConfig {
+                    source_id: "display:0".into(),
+                    include_app_audio: false,
+                    target_fps: 30,
+                    max_bitrate_kbps: 12_000,
+                    preferred_codec: VideoCodec::Hevc,
+                    hdr_to_sdr: false,
+                },
+            })
+            .await,
+        DaemonResponse::Ack
+    );
+
+    assert_eq!(
+        bob.req(DaemonRequest::WatchStream {
+            group_id: group_id.clone(),
+            channel_id: voice_ch.id.clone(),
+            streamer_peer_id: alice_id.peer_id.clone(),
+            capabilities: caps.clone(),
+        })
+        .await,
+        DaemonResponse::Ack
+    );
+
+    let bob_kf = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let (opcode, payload) = read_server_ws_frame(&mut bob_ws).await;
+            if opcode == 0x02
+                && let Ok(pkt) = LoopbackVideoPacket::decode_ws_binary(&payload)
+                && pkt.is_keyframe
+            {
+                return pkt;
+            }
+        }
+    })
+    .await
+    .expect("Bob must receive Alice's TCV1 keyframe");
+    assert!(bob_kf.is_keyframe);
+
+    // 4. Charlie subscribes to Bob (Level-1 relay, NOT Alice!).
+    //    Bob must accept Charlie as a Level-2 child, forward PliKeyframeRequest upstream to Alice,
+    //    and relay Alice's TCMV GoP frames downstream to Charlie!
+    assert_eq!(
+        charlie
+            .req(DaemonRequest::WatchStream {
+                group_id: group_id.clone(),
+                channel_id: voice_ch.id.clone(),
+                streamer_peer_id: bob_id.peer_id.clone(),
+                capabilities: caps,
+            })
+            .await,
+        DaemonResponse::Ack
+    );
+
+    let _bob_added_charlie = recv_matching_event(
+        &mut bob.events,
+        Duration::from_secs(15),
+        "bob registers charlie in relay tree",
+        |evt| {
+            matches!(
+                evt,
+                DaemonEvent::RelayTreeUpdated(tree)
+                    if tree.nodes.iter().any(|n| n.peer_id == charlie_id.peer_id)
+            )
+        },
+    )
+    .await;
+
+    let charlie_kf = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let (opcode, payload) = read_server_ws_frame(&mut charlie_ws).await;
+            if opcode == 0x02
+                && let Ok(pkt) = LoopbackVideoPacket::decode_ws_binary(&payload)
+                && pkt.is_keyframe
+            {
+                return pkt;
+            }
+        }
+    })
+    .await
+    .expect("Charlie must receive Alice's live TCV1 keyframe relayed via Bob");
+    assert!(charlie_kf.is_keyframe);
+    assert!(!charlie_kf.payload.is_empty());
+
+    // 5. Charlie stops watching -> Bob cleanly unsubscribes Charlie from Bob's relay tree.
+    assert_eq!(
+        charlie.req(DaemonRequest::StopWatchingStream).await,
+        DaemonResponse::Ack
+    );
+    let _bob_removed_charlie = recv_matching_event(
+        &mut bob.events,
+        Duration::from_secs(15),
+        "bob removes charlie after StopWatchingStream",
+        |evt| {
+            matches!(
+                evt,
+                DaemonEvent::RelayTreeUpdated(tree)
+                    if !tree.nodes.iter().any(|n| n.peer_id == charlie_id.peer_id)
+            )
+        },
+    )
+    .await;
+
+    // 6. Bob stops watching -> Alice cleanly removes Bob from Alice's relay tree.
+    assert_eq!(
+        bob.req(DaemonRequest::StopWatchingStream).await,
+        DaemonResponse::Ack
+    );
+    let _alice_removed_bob = recv_matching_event(
+        &mut alice.events,
+        Duration::from_secs(15),
+        "alice removes bob after StopWatchingStream",
+        |evt| {
+            matches!(
+                evt,
+                DaemonEvent::RelayTreeUpdated(tree)
+                    if !tree.nodes.iter().any(|n| n.peer_id == bob_id.peer_id)
+            )
+        },
+    )
+    .await;
+
+    drop(charlie_ws);
+    drop(bob_ws);
+    charlie.shutdown().await;
+    bob.shutdown().await;
+    alice.shutdown().await;
+    let _ = std::fs::remove_dir_all(&charlie_dir);
+    let _ = std::fs::remove_dir_all(&bob_dir);
+    let _ = std::fs::remove_dir_all(&alice_dir);
+}
+
+#[tokio::test]
+async fn dos_bounds_reject_oversized_messages_names_and_excess_channels() {
+    let dir = unique_temp_dir("dos-bounds");
+    let store: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let peer = PeerHarness::start(dir.clone(), store, "dos-peer").await;
+
+    // 1. Oversized group name (>64 chars) rejected cleanly.
+    let bad_group = peer
+        .req(DaemonRequest::CreateGroup {
+            name: "g".repeat(truongchat_protocol::MAX_GROUP_NAME_LEN + 1),
+            description: None,
+        })
+        .await;
+    assert!(
+        matches!(bad_group, DaemonResponse::Error { .. }),
+        "oversized group name must be rejected, got {bad_group:?}"
+    );
+
+    let DaemonResponse::GroupCreated(group) = peer
+        .req(DaemonRequest::CreateGroup {
+            name: "Bounded Squad".into(),
+            description: None,
+        })
+        .await
+    else {
+        panic!("expected GroupCreated");
+    };
+    let group_id = group.id.clone();
+
+    let DaemonResponse::Channels(init_channels) = peer
+        .req(DaemonRequest::ListChannels {
+            group_id: group_id.clone(),
+        })
+        .await
+    else {
+        panic!("expected ListChannels");
+    };
+    let general_id = init_channels[0].id.clone();
+
+    // 2. Oversized message body (> MAX_MESSAGE_BYTES) rejected cleanly.
+    let big_msg = peer
+        .req(DaemonRequest::SendMessage {
+            group_id: group_id.clone(),
+            channel_id: general_id.clone(),
+            content: "x".repeat(truongchat_protocol::MAX_MESSAGE_BYTES + 1),
+            reply_to: None,
+            attachments: Vec::new(),
+            link_preview: None,
+        })
+        .await;
+    assert!(
+        matches!(big_msg, DaemonResponse::Error { ref code, .. } if code == "message_too_large"),
+        "oversized message must be rejected, got {big_msg:?}"
+    );
+
+    // 3. Oversized channel name (>48 chars) rejected cleanly.
+    let bad_channel = peer
+        .req(DaemonRequest::CreateChannel {
+            group_id: group_id.clone(),
+            name: "c".repeat(truongchat_protocol::MAX_CHANNEL_NAME_LEN + 1),
+            kind: ChannelKind::Text,
+            topic: None,
+        })
+        .await;
+    assert!(
+        matches!(bad_channel, DaemonResponse::Error { .. }),
+        "oversized channel name must be rejected, got {bad_channel:?}"
+    );
+
+    // 4. Create channels up to MAX_CHANNELS_PER_GROUP (50), then verify the 51st is rejected cleanly!
+    let existing = init_channels.len();
+    for i in existing..truongchat_protocol::MAX_CHANNELS_PER_GROUP {
+        let resp = peer
+            .req(DaemonRequest::CreateChannel {
+                group_id: group_id.clone(),
+                name: format!("ch-{i}"),
+                kind: ChannelKind::Text,
+                topic: None,
+            })
+            .await;
+        assert!(
+            matches!(resp, DaemonResponse::ChannelCreated(_)),
+            "channel {i} within limit should succeed, got {resp:?}"
+        );
+    }
+    let extra_ch = peer
+        .req(DaemonRequest::CreateChannel {
+            group_id,
+            name: "one-too-many".into(),
+            kind: ChannelKind::Text,
+            topic: None,
+        })
+        .await;
+    assert!(
+        matches!(extra_ch, DaemonResponse::Error { ref code, .. } if code == "channel_limit_reached"),
+        "51st channel must be rejected cleanly, got {extra_ch:?}"
+    );
+
+    peer.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

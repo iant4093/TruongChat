@@ -16,11 +16,12 @@ use truongchat_protocol::{
     ConnectionHealth, CustomEmote, DaemonEvent, DaemonRequest, DaemonResponse, DaemonStatus,
     DeviceId, DevicePairingChallenge, DeviceRecord, EpochId, GroupId, GroupSummary,
     IdentityRecoveryBundle, InviteTicket, LocalIdentitySummary, MAX_ATTACHMENTS_PER_MESSAGE,
-    MAX_EMOTE_NAME_LEN, MAX_GROUP_MEMBERS, MAX_LINK_PREVIEW_THUMB_BYTES, MAX_MESSAGE_BYTES,
-    MemberRecord, MemberRole, MessageId, PROTOCOL_VERSION, PeerId, PeerSafetyNumber,
-    ReactionSummary, ReactionUpdate, ScreenShareConfig, SearchResult, SignatureHex, SoundboardClip,
-    StorageQuotaConfig, UserProfile, UserStatus, VideoCodec, VoiceConfig, VoicePresenceSnapshot,
-    VoiceRosterEntry, X25519PublicKey,
+    MAX_CHANNEL_NAME_LEN, MAX_CHANNELS_PER_GROUP, MAX_EMOTE_NAME_LEN, MAX_EMOTES_PER_GROUP,
+    MAX_GROUP_MEMBERS, MAX_GROUP_NAME_LEN, MAX_LINK_PREVIEW_THUMB_BYTES, MAX_MESSAGE_BYTES,
+    MAX_SOUNDBOARD_CLIPS_PER_GROUP, MemberRecord, MemberRole, MessageId, PROTOCOL_VERSION, PeerId,
+    PeerSafetyNumber, ReactionSummary, ReactionUpdate, ScreenShareConfig, SearchResult,
+    SignatureHex, SoundboardClip, StorageQuotaConfig, UserProfile, UserStatus, VideoCodec,
+    VoiceConfig, VoicePresenceSnapshot, VoiceRosterEntry, X25519PublicKey,
 };
 use truongchat_state_crdt::{AppVault, MemorySecretStore, StateCrdtError, compute_safety_number};
 
@@ -362,6 +363,14 @@ impl LocalDaemonBackend {
                 if trimmed.is_empty() {
                     return Self::err("invalid_name", "Please enter a group name.");
                 }
+                if trimmed.chars().count() > MAX_GROUP_NAME_LEN
+                    || trimmed.len() > MAX_GROUP_NAME_LEN * 4
+                {
+                    return Self::err(
+                        "invalid_name",
+                        format!("Group name must be {MAX_GROUP_NAME_LEN} characters or fewer."),
+                    );
+                }
                 let now = unix_now_ms();
                 let group_id = GroupId::generate();
                 let text_ch = ChannelMeta {
@@ -621,7 +630,15 @@ impl LocalDaemonBackend {
             } => {
                 let trimmed = name.trim();
                 if trimmed.is_empty() {
-                    return Self::err("invalid_name", "Channel name cannot be empty");
+                    return Self::err("invalid_name", "Channel name cannot be empty.");
+                }
+                if trimmed.chars().count() > MAX_CHANNEL_NAME_LEN
+                    || trimmed.len() > MAX_CHANNEL_NAME_LEN * 4
+                {
+                    return Self::err(
+                        "invalid_name",
+                        format!("Channel name must be {MAX_CHANNEL_NAME_LEN} characters or fewer."),
+                    );
                 }
                 let channel = {
                     let mut state = self.state.write();
@@ -638,6 +655,14 @@ impl LocalDaemonBackend {
                         return Self::err(
                             "forbidden",
                             "Insufficient permissions to create channel",
+                        );
+                    }
+                    if group.channels.len() >= MAX_CHANNELS_PER_GROUP {
+                        return Self::err(
+                            "channel_limit_reached",
+                            format!(
+                                "This group already has the maximum of {MAX_CHANNELS_PER_GROUP} channels."
+                            ),
                         );
                     }
                     let position = group.channels.len() as u32;
@@ -1126,10 +1151,13 @@ impl LocalDaemonBackend {
                 mime_type,
             } => {
                 let trimmed = name.trim();
-                if trimmed.is_empty() || trimmed.len() > MAX_EMOTE_NAME_LEN {
+                if trimmed.is_empty()
+                    || trimmed.chars().count() > MAX_EMOTE_NAME_LEN
+                    || trimmed.len() > MAX_EMOTE_NAME_LEN * 4
+                {
                     return Self::err(
                         "invalid_emote_name",
-                        format!("Emote name must be 1..={MAX_EMOTE_NAME_LEN} characters"),
+                        format!("Emote name must be 1 to {MAX_EMOTE_NAME_LEN} characters."),
                     );
                 }
                 let mut state = self.state.write();
@@ -1137,6 +1165,14 @@ impl LocalDaemonBackend {
                 let Some(group) = state.groups.get_mut(&group_id) else {
                     return Self::err("group_not_found", "Group not found");
                 };
+                if group.emotes.len() >= MAX_EMOTES_PER_GROUP {
+                    return Self::err(
+                        "emote_limit_reached",
+                        format!(
+                            "This group already has the maximum of {MAX_EMOTES_PER_GROUP} custom emotes."
+                        ),
+                    );
+                }
                 group.emotes.push(CustomEmote {
                     id: uuid::Uuid::now_v7().to_string(),
                     group_id,
@@ -1440,7 +1476,17 @@ impl LocalDaemonBackend {
             } => {
                 let trimmed = name.trim();
                 if trimmed.is_empty() {
-                    return Self::err("invalid_name", "Soundboard clip name cannot be empty");
+                    return Self::err("invalid_name", "Soundboard clip name cannot be empty.");
+                }
+                if trimmed.chars().count() > MAX_CHANNEL_NAME_LEN
+                    || trimmed.len() > MAX_CHANNEL_NAME_LEN * 4
+                {
+                    return Self::err(
+                        "invalid_name",
+                        format!(
+                            "Soundboard clip name must be {MAX_CHANNEL_NAME_LEN} characters or fewer."
+                        ),
+                    );
                 }
                 let hash = blake3::hash(file_path.as_bytes());
                 let clip = SoundboardClip {
@@ -1454,6 +1500,14 @@ impl LocalDaemonBackend {
                 };
                 let mut state = self.state.write();
                 let clips = state.soundboard_clips.entry(group_id).or_default();
+                if clips.len() >= MAX_SOUNDBOARD_CLIPS_PER_GROUP {
+                    return Self::err(
+                        "soundboard_limit_reached",
+                        format!(
+                            "This group already has the maximum of {MAX_SOUNDBOARD_CLIPS_PER_GROUP} soundboard clips."
+                        ),
+                    );
+                }
                 if is_join_sound {
                     for existing in clips.iter_mut() {
                         existing.is_join_sound = false;

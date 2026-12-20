@@ -7,6 +7,7 @@ import {
   parseMarkdown,
   type InlineToken,
 } from '../../lib/markdown';
+import { copyText } from '../../lib/clipboard';
 import { openExternalUrl } from '../../lib/daemonClient';
 import { toast } from '../../store/feedback';
 
@@ -126,6 +127,92 @@ LinkPreviewCard.displayName = 'LinkPreviewCard';
 
 const MAX_HIGHLIGHT_LINES = 500;
 const MAX_HIGHLIGHT_LINE_LEN = 2000;
+const COPY_RESET_MS = 1500;
+
+const CodeBlock: React.FC<{
+  lang: string;
+  code: string;
+  keyPrefix: string;
+}> = React.memo(({ lang, code, keyPrefix }) => {
+  const [copied, setCopied] = React.useState(false);
+  const resetTimerRef = React.useRef<number | null>(null);
+  const mountedRef = React.useRef(true);
+
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (resetTimerRef.current !== null) {
+        window.clearTimeout(resetTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopy = async (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    const ok = await copyText(code);
+    if (!mountedRef.current) return;
+    if (!ok) {
+      toast.error('Could not copy code');
+      return;
+    }
+    setCopied(true);
+    if (resetTimerRef.current !== null) {
+      window.clearTimeout(resetTimerRef.current);
+    }
+    resetTimerRef.current = window.setTimeout(() => {
+      resetTimerRef.current = null;
+      if (mountedRef.current) {
+        setCopied(false);
+      }
+    }, COPY_RESET_MS);
+  };
+
+  const lines = React.useMemo(() => code.split('\n'), [code]);
+  const label = lang.trim() || 'code';
+
+  return (
+    <div className="chat-codeblock">
+      <div className="chat-codeblock-header">
+        <span className="chat-codeblock-lang">{label}</span>
+        <button
+          type="button"
+          className={`chat-codeblock-copy-btn${copied ? ' is-copied' : ''}`}
+          aria-label={copied ? 'Copied code block' : 'Copy code block'}
+          onClick={(e) => void handleCopy(e)}
+        >
+          <span>{copied ? 'Copied!' : 'Copy'}</span>
+        </button>
+      </div>
+      <pre>
+        <code>
+          {lines.map((line, lIdx) => {
+            const shouldHighlight =
+              lIdx < MAX_HIGHLIGHT_LINES && line.length <= MAX_HIGHLIGHT_LINE_LEN;
+            return (
+              <div key={`${keyPrefix}-l-${lIdx}`}>
+                {shouldHighlight ? (
+                  highlightCodeLine(line, lang).map((span, sIdx) => (
+                    <span
+                      key={`${keyPrefix}-s-${lIdx}-${sIdx}`}
+                      className={`tok-${span.kind}`}
+                    >
+                      {span.text}
+                    </span>
+                  ))
+                ) : (
+                  <span className="tok-plain">{line}</span>
+                )}
+                {line.length === 0 ? '\n' : null}
+              </div>
+            );
+          })}
+        </code>
+      </pre>
+    </div>
+  );
+});
+CodeBlock.displayName = 'CodeBlock';
 
 export const MessageContent: React.FC<{
   content: string;
@@ -143,38 +230,8 @@ export const MessageContent: React.FC<{
       {blocks.map((block, bIdx) => {
         const key = `b-${bIdx}`;
         if (block.type === 'codeblock') {
-          const lines = block.code.split('\n');
           return (
-            <div key={key} className="chat-codeblock">
-              <div className="chat-codeblock-header">
-                <span>{block.lang || 'text'}</span>
-              </div>
-              <pre>
-                <code>
-                  {lines.map((line, lIdx) => {
-                    const shouldHighlight =
-                      lIdx < MAX_HIGHLIGHT_LINES && line.length <= MAX_HIGHLIGHT_LINE_LEN;
-                    return (
-                      <div key={`${key}-l-${lIdx}`}>
-                        {shouldHighlight ? (
-                          highlightCodeLine(line, block.lang).map((span, sIdx) => (
-                            <span
-                              key={`${key}-s-${lIdx}-${sIdx}`}
-                              className={`tok-${span.kind}`}
-                            >
-                              {span.text}
-                            </span>
-                          ))
-                        ) : (
-                          <span className="tok-plain">{line}</span>
-                        )}
-                        {line.length === 0 ? '\n' : null}
-                      </div>
-                    );
-                  })}
-                </code>
-              </pre>
-            </div>
+            <CodeBlock key={key} lang={block.lang} code={block.code} keyPrefix={key} />
           );
         }
         if (block.type === 'blockquote') {

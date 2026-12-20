@@ -994,3 +994,291 @@ fn test6_gossip_wire_envelopes_hide_all_metadata_from_outsiders() {
     assert_ne!(&e1[12..24], &e2[12..24], "96-bit nonces must never repeat");
     let _ = PeerId::from_bytes([0u8; 32]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_honest_member_catches_up_after_epoch_rotation_while_kicked_peer_stays_locked_out()
+{
+    let bob_dir = std::env::temp_dir().join(format!(
+        "tc-offline-epoch-catchup-bob-{}-{}",
+        std::process::id(),
+        uuid::Uuid::now_v7()
+    ));
+    let _ = std::fs::remove_dir_all(&bob_dir);
+    std::fs::create_dir_all(&bob_dir).unwrap();
+
+    let alice_dir = std::env::temp_dir().join(format!(
+        "tc-offline-epoch-catchup-alice-{}-{}",
+        std::process::id(),
+        uuid::Uuid::now_v7()
+    ));
+    let _ = std::fs::remove_dir_all(&alice_dir);
+    std::fs::create_dir_all(&alice_dir).unwrap();
+
+    let alice_storage_key = truongchat_state_crdt::StorageKey::generate();
+    let alice_identity = LocalIdentity::generate(DeviceId::generate());
+    let alice_state = Arc::new(
+        StateStore::open_encrypted(
+            &alice_dir,
+            alice_identity.peer_id(),
+            alice_storage_key.clone(),
+        )
+        .unwrap(),
+    );
+    let alice = TruongP2pService::start(
+        alice_identity.clone(),
+        UserProfile {
+            display_name: "Alice".into(),
+            status: UserStatus::Online,
+            ..Default::default()
+        },
+        Arc::clone(&alice_state),
+        loopback_config(),
+    )
+    .await
+    .unwrap();
+
+    let bob_storage_key = truongchat_state_crdt::StorageKey::generate();
+    let bob_identity = LocalIdentity::generate(DeviceId::generate());
+    let bob_state = Arc::new(
+        StateStore::open_encrypted(&bob_dir, bob_identity.peer_id(), bob_storage_key.clone())
+            .unwrap(),
+    );
+    let bob = TruongP2pService::start(
+        bob_identity.clone(),
+        UserProfile {
+            display_name: "Bob".into(),
+            status: UserStatus::Online,
+            ..Default::default()
+        },
+        bob_state,
+        loopback_config(),
+    )
+    .await
+    .unwrap();
+
+    let carol = start_service("Carol").await;
+    let carol_peer_id = carol.identity_summary().peer_id;
+    let alice_addr = alice.node().endpoint_addr();
+
+    // 1. Alice creates group at epoch 1; Bob and Carol both join.
+    let group = alice
+        .create_group("Epoch Catchup Vault".into(), Some("Offline test".into()))
+        .await
+        .unwrap();
+    let general = alice.list_channels(&group.id).unwrap()[0].clone();
+    let (ticket, _) = alice.create_invite_ticket(&group.id, 600).unwrap();
+
+    bob.join_group_by_ticket(&ticket).await.unwrap();
+    carol.join_group_by_ticket(&ticket).await.unwrap();
+    bob.record_known_peer_addr(&group.id, &alice_addr).unwrap();
+
+    // Verify all 3 see epoch 1 and pre-kick message.
+    let pre_kick = alice
+        .send_message(
+            group.id.clone(),
+            general.id.clone(),
+            "PRE_KICK_EPOCH1_HELLO".into(),
+            None,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    bob.sync_group_and_active_shards(&group.id, alice_addr.clone())
+        .await
+        .unwrap();
+    carol
+        .sync_group_and_active_shards(&group.id, alice_addr.clone())
+        .await
+        .unwrap();
+    assert!(
+        bob.get_messages(&group.id, &general.id, None, 20)
+            .unwrap()
+            .0
+            .iter()
+            .any(|m| m.id == pre_kick.id)
+    );
+
+    // 2. Bob goes completely offline (shuts down service & closes encrypted StateStore).
+    bob.shutdown().await.unwrap();
+    drop(bob);
+
+    // 3. While Bob is offline, Alice kicks Carol -> rotates to epoch 2 (bundle wrapped for Alice + Bob ONLY).
+    alice
+        .kick_member(&group.id, carol_peer_id.clone(), Some("revoked".into()))
+        .await
+        .unwrap();
+    let (alice_epoch, _) = alice.state().current_epoch_key(&group.id).unwrap().unwrap();
+    assert_eq!(alice_epoch, EpochId(2));
+
+    // Verify persisted EpochKeyBundle is encrypted at rest on Alice's disk (`TCAT` header, zero raw PeerId leaks).
+    let stored_bundle = alice
+        .state()
+        .latest_epoch_key_bundle(&group.id)
+        .unwrap()
+        .expect("epoch 2 bundle must be persisted");
+    assert_eq!(stored_bundle.epoch_id, EpochId(2));
+    assert!(
+        stored_bundle
+            .wrapped_keys
+            .iter()
+            .any(|w| w.recipient_peer_id == bob_identity.peer_id()),
+        "epoch 2 bundle must include offline honest member Bob"
+    );
+    assert!(
+        !stored_bundle
+            .wrapped_keys
+            .iter()
+            .any(|w| w.recipient_peer_id == carol_peer_id),
+        "epoch 2 bundle must exclude kicked Carol"
+    );
+    let alice_db_bytes = std::fs::read(alice_dir.join("truongchat.db")).unwrap();
+    assert!(
+        !contains_subslice(&alice_db_bytes, bob_identity.peer_id().as_str().as_bytes()),
+        "persisted group_epoch_bundles must be encrypted at rest via StorageKey"
+    );
+
+    // Alice sends TWO post-kick messages encrypted strictly under epoch 2!
+    let secret_a = "POST_KICK_EPOCH2_SECRET_ALPHA";
+    let secret_b = "POST_KICK_EPOCH2_SECRET_BETA";
+    alice
+        .send_message(
+            group.id.clone(),
+            general.id.clone(),
+            secret_a.into(),
+            None,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    alice
+        .send_message(
+            group.id.clone(),
+            general.id.clone(),
+            secret_b.into(),
+            None,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 4. Kicked Carol tries GroupSnapshotSync & DeltaSync -> strictly rejected!
+    let carol_snap_resp = raw_sync_rpc(
+        &carol,
+        alice_addr.clone(),
+        &SyncRpcRequest::GroupSnapshotSync {
+            group_id: group.id.clone(),
+            requester_id: carol_peer_id.clone(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(carol_snap_resp, SyncRpcResponse::Error { .. }),
+        "kicked Carol must be rejected on GroupSnapshotSync, got {carol_snap_resp:?}"
+    );
+    let shard = ShardKey::new(
+        group.id.clone(),
+        general.id.clone(),
+        year_month_from_timestamp_ms(now_ms()),
+    )
+    .unwrap();
+    let carol_delta_resp = raw_sync_rpc(
+        &carol,
+        alice_addr.clone(),
+        &SyncRpcRequest::DeltaSync {
+            group_id: group.id.clone(),
+            shard,
+            requester_id: carol_peer_id.clone(),
+            remote_version_vector: Vec::new(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(carol_delta_resp, SyncRpcResponse::Error { .. }),
+        "kicked Carol must be rejected on DeltaSync, got {carol_delta_resp:?}"
+    );
+    let carol_msgs = carol
+        .get_messages(&group.id, &general.id, None, 50)
+        .unwrap()
+        .0;
+    assert!(
+        carol_msgs
+            .iter()
+            .all(|m| !m.content.contains(secret_a) && !m.content.contains(secret_b)),
+        "kicked Carol must NEVER decrypt post-kick epoch 2 messages"
+    );
+
+    // 5. Bob reopens TruongChat from disk using the exact same encrypted StateStore + identity!
+    let bob_reopened_state = Arc::new(
+        StateStore::open_encrypted(&bob_dir, bob_identity.peer_id(), bob_storage_key).unwrap(),
+    );
+    let bob_reopened = TruongP2pService::start(
+        bob_identity.clone(),
+        UserProfile {
+            display_name: "Bob".into(),
+            status: UserStatus::Online,
+            ..Default::default()
+        },
+        bob_reopened_state,
+        loopback_config(),
+    )
+    .await
+    .unwrap();
+    // Wait for automatic startup anti-entropy catch-up (and verify explicitly via sync call).
+    bob_reopened
+        .sync_group_and_active_shards(&group.id, alice_addr.clone())
+        .await
+        .unwrap();
+
+    // Verify Bob seamlessly unwrapped epoch 2, knows Carol is revoked, and decrypted ALL post-kick messages!
+    let (bob_epoch, _) = bob_reopened
+        .state()
+        .current_epoch_key(&group.id)
+        .unwrap()
+        .expect("Bob must have epoch 2 key after catch-up");
+    assert_eq!(bob_epoch, EpochId(2), "Bob must catch up to epoch 2");
+    assert!(
+        bob_reopened
+            .state()
+            .revoked_peers(&group.id)
+            .unwrap()
+            .contains(&carol_peer_id),
+        "Bob must see Carol as revoked after catch-up"
+    );
+
+    let bob_msgs = bob_reopened
+        .get_messages(&group.id, &general.id, None, 50)
+        .unwrap()
+        .0;
+    assert!(
+        bob_msgs.iter().any(|m| m.content == secret_a),
+        "Bob must decrypt post-kick secret alpha after restart catch-up"
+    );
+    assert!(
+        bob_msgs.iter().any(|m| m.content == secret_b),
+        "Bob must decrypt post-kick secret beta after restart catch-up"
+    );
+
+    // Carol remains permanently locked out even against Bob (who also now holds epoch 2 bundle)!
+    let carol_vs_bob = raw_sync_rpc(
+        &carol,
+        bob_reopened.node().endpoint_addr(),
+        &SyncRpcRequest::GroupSnapshotSync {
+            group_id: group.id.clone(),
+            requester_id: carol_peer_id,
+        },
+    )
+    .await;
+    assert!(
+        matches!(carol_vs_bob, SyncRpcResponse::Error { .. }),
+        "kicked Carol must also be rejected by caught-up honest member Bob"
+    );
+
+    bob_reopened.shutdown().await.unwrap();
+    carol.shutdown().await.unwrap();
+    alice.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&bob_dir);
+    let _ = std::fs::remove_dir_all(&alice_dir);
+}

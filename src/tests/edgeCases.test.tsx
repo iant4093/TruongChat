@@ -217,7 +217,9 @@ describe('Per-channel drafts & failed-send retry', () => {
     fireEvent.change(generalBox, { target: { value: 'half typed in general' } });
     expect(useChatStore.getState().draftByChannel['ch-1']).toBe('half typed in general');
 
-    await useChatStore.getState().selectChannel('ch-2');
+    await act(async () => {
+      await useChatStore.getState().selectChannel('ch-2');
+    });
     await waitFor(() => {
       expect((screen.getByLabelText('Message #clips') as HTMLTextAreaElement).value).toBe('');
     });
@@ -225,7 +227,9 @@ describe('Per-channel drafts & failed-send retry', () => {
     const clipsBox = screen.getByLabelText('Message #clips') as HTMLTextAreaElement;
     fireEvent.change(clipsBox, { target: { value: 'note for clips' } });
 
-    await useChatStore.getState().selectChannel('ch-1');
+    await act(async () => {
+      await useChatStore.getState().selectChannel('ch-1');
+    });
     await waitFor(() => {
       expect((screen.getByLabelText('Message #general') as HTMLTextAreaElement).value).toBe(
         'half typed in general',
@@ -469,7 +473,9 @@ describe('Type-anywhere-to-chat, startup skeleton, reconnect pill, and mic test'
 
     // Close Quick Switcher, open Settings -> should NOT focus composer
     fireEvent.keyDown(document, { key: 'Escape' });
-    useAppStore.getState().setPage('settings');
+    act(() => {
+      useAppStore.getState().setPage('settings');
+    });
     await waitFor(
       () => {
         expect(screen.getByRole('dialog', { name: 'Settings' })).toBeTruthy();
@@ -480,7 +486,9 @@ describe('Type-anywhere-to-chat, startup skeleton, reconnect pill, and mic test'
     expect(document.activeElement).not.toBe(composer);
 
     // Return home -> printable key focuses composer!
-    useAppStore.getState().setPage('home');
+    act(() => {
+      useAppStore.getState().setPage('home');
+    });
     await waitFor(() => {
       expect(screen.queryByRole('dialog', { name: 'Settings' })).toBeNull();
     });

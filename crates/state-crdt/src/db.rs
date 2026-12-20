@@ -8,9 +8,9 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 use truongchat_protocol::{
     AttachmentMeta, BlobHash, ChannelId, ChannelKind, ChannelMeta, ChatMessage, CustomEmote,
-    DeviceRecord, EpochId, GroupId, GroupSummary, LinkPreview, MemberRecord, MemberRole, MessageId,
-    PeerId, PeerSafetyNumber, ReactionSummary, ReactionUpdate, SearchResult, UserProfile,
-    X25519PublicKey,
+    DeviceRecord, EpochId, EpochKeyBundle, GroupId, GroupSummary, LinkPreview, MemberRecord,
+    MemberRole, MessageId, PeerId, PeerSafetyNumber, ReactionSummary, ReactionUpdate, SearchResult,
+    UserProfile, X25519PublicKey,
 };
 
 use crate::StateCrdtError;
@@ -1022,6 +1022,70 @@ impl StateDb {
         .transpose()
     }
 
+    /// Persists a signed [`EpochKeyBundle`] (AEAD-encrypted at rest when `StorageKey` is set)
+    /// so offline honest members can catch up across epoch rotations over `/truongchat/sync/1`.
+    pub fn store_epoch_key_bundle(&self, bundle: &EpochKeyBundle) -> Result<(), StateCrdtError> {
+        bundle.validate()?;
+        let raw =
+            postcard::to_allocvec(bundle).map_err(|e| StateCrdtError::Codec(e.to_string()))?;
+        let epoch_i64 = bundle.epoch_id.value() as i64;
+        let stored_bytes: Vec<u8> = match &self.storage_key {
+            Some(sk) => {
+                sk.encrypt_at_rest(&aad_epoch_bundle(bundle.group_id.as_str(), epoch_i64), &raw)?
+            }
+            None => raw,
+        };
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO group_epoch_bundles (group_id, epoch_id, bundle_bytes, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(group_id, epoch_id) DO UPDATE SET
+               bundle_bytes = excluded.bundle_bytes,
+               created_at_ms = excluded.created_at_ms",
+            params![
+                bundle.group_id.as_str(),
+                epoch_i64,
+                stored_bytes,
+                bundle.issued_at_ms as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Loads and decrypts the highest-epoch persisted [`EpochKeyBundle`] for `group_id`.
+    pub fn latest_epoch_key_bundle(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Option<EpochKeyBundle>, StateCrdtError> {
+        let conn = self.conn.lock();
+        let row: Option<(i64, Vec<u8>)> = conn
+            .query_row(
+                "SELECT epoch_id, bundle_bytes FROM group_epoch_bundles
+                 WHERE group_id = ?1 ORDER BY epoch_id DESC LIMIT 1",
+                params![group_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(epoch_i64, bytes)| {
+            let plain = match &self.storage_key {
+                Some(sk) => {
+                    sk.decrypt_at_rest(&aad_epoch_bundle(group_id.as_str(), epoch_i64), &bytes)?
+                }
+                None => bytes,
+            };
+            let bundle: EpochKeyBundle =
+                postcard::from_bytes(&plain).map_err(|e| StateCrdtError::Codec(e.to_string()))?;
+            if bundle.group_id != *group_id || bundle.epoch_id.value() as i64 != epoch_i64 {
+                return Err(StateCrdtError::Codec(
+                    "persisted epoch bundle metadata mismatch".into(),
+                ));
+            }
+            bundle.validate()?;
+            Ok(bundle)
+        })
+        .transpose()
+    }
+
     pub fn store_invite_secret_digest(
         &self,
         group_id: &GroupId,
@@ -1703,6 +1767,14 @@ CREATE TABLE IF NOT EXISTS epoch_keys (
     PRIMARY KEY (group_id, epoch_id)
 );
 
+CREATE TABLE IF NOT EXISTS group_epoch_bundles (
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    epoch_id INTEGER NOT NULL,
+    bundle_bytes BLOB NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (group_id, epoch_id)
+);
+
 CREATE TABLE IF NOT EXISTS issued_invites (
     secret_digest BLOB PRIMARY KEY,
     group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
@@ -1831,6 +1903,10 @@ fn aad_msg_link_preview(id: &str) -> Vec<u8> {
 
 fn aad_epoch_key(group_id: &str, epoch_id: i64) -> Vec<u8> {
     format!("epoch_keys.key_bytes:{group_id}:{epoch_id}").into_bytes()
+}
+
+fn aad_epoch_bundle(group_id: &str, epoch_id: i64) -> Vec<u8> {
+    format!("group_epoch_bundles.bundle_bytes:{group_id}:{epoch_id}").into_bytes()
 }
 
 fn aad_crdt_snapshot(shard_key: &str) -> Vec<u8> {
@@ -2049,6 +2125,26 @@ fn migrate_to_encrypted_and_drop_disk_fts(
         }
     }
 
+    // group_epoch_bundles.bundle_bytes
+    {
+        let mut stmt =
+            tx.prepare("SELECT group_id, epoch_id, bundle_bytes FROM group_epoch_bundles")?;
+        let rows: Vec<(String, i64, Vec<u8>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (gid, epoch_id, bytes) in rows {
+            if !StorageKey::is_encrypted_at_rest(&bytes) {
+                let enc = key.encrypt_at_rest(&aad_epoch_bundle(&gid, epoch_id), &bytes)?;
+                tx.execute(
+                    "UPDATE group_epoch_bundles SET bundle_bytes = ?1 WHERE group_id = ?2 AND epoch_id = ?3",
+                    params![enc, gid, epoch_id],
+                )?;
+                migrated_any = true;
+            }
+        }
+    }
+
     // crdt_snapshots.data
     {
         let mut stmt = tx.prepare("SELECT shard_key, data FROM crdt_snapshots")?;
@@ -2210,6 +2306,7 @@ fn has_unencrypted_legacy_rows(conn: &Connection) -> Result<bool, StateCrdtError
         "SELECT 1 FROM known_peers WHERE (relay_url IS NOT NULL AND relay_url NOT GLOB 'TCAT1:*') OR direct_addrs_json NOT GLOB 'TCAT1:*' LIMIT 1",
         "SELECT 1 FROM messages WHERE content NOT GLOB 'TCAT1:*' OR attachments_json NOT GLOB 'TCAT1:*' OR (link_preview_json IS NOT NULL AND link_preview_json NOT GLOB 'TCAT1:*') LIMIT 1",
         "SELECT 1 FROM epoch_keys WHERE length(key_bytes) = 32 OR substr(key_bytes, 1, 4) != X'54434154' LIMIT 1",
+        "SELECT 1 FROM group_epoch_bundles WHERE substr(bundle_bytes, 1, 4) != X'54434154' LIMIT 1",
         "SELECT 1 FROM crdt_snapshots WHERE substr(data, 1, 4) != X'54434154' LIMIT 1",
         "SELECT 1 FROM crdt_deltas WHERE substr(data, 1, 4) != X'54434154' LIMIT 1",
     ];

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App } from '../App';
 import { useAppStore } from '../store/useAppStore';
 import { DEFAULT_LOCK_STATUS, useChatStore } from '../store/useChatStore';
@@ -181,24 +181,26 @@ describe('Full Frontend User-Journey E2E Suite', () => {
     // 11. Test @mention red notification badge + Shift+Escape mark group read.
     const grpId = useChatStore.getState().activeGroupId!;
     const secondChannelId = `${grpId}-alerts`;
-    useChatStore.setState((s) => ({
-      channelsByGroup: {
-        ...s.channelsByGroup,
-        [grpId]: [
-          ...(s.channelsByGroup[grpId] ?? []),
-          {
-            id: secondChannelId,
-            group_id: grpId,
-            name: 'alerts',
-            topic: 'Pings',
-            kind: 'Text',
-            position: 2,
-            created_at_ms: Date.now(),
-            archived: false,
-          },
-        ],
-      },
-    }));
+    act(() => {
+      useChatStore.setState((s) => ({
+        channelsByGroup: {
+          ...s.channelsByGroup,
+          [grpId]: [
+            ...(s.channelsByGroup[grpId] ?? []),
+            {
+              id: secondChannelId,
+              group_id: grpId,
+              name: 'alerts',
+              topic: 'Pings',
+              kind: 'Text',
+              position: 2,
+              created_at_ms: Date.now(),
+              archived: false,
+            },
+          ],
+        },
+      }));
+    });
 
     const mentionAuthor = Object.values(DEMO_MEMBERS)[0].find(
       (m) => m.peer_id !== DEMO_LOCAL_IDENTITY.peer_id,
@@ -218,8 +220,10 @@ describe('Full Frontend User-Journey E2E Suite', () => {
       reactions: [],
       pinned: false,
     };
-    useChatStore.getState().handleDaemonEvent({ MessageReceived: mentionMsg });
-    useChatStore.getState().flushPendingEvents();
+    act(() => {
+      useChatStore.getState().handleDaemonEvent({ MessageReceived: mentionMsg });
+      useChatStore.getState().flushPendingEvents();
+    });
 
     await waitFor(() => {
       expect(useChatStore.getState().mentionsByChannel[secondChannelId]).toBe(1);
@@ -517,33 +521,37 @@ describe('Full Frontend User-Journey E2E Suite', () => {
     const st = useChatStore.getState();
     const group = st.groups.find((g) => g.name === 'Edge Lab')!;
     const secondChannelId = `${group.id}-alerts`;
-    useChatStore.setState((s) => ({
-      channelsByGroup: {
-        ...s.channelsByGroup,
-        [group.id]: [
-          ...(s.channelsByGroup[group.id] ?? []),
-          {
-            id: secondChannelId,
-            group_id: group.id,
-            name: 'alerts',
-            kind: 'Text',
-            topic: null,
-            position: 2,
-            created_at_ms: Date.now(),
-            archived: false,
-          },
-        ],
-      },
-    }));
+    act(() => {
+      useChatStore.setState((s) => ({
+        channelsByGroup: {
+          ...s.channelsByGroup,
+          [group.id]: [
+            ...(s.channelsByGroup[group.id] ?? []),
+            {
+              id: secondChannelId,
+              group_id: group.id,
+              name: 'alerts',
+              kind: 'Text',
+              topic: null,
+              position: 2,
+              created_at_ms: Date.now(),
+              archived: false,
+            },
+          ],
+        },
+      }));
+    });
     const otherChannel = useChatStore
       .getState()
       .channelsByGroup[group.id].find((c) => c.id === secondChannelId)!;
     if (otherChannel) {
-      useChatStore.setState((s) => ({
-        identity: s.identity
-          ? { ...s.identity, profile: { ...s.identity.profile, display_name: 'Dr. [A+]' } }
-          : s.identity,
-      }));
+      act(() => {
+        useChatStore.setState((s) => ({
+          identity: s.identity
+            ? { ...s.identity, profile: { ...s.identity.profile, display_name: 'Dr. [A+]' } }
+            : s.identity,
+        }));
+      });
       const mentionAuthor = Object.values(DEMO_MEMBERS)[0].find(
         (m) => m.peer_id !== DEMO_LOCAL_IDENTITY.peer_id,
       )!;
@@ -564,8 +572,10 @@ describe('Full Frontend User-Journey E2E Suite', () => {
         pinned: false,
         link_preview: null,
       };
-      useChatStore.getState().handleDaemonEvent({ MessageReceived: emailMsg });
-      useChatStore.getState().flushPendingEvents();
+      act(() => {
+        useChatStore.getState().handleDaemonEvent({ MessageReceived: emailMsg });
+        useChatStore.getState().flushPendingEvents();
+      });
       expect(useChatStore.getState().mentionsByChannel[otherChannel.id] ?? 0).toBe(beforeMentions);
 
       // Exact regex-special mention MUST increment mentions.
@@ -575,8 +585,10 @@ describe('Full Frontend User-Journey E2E Suite', () => {
         content: 'Hey @Dr. [A+] check this',
         timestamp_ms: Date.now() + 20,
       };
-      useChatStore.getState().handleDaemonEvent({ MessageReceived: mentionMsg });
-      useChatStore.getState().flushPendingEvents();
+      act(() => {
+        useChatStore.getState().handleDaemonEvent({ MessageReceived: mentionMsg });
+        useChatStore.getState().flushPendingEvents();
+      });
       await waitFor(() => {
         expect(useChatStore.getState().mentionsByChannel[otherChannel.id]).toBe(
           beforeMentions + 1,
@@ -605,9 +617,11 @@ describe('Full Frontend User-Journey E2E Suite', () => {
     fireEvent.click(profileBtn);
     const popover = await screen.findByRole('dialog', { name: 'Quick status menu' });
     const reqSpy = vi.spyOn(daemonClient, 'daemonRequest');
-    useChatStore.setState((s) => ({
-      lockStatus: { ...s.lockStatus, enabled: true, locked: true },
-    }));
+    act(() => {
+      useChatStore.setState((s) => ({
+        lockStatus: { ...s.lockStatus, enabled: true, locked: true },
+      }));
+    });
     await waitFor(() => {
       expect(screen.queryByRole('dialog', { name: 'Quick status menu' })).toBeNull();
     });

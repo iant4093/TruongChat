@@ -540,7 +540,14 @@ export const GroupModals: React.FC = () => {
         onClick={(e) => e.stopPropagation()}
       >
         <div className="chat-modal-header">
-          <h3>{group?.name ?? 'Group'} Settings</h3>
+          <div className="chat-modal-title-group">
+            <h3>{group?.name ?? 'Group'} Settings</h3>
+            {group?.description && (
+              <p className="muted chat-modal-subtitle" title={group.description}>
+                {group.description}
+              </p>
+            )}
+          </div>
           <button type="button" className="icon-button" aria-label="Close modal" onClick={close}>
             <X size={15} />
           </button>

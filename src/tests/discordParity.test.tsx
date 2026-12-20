@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import type { ChatMessage, MemberRecord } from '../types/ipc';
 import * as daemonClient from '../lib/daemonClient';
 import { playVoiceSound } from '../lib/voiceSounds';
@@ -342,7 +342,7 @@ describe('@mention & :emoji autocomplete + mention pill rendering', () => {
 });
 
 describe('Settings Basic-vs-Advanced split on every tab', () => {
-  it('hides advanced controls by default across My Account, Voice & Video, and Storage', () => {
+  it('hides advanced controls by default across My Account, Voice & Video, and Storage', async () => {
     seedUnitStore([]);
     useChatStore.setState({ settingsTab: 'account' });
 
@@ -386,6 +386,11 @@ describe('Settings Basic-vs-Advanced split on every tab', () => {
     fireEvent.click(screen.getByRole('button', { name: /^Advanced$/i }));
     expect(screen.getByTestId('storage-advanced-section')).toBeTruthy();
     expect(screen.getByLabelText(/Studio Lab media cache limit GB/i)).toBeTruthy();
+
+    // Flush async SettingsModal effects (version/audio/storage loads) inside act.
+    await act(async () => {
+      await Promise.resolve();
+    });
   });
 });
 

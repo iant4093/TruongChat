@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use truongchat_media_transport::{
-    IrohMediaTransport, MediaEpochCipher, PeerAccessControl, RelayTreeController,
+    IrohMediaTransport, MAX_BRANCH_FACTOR, MediaEpochCipher, PeerAccessControl, RelayTreeController,
 };
 use truongchat_protocol::{
     CaptureSourceInfo, ChannelId, DaemonEvent, EncodedVideoFrame, GroupId, PeerId, RelayTelemetry,
@@ -46,9 +46,11 @@ struct ActiveShareSession {
 }
 
 struct ViewerWatchSession {
+    local_peer_id: PeerId,
     group_id: GroupId,
     channel_id: ChannelId,
     streamer_peer_id: PeerId,
+    downstream_children: BTreeMap<PeerId, ViewerCodecCapabilities>,
     relay_tree: RelayTreeController,
     stats: StreamStatsSnapshot,
 }
@@ -157,6 +159,11 @@ impl VideoSessionManager {
             st.viewer_caps.remove(peer_id);
             let (_actions, _snap) = st.relay_tree.remove_viewer(peer_id);
         }
+        if let Some(watch) = self.viewer_watch.lock().as_mut()
+            && watch.downstream_children.remove(peer_id).is_some()
+        {
+            let (_actions, _snap) = watch.relay_tree.remove_viewer(peer_id);
+        }
         self.clear_viewer_watch_for_streamer(peer_id);
         let transport = self.media_transport.lock().clone();
         if let Some(t) = transport {
@@ -165,15 +172,16 @@ impl VideoSessionManager {
     }
 
     /// Immediately revokes `peer_id` from the media allowlist, emits an updated
-    /// [`DaemonEvent::RelayTreeUpdated`] if they were watching the active share, clears local
-    /// watch if they were the streamer, and closes their QUIC media connection.
+    /// [`DaemonEvent::RelayTreeUpdated`] if they were watching the active share or relaying
+    /// underneath this node, clears local watch if they were the streamer, and closes their QUIC
+    /// media connection.
     pub async fn revoke_media_peer_with_events(
         &self,
         peer_id: &PeerId,
         events: &broadcast::Sender<DaemonEvent>,
     ) {
         self.access_control.revoke_peer(peer_id);
-        let updated_tree = self.active_share.lock().as_ref().and_then(|share| {
+        let mut updated_tree = self.active_share.lock().as_ref().and_then(|share| {
             let mut st = share.shared.lock();
             let had_viewer =
                 st.viewer_caps.remove(peer_id).is_some() || st.relay_tree.node(peer_id).is_some();
@@ -184,6 +192,13 @@ impl VideoSessionManager {
                 None
             }
         });
+        if updated_tree.is_none()
+            && let Some(watch) = self.viewer_watch.lock().as_mut()
+            && watch.downstream_children.remove(peer_id).is_some()
+        {
+            let (_actions, snap) = watch.relay_tree.remove_viewer(peer_id);
+            updated_tree = Some(snap);
+        }
         if let Some(tree) = updated_tree {
             let _ = events.send(DaemonEvent::RelayTreeUpdated(tree));
         }
@@ -229,13 +244,22 @@ impl VideoSessionManager {
         }
     }
 
-    /// Returns `true` if `peer_id` is currently registered as a remote viewer on the active share.
+    /// Returns `true` if `peer_id` is currently registered as a remote viewer on the active share
+    /// OR as a subscribed downstream relay child of this node's active watch session.
     #[must_use]
     pub fn is_active_remote_viewer(&self, peer_id: &PeerId) -> bool {
-        self.active_share
+        if self
+            .active_share
             .lock()
             .as_ref()
             .is_some_and(|share| share.shared.lock().viewer_caps.contains_key(peer_id))
+        {
+            return true;
+        }
+        self.viewer_watch
+            .lock()
+            .as_ref()
+            .is_some_and(|watch| watch.downstream_children.contains_key(peer_id))
     }
 
     /// Returns the `GroupId` currently bound to the media security handles, if any.
@@ -466,9 +490,11 @@ impl VideoSessionManager {
         };
 
         *self.viewer_watch.lock() = Some(ViewerWatchSession {
+            local_peer_id,
             group_id,
             channel_id,
             streamer_peer_id,
+            downstream_children: BTreeMap::new(),
             relay_tree,
             stats: stats.clone(),
         });
@@ -531,79 +557,147 @@ impl VideoSessionManager {
     }
 
     /// Registers a remote viewer subscribed over `/truongchat/media/1` into the active share's
-    /// `RelayTreeController`, renegotiates codec, forces a keyframe, and immediately begins
-    /// relaying `TCMV`-encrypted GoPs to them.
+    /// `RelayTreeController`, or (when this node is acting as a Level-1 relay watching an upstream
+    /// streamer) registers them as a downstream child bounded by `k = MAX_BRANCH_FACTOR`.
     pub fn register_remote_viewer(
         &self,
         viewer_peer_id: PeerId,
         capabilities: ViewerCodecCapabilities,
         events: &broadcast::Sender<DaemonEvent>,
     ) -> Option<RelayTreeSnapshot> {
-        let share_guard = self.active_share.lock();
-        let share = share_guard.as_ref()?;
-        let (tree_snap, stats_snap) = {
-            let mut st = share.shared.lock();
-            if viewer_peer_id == *st.relay_tree.streamer_peer_id() {
-                return Some(st.relay_tree.snapshot());
-            }
-            st.force_keyframe = true;
-            st.viewer_caps.insert(viewer_peer_id.clone(), capabilities);
-
-            let caps_list: Vec<ViewerCodecCapabilities> =
-                st.viewer_caps.values().cloned().collect();
-            let next_codec =
-                negotiate_codec(st.config.preferred_codec, &st.sender_caps, &caps_list);
-            if next_codec != st.negotiated_codec {
-                st.negotiated_codec = next_codec;
-                st.codec_reconfigure = Some(next_codec);
-                st.stats.codec = next_codec;
-            }
-            let tree_snap = st.relay_tree.add_viewer(RelayTelemetry {
-                peer_id: viewer_peer_id,
-                upload_mbps: 60.0,
-                rtt_to_streamer_ms: 12,
-                loss_pct: 0.0,
-                is_relayed: false,
-                timestamp_ms: now_ms(),
-            });
-            (tree_snap, st.stats.clone())
-        };
-        drop(share_guard);
-        let _ = events.send(DaemonEvent::RelayTreeUpdated(tree_snap.clone()));
-        let _ = events.send(DaemonEvent::StreamStatsUpdated(stats_snap));
-        Some(tree_snap)
+        self.register_remote_viewer_with_relay_pli(viewer_peer_id, capabilities, events)
+            .0
     }
 
-    /// Removes a remote viewer from the active share's `RelayTreeController`.
+    /// Same as [`Self::register_remote_viewer`], also returning `Some(upstream_streamer_peer_id)`
+    /// when a downstream Level-2 child attached to a Level-1 relay watch session so the caller
+    /// can immediately send a `PliKeyframeRequest` upstream for fast start.
+    pub fn register_remote_viewer_with_relay_pli(
+        &self,
+        viewer_peer_id: PeerId,
+        capabilities: ViewerCodecCapabilities,
+        events: &broadcast::Sender<DaemonEvent>,
+    ) -> (Option<RelayTreeSnapshot>, Option<PeerId>) {
+        let share_res = {
+            let share_guard = self.active_share.lock();
+            share_guard.as_ref().map(|share| {
+                let mut st = share.shared.lock();
+                if viewer_peer_id == *st.relay_tree.streamer_peer_id() {
+                    return (st.relay_tree.snapshot(), None);
+                }
+                st.force_keyframe = true;
+                st.viewer_caps
+                    .insert(viewer_peer_id.clone(), capabilities.clone());
+
+                let caps_list: Vec<ViewerCodecCapabilities> =
+                    st.viewer_caps.values().cloned().collect();
+                let next_codec =
+                    negotiate_codec(st.config.preferred_codec, &st.sender_caps, &caps_list);
+                if next_codec != st.negotiated_codec {
+                    st.negotiated_codec = next_codec;
+                    st.codec_reconfigure = Some(next_codec);
+                    st.stats.codec = next_codec;
+                }
+                let tree_snap = st.relay_tree.add_viewer(RelayTelemetry {
+                    peer_id: viewer_peer_id.clone(),
+                    upload_mbps: 60.0,
+                    rtt_to_streamer_ms: 12,
+                    loss_pct: 0.0,
+                    is_relayed: false,
+                    timestamp_ms: now_ms(),
+                });
+                (tree_snap, Some(st.stats.clone()))
+            })
+        };
+        if let Some((tree_snap, maybe_stats)) = share_res {
+            let _ = events.send(DaemonEvent::RelayTreeUpdated(tree_snap.clone()));
+            if let Some(stats_snap) = maybe_stats {
+                let _ = events.send(DaemonEvent::StreamStatsUpdated(stats_snap));
+            }
+            return (Some(tree_snap), None);
+        }
+
+        // Level-1 relay path: accept downstream Level-2 child up to `k = MAX_BRANCH_FACTOR`.
+        let relay_res = {
+            let mut guard = self.viewer_watch.lock();
+            let Some(watch) = guard.as_mut() else {
+                return (None, None);
+            };
+            if viewer_peer_id == watch.streamer_peer_id || viewer_peer_id == watch.local_peer_id {
+                tracing::warn!(peer = %viewer_peer_id, "refusing relay subscription cycle to upstream parent or self");
+                return (None, None);
+            }
+            let already_child = watch.downstream_children.contains_key(&viewer_peer_id);
+            if !already_child && watch.downstream_children.len() >= MAX_BRANCH_FACTOR {
+                tracing::warn!(
+                    peer = %viewer_peer_id,
+                    max_branch = MAX_BRANCH_FACTOR,
+                    "k=2 relay fanout limit reached; rejecting extra downstream child"
+                );
+                return (None, None);
+            }
+            watch
+                .downstream_children
+                .insert(viewer_peer_id.clone(), capabilities);
+            let snap = watch.relay_tree.add_viewer(RelayTelemetry {
+                peer_id: viewer_peer_id,
+                upload_mbps: 40.0,
+                rtt_to_streamer_ms: 25,
+                loss_pct: 0.0,
+                is_relayed: true,
+                timestamp_ms: now_ms(),
+            });
+            (snap, watch.streamer_peer_id.clone())
+        };
+        let (tree_snap, upstream_parent) = relay_res;
+        let _ = events.send(DaemonEvent::RelayTreeUpdated(tree_snap.clone()));
+        (Some(tree_snap), Some(upstream_parent))
+    }
+
+    /// Removes a remote viewer from the active share's `RelayTreeController` or from this node's
+    /// downstream relay children when acting as a Level-1 relay.
     pub fn unregister_remote_viewer(
         &self,
         viewer_peer_id: &PeerId,
         events: &broadcast::Sender<DaemonEvent>,
     ) -> Option<RelayTreeSnapshot> {
-        let share_guard = self.active_share.lock();
-        let share = share_guard.as_ref()?;
-        let (tree_snap, stats_snap) = {
-            let mut st = share.shared.lock();
-            st.viewer_caps.remove(viewer_peer_id);
-            let caps_list: Vec<ViewerCodecCapabilities> =
-                st.viewer_caps.values().cloned().collect();
-            let next_codec =
-                negotiate_codec(st.config.preferred_codec, &st.sender_caps, &caps_list);
-            if next_codec != st.negotiated_codec {
-                st.negotiated_codec = next_codec;
-                st.codec_reconfigure = Some(next_codec);
-                st.stats.codec = next_codec;
-            }
-            let (_actions, snap) = st.relay_tree.remove_viewer(viewer_peer_id);
-            (snap, st.stats.clone())
+        let share_res = {
+            let share_guard = self.active_share.lock();
+            share_guard.as_ref().map(|share| {
+                let mut st = share.shared.lock();
+                st.viewer_caps.remove(viewer_peer_id);
+                let caps_list: Vec<ViewerCodecCapabilities> =
+                    st.viewer_caps.values().cloned().collect();
+                let next_codec =
+                    negotiate_codec(st.config.preferred_codec, &st.sender_caps, &caps_list);
+                if next_codec != st.negotiated_codec {
+                    st.negotiated_codec = next_codec;
+                    st.codec_reconfigure = Some(next_codec);
+                    st.stats.codec = next_codec;
+                }
+                let (_actions, snap) = st.relay_tree.remove_viewer(viewer_peer_id);
+                (snap, st.stats.clone())
+            })
         };
-        drop(share_guard);
-        let _ = events.send(DaemonEvent::RelayTreeUpdated(tree_snap.clone()));
-        let _ = events.send(DaemonEvent::StreamStatsUpdated(stats_snap));
-        Some(tree_snap)
+        if let Some((tree_snap, stats_snap)) = share_res {
+            let _ = events.send(DaemonEvent::RelayTreeUpdated(tree_snap.clone()));
+            let _ = events.send(DaemonEvent::StreamStatsUpdated(stats_snap));
+            return Some(tree_snap);
+        }
+
+        let relay_snap = {
+            let mut guard = self.viewer_watch.lock();
+            let watch = guard.as_mut()?;
+            watch.downstream_children.remove(viewer_peer_id)?;
+            let (_actions, snap) = watch.relay_tree.remove_viewer(viewer_peer_id);
+            snap
+        };
+        let _ = events.send(DaemonEvent::RelayTreeUpdated(relay_snap.clone()));
+        Some(relay_snap)
     }
 
-    /// Updates a remote viewer's telemetry heartbeat in the active share's `RelayTreeController`.
+    /// Updates a remote viewer's telemetry heartbeat in the active share's `RelayTreeController`
+    /// or in this node's relay subtree when forwarding downstream.
     pub fn update_viewer_telemetry(
         &self,
         telemetry: RelayTelemetry,
@@ -611,50 +705,88 @@ impl VideoSessionManager {
     ) {
         let tree_snap = {
             let guard = self.active_share.lock();
-            let Some(share) = guard.as_ref() else {
-                return;
-            };
-            let mut st = share.shared.lock();
-            if &telemetry.peer_id == st.relay_tree.streamer_peer_id() {
-                return;
+            if let Some(share) = guard.as_ref() {
+                let mut st = share.shared.lock();
+                if &telemetry.peer_id == st.relay_tree.streamer_peer_id() {
+                    return;
+                }
+                Some(st.relay_tree.update_telemetry(telemetry))
+            } else {
+                drop(guard);
+                let mut w_guard = self.viewer_watch.lock();
+                w_guard.as_mut().and_then(|watch| {
+                    if watch.downstream_children.contains_key(&telemetry.peer_id) {
+                        Some(watch.relay_tree.update_telemetry(telemetry))
+                    } else {
+                        None
+                    }
+                })
             }
-            st.relay_tree.update_telemetry(telemetry)
         };
-        let _ = events.send(DaemonEvent::RelayTreeUpdated(tree_snap));
+        if let Some(snap) = tree_snap {
+            let _ = events.send(DaemonEvent::RelayTreeUpdated(snap));
+        }
     }
 
     /// Requests an immediate IDR/keyframe on the active outbound screen-share encoder.
     pub fn request_keyframe(&self) {
+        let _ = self.request_keyframe_or_upstream();
+    }
+
+    /// Requests an immediate IDR/keyframe locally if this node is the root streamer; otherwise
+    /// returns `Some(upstream_streamer_peer_id)` so a Level-1 relay forwards `PliKeyframeRequest`
+    /// upstream toward the root streamer.
+    #[must_use]
+    pub fn request_keyframe_or_upstream(&self) -> Option<PeerId> {
         if let Some(share) = self.active_share.lock().as_ref() {
             share.shared.lock().force_keyframe = true;
+            return None;
         }
+        self.viewer_watch
+            .lock()
+            .as_ref()
+            .map(|w| w.streamer_peer_id.clone())
     }
 
     /// Updates the local viewer's stats and forwards a decrypted remote [`EncodedVideoFrame`]
     /// from `/truongchat/media/1` straight onto the authenticated loopback WebSocket as `TCV1`.
     pub fn forward_remote_video_frame(&self, from: &PeerId, frame: &EncodedVideoFrame) {
-        let is_watching = {
+        let _ = self.forward_remote_video_frame_with_relay(from, frame);
+    }
+
+    /// Updates local viewer stats, pushes the decrypted remote [`EncodedVideoFrame`] onto the
+    /// authenticated loopback WebSocket as `TCV1`, and returns any subscribed downstream Level-2
+    /// relay children that should receive this frame over `/truongchat/media/1`.
+    #[must_use]
+    pub fn forward_remote_video_frame_with_relay(
+        &self,
+        from: &PeerId,
+        frame: &EncodedVideoFrame,
+    ) -> Vec<PeerId> {
+        let children = {
             let mut guard = self.viewer_watch.lock();
             let Some(w) = guard.as_mut() else {
-                return;
+                return Vec::new();
             };
             if &w.streamer_peer_id != from {
-                return;
+                return Vec::new();
             }
             w.stats.codec = frame.codec;
             w.stats.width = frame.width;
             w.stats.height = frame.height;
             w.stats.active_rung = frame.track_rung;
             w.stats.decoder_backend = "webcodecs-remote".to_owned();
-            true
+            w.downstream_children
+                .keys()
+                .filter(|child| *child != &w.streamer_peer_id && *child != &w.local_peer_id)
+                .cloned()
+                .collect::<Vec<_>>()
         };
-        if !is_watching {
-            return;
-        }
         if let Some(ws) = self.loopback_ws_handle.lock().clone() {
             let tcv1_packet = to_loopback_ws_bytes(frame, 0);
             let _ = ws.broadcast_binary(tcv1_packet);
         }
+        children
     }
 
     /// Returns metadata about the current viewer watch session (for diagnostics/cleanup).
@@ -882,5 +1014,86 @@ mod tests {
         assert!(mgr.is_watching_streamer(&streamer));
         mgr.revoke_media_peer(&streamer).await;
         assert!(!mgr.is_watching_streamer(&streamer));
+    }
+
+    #[tokio::test]
+    async fn relay_watch_accepts_k2_children_forwards_frames_and_revokes_cleanly() {
+        let mgr = VideoSessionManager::new();
+        let (tx, _rx) = broadcast::channel(16);
+        let alice = PeerId("peer-alice-root".into());
+        let bob = PeerId("peer-bob-relay".into());
+        let charlie = PeerId("peer-charlie-l2".into());
+        let dave = PeerId("peer-dave-l2".into());
+        let eve = PeerId("peer-eve-overflow".into());
+        let gid = GroupId::new("grp-relay");
+        let cid = ChannelId::new("ch-voice");
+        let caps = ViewerCodecCapabilities {
+            supports_av1_hw: true,
+            supports_hevc_hw: true,
+            supports_h264_hw: true,
+            max_width: 1920,
+            max_height: 1080,
+        };
+
+        // Bob watches Alice directly.
+        mgr.watch_stream(bob.clone(), gid, cid, alice.clone(), caps.clone(), &tx);
+        assert_eq!(mgr.request_keyframe_or_upstream(), Some(alice.clone()));
+
+        // Refuse cycles: neither upstream parent nor local node itself can subscribe as a child.
+        assert_eq!(
+            mgr.register_remote_viewer_with_relay_pli(alice.clone(), caps.clone(), &tx),
+            (None, None)
+        );
+        assert_eq!(
+            mgr.register_remote_viewer_with_relay_pli(bob, caps.clone(), &tx),
+            (None, None)
+        );
+
+        // Up to k=2 downstream children attach and request upstream PLI.
+        let (snap_c, pli_c) =
+            mgr.register_remote_viewer_with_relay_pli(charlie.clone(), caps.clone(), &tx);
+        assert!(snap_c.is_some());
+        assert_eq!(pli_c, Some(alice.clone()));
+        assert!(mgr.is_active_remote_viewer(&charlie));
+
+        let (snap_d, pli_d) =
+            mgr.register_remote_viewer_with_relay_pli(dave.clone(), caps.clone(), &tx);
+        assert!(snap_d.is_some());
+        assert_eq!(pli_d, Some(alice.clone()));
+        assert!(mgr.is_active_remote_viewer(&dave));
+
+        // 3rd child exceeds k=2 branch factor and is rejected cleanly.
+        assert_eq!(
+            mgr.register_remote_viewer_with_relay_pli(eve.clone(), caps, &tx),
+            (None, None)
+        );
+        assert!(!mgr.is_active_remote_viewer(&eve));
+
+        // Forwarding a frame from Alice returns [charlie, dave]; wrong sender returns empty.
+        let frame = EncodedVideoFrame {
+            track_rung: StreamQualityRung::Primary4k60,
+            gop_id: 1,
+            frame_index: 0,
+            is_keyframe: true,
+            codec: VideoCodec::Hevc,
+            width: 1920,
+            height: 1080,
+            pts_us: 1000,
+            data: vec![0, 0, 0, 1, 0x26],
+        };
+        assert!(
+            mgr.forward_remote_video_frame_with_relay(&eve, &frame)
+                .is_empty()
+        );
+        let targets = mgr.forward_remote_video_frame_with_relay(&alice, &frame);
+        assert_eq!(targets.len(), 2);
+        assert!(targets.contains(&charlie));
+        assert!(targets.contains(&dave));
+
+        // Revoking Charlie drops Charlie from downstream relay children.
+        mgr.revoke_media_peer_with_events(&charlie, &tx).await;
+        assert!(!mgr.is_active_remote_viewer(&charlie));
+        let targets_after = mgr.forward_remote_video_frame_with_relay(&alice, &frame);
+        assert_eq!(targets_after, vec![dave]);
     }
 }

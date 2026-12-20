@@ -18,9 +18,10 @@ pub mod security;
 pub mod transport;
 
 pub use iroh_adapter::{
-    IrohMediaConfig, IrohMediaProtocol, IrohMediaTransport, ReceivedMediaEvent, cancel_gop_stream,
-    endpoint_id_to_peer_id, open_prioritized_gop_stream, peer_id_to_endpoint_id,
-    send_iroh_voice_datagram,
+    IrohMediaConfig, IrohMediaProtocol, IrohMediaTransport, MAX_CONTROL_MESSAGE_BYTES,
+    MAX_GOP_HEADER_BYTES, MAX_SSAUDIO_FRAME_BYTES, MAX_VIDEO_FRAME_BYTES, MAX_VOICE_DATAGRAM_BYTES,
+    ReceivedMediaEvent, cancel_gop_stream, endpoint_id_to_peer_id, open_prioritized_gop_stream,
+    peer_id_to_endpoint_id, send_iroh_voice_datagram,
 };
 pub use relay_tree::{
     ABR_DROPPED_GOP_DOWNGRADE_THRESHOLD, ABR_HEALTHY_TICKS_FOR_UPGRADE,

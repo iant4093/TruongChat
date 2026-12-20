@@ -10,12 +10,13 @@ use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey};
 use iroh_blobs::BlobsProtocol;
 use iroh_gossip::Gossip;
-use tokio::sync::broadcast;
+use parking_lot::Mutex;
+use tokio::sync::{broadcast, mpsc};
 use truongchat_media_transport::{
     IrohMediaConfig, IrohMediaProtocol, IrohMediaTransport, MEDIA_ALPN, MediaEpochCipher,
     PeerAccessControl,
 };
-use truongchat_protocol::{BootstrapPeer, DaemonEvent, GroupId, PeerId};
+use truongchat_protocol::{BootstrapPeer, DaemonEvent, GroupId, PeerId, SignedCapability};
 use truongchat_state_crdt::{KnownPeerRecord, LocalIdentity, StateStore};
 
 use crate::NetP2pError;
@@ -96,6 +97,8 @@ pub fn known_peer_to_endpoint_addr(record: &KnownPeerRecord) -> Option<EndpointA
     Some(addr)
 }
 
+type AdmittedCapReceiver = mpsc::UnboundedReceiver<(GroupId, SignedCapability)>;
+
 /// Active `iroh` networking node hosting QUIC transport, gossip, blobs, and `/truongchat/sync/1`.
 #[derive(Clone)]
 pub struct P2pNode {
@@ -105,6 +108,7 @@ pub struct P2pNode {
     blobs: BlobManager,
     router: Router,
     app_version: String,
+    admitted_cap_rx: Arc<Mutex<Option<AdmittedCapReceiver>>>,
 }
 
 impl P2pNode {
@@ -198,11 +202,13 @@ impl P2pNode {
             BlobsProtocol::new(blobs.store(), None),
             Arc::clone(&state_store),
         );
-        let sync_handler = SyncProtocolHandler::new(
+        let (cap_tx, cap_rx) = mpsc::unbounded_channel();
+        let sync_handler = SyncProtocolHandler::new_with_cap_broadcaster(
             identity.clone(),
             state_store,
             config.app_version.clone(),
             events,
+            Some(cap_tx),
         );
 
         let mut router_builder = Router::builder(endpoint.clone())
@@ -221,7 +227,14 @@ impl P2pNode {
             blobs,
             router,
             app_version: config.app_version,
+            admitted_cap_rx: Arc::new(Mutex::new(Some(cap_rx))),
         })
+    }
+
+    pub(crate) fn take_admitted_cap_rx(
+        &self,
+    ) -> Option<mpsc::UnboundedReceiver<(GroupId, SignedCapability)>> {
+        self.admitted_cap_rx.lock().take()
     }
 
     pub fn endpoint(&self) -> &Endpoint {

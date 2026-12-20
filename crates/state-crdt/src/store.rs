@@ -576,6 +576,7 @@ impl StateStore {
         self.persist_and_project_group(&doc)?;
         self.db
             .store_epoch_key(&group_id, EpochId::INITIAL, &epoch_key, ts)?;
+        self.db.store_epoch_key_bundle(&bundle)?;
 
         Ok((doc.group_summary(), default_channel, bundle))
     }
@@ -671,7 +672,21 @@ impl StateStore {
         let key = unwrap_epoch_key(bundle, identity)?;
         self.db
             .store_epoch_key(&bundle.group_id, bundle.epoch_id, &key, bundle.issued_at_ms)?;
+        self.db.store_epoch_key_bundle(bundle)?;
         Ok(key)
+    }
+
+    /// Persists a signed [`EpochKeyBundle`] encrypted at rest for offline-member catch-up.
+    pub fn store_epoch_key_bundle(&self, bundle: &EpochKeyBundle) -> Result<(), StateCrdtError> {
+        self.db.store_epoch_key_bundle(bundle)
+    }
+
+    /// Loads the latest persisted [`EpochKeyBundle`] for `group_id`.
+    pub fn latest_epoch_key_bundle(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Option<EpochKeyBundle>, StateCrdtError> {
+        self.db.latest_epoch_key_bundle(group_id)
     }
 
     /// Registers a newly issued invite ticket's secret digest so `/truongchat/sync/1` can

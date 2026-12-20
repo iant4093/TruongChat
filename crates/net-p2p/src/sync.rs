@@ -15,7 +15,7 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr};
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 use truongchat_protocol::{
     CapabilityMutation, ChatMessage, DaemonEvent, DeviceId, EpochId, EpochKeyBundle, GroupId,
     GroupSummary, MAX_GROUP_MEMBERS, MAX_IPC_FRAME_BYTES, MemberRecord, MemberRole,
@@ -147,6 +147,7 @@ pub enum SyncRpcResponse {
     },
     GroupSnapshotReply {
         snapshot: Vec<u8>,
+        latest_epoch_bundle: Option<EpochKeyBundle>,
     },
     InviteAccepted {
         group_id: GroupId,
@@ -166,6 +167,7 @@ pub struct SyncProtocolHandler {
     state: Arc<StateStore>,
     app_version: String,
     events: broadcast::Sender<DaemonEvent>,
+    cap_tx: Option<mpsc::UnboundedSender<(GroupId, SignedCapability)>>,
 }
 
 impl std::fmt::Debug for SyncProtocolHandler {
@@ -184,11 +186,22 @@ impl SyncProtocolHandler {
         app_version: String,
         events: broadcast::Sender<DaemonEvent>,
     ) -> Self {
+        Self::new_with_cap_broadcaster(identity, state, app_version, events, None)
+    }
+
+    pub fn new_with_cap_broadcaster(
+        identity: LocalIdentity,
+        state: Arc<StateStore>,
+        app_version: String,
+        events: broadcast::Sender<DaemonEvent>,
+        cap_tx: Option<mpsc::UnboundedSender<(GroupId, SignedCapability)>>,
+    ) -> Self {
         Self {
             identity,
             state,
             app_version,
             events,
+            cap_tx,
         }
     }
 
@@ -341,6 +354,16 @@ impl SyncProtocolHandler {
             .state
             .group_doc(&group_id)?
             .ok_or_else(|| NetP2pError::Unauthorized("access denied".into()))?;
+        let latest_epoch_bundle = self.state.latest_epoch_key_bundle(&group_id)?.filter(|b| {
+            b.group_id == group_id
+                && b.epoch_id >= doc.current_epoch()
+                && doc
+                    .get_member(&b.issuer_peer_id)
+                    .is_some_and(|m| !m.revoked && m.role.can_create_invite())
+                && b.wrapped_keys
+                    .iter()
+                    .any(|w| &w.recipient_peer_id == remote_peer)
+        });
         let _ = self.state.db().upsert_known_peer(&KnownPeerRecord {
             group_id,
             peer_id: remote_peer.clone(),
@@ -350,6 +373,7 @@ impl SyncProtocolHandler {
         });
         Ok(SyncRpcResponse::GroupSnapshotReply {
             snapshot: doc.export_snapshot()?,
+            latest_epoch_bundle,
         })
     }
 
@@ -483,6 +507,9 @@ impl SyncProtocolHandler {
         let _ = self
             .events
             .send(DaemonEvent::GroupUpdated(doc.group_summary()));
+        if let Some(ref tx) = self.cap_tx {
+            let _ = tx.send((ticket.group_id.clone(), cap.clone()));
+        }
 
         Ok(SyncRpcResponse::InviteAccepted {
             group_id: ticket.group_id,
@@ -568,7 +595,8 @@ pub async fn perform_version_handshake(
     }
 }
 
-/// Fetches and merges the latest group CRDT snapshot from a remote peer on `/truongchat/sync/1`.
+/// Fetches and merges the latest group CRDT snapshot (and any newer wrapped epoch key bundle
+/// for this active member) from a remote peer on `/truongchat/sync/1`.
 pub async fn sync_group_snapshot_with_peer(
     endpoint: &Endpoint,
     remote_addr: EndpointAddr,
@@ -576,13 +604,56 @@ pub async fn sync_group_snapshot_with_peer(
     state: &StateStore,
     group_id: &GroupId,
 ) -> Result<GroupSummary, NetP2pError> {
+    sync_group_snapshot_with_peer_inner(endpoint, remote_addr, local_identity, state, group_id)
+        .await
+        .map(|(summary, _)| summary)
+}
+
+/// Same as [`sync_group_snapshot_with_peer`], also returning `Some(new_epoch_id)` when a newer
+/// epoch key bundle was verified, unwrapped, and persisted during catch-up.
+pub(crate) async fn sync_group_snapshot_with_peer_inner(
+    endpoint: &Endpoint,
+    remote_addr: EndpointAddr,
+    local_identity: &LocalIdentity,
+    state: &StateStore,
+    group_id: &GroupId,
+) -> Result<(GroupSummary, Option<EpochId>), NetP2pError> {
     let req = SyncRpcRequest::GroupSnapshotSync {
         group_id: group_id.clone(),
         requester_id: local_identity.peer_id(),
     };
     match rpc_call(endpoint, remote_addr, &req).await? {
-        SyncRpcResponse::GroupSnapshotReply { snapshot } => {
-            Ok(state.import_group_delta(group_id, &snapshot)?)
+        SyncRpcResponse::GroupSnapshotReply {
+            snapshot,
+            latest_epoch_bundle,
+        } => {
+            let prior_epoch = state.current_epoch_key(group_id)?.map(|(e, _)| e);
+            let summary = state.import_group_delta(group_id, &snapshot)?;
+            let mut rotated_epoch = None;
+            if let Some(bundle) = latest_epoch_bundle {
+                if bundle.group_id != *group_id {
+                    return Err(NetP2pError::Unauthorized(
+                        "group snapshot epoch bundle group_id mismatch".into(),
+                    ));
+                }
+                let min_allowed_epoch =
+                    prior_epoch.map_or(summary.current_epoch, |p| p.max(summary.current_epoch));
+                if bundle.epoch_id < min_allowed_epoch {
+                    return Err(NetP2pError::Unauthorized(format!(
+                        "rejected outdated epoch bundle {} (minimum allowed epoch {})",
+                        bundle.epoch_id, min_allowed_epoch
+                    )));
+                }
+                let already_have = state.epoch_key(group_id, bundle.epoch_id)?.is_some();
+                if !already_have {
+                    verify_epoch_key_bundle(&bundle)?;
+                    state.accept_epoch_key_bundle(local_identity, &bundle)?;
+                    if prior_epoch.is_none_or(|p| bundle.epoch_id > p) {
+                        rotated_epoch = Some(bundle.epoch_id);
+                    }
+                }
+            }
+            Ok((summary, rotated_epoch))
         }
         SyncRpcResponse::Error { message } => Err(NetP2pError::Transport(message)),
         other => Err(NetP2pError::Transport(format!(
