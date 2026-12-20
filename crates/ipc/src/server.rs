@@ -614,9 +614,26 @@ mod tests {
         let _ = task_a.await;
         crate::write_auth_token_atomic(&token_path, &token_b).expect("write token B");
 
-        let server_b = IpcServer::bind(endpoint)
-            .expect("bind server B")
-            .with_auth_token(token_b);
+        // On Windows, named-pipe teardown after server A's listener drops (while the spawned
+        // client-handler task is closing its pipe handle) can briefly return ERROR_ACCESS_DENIED
+        // (PermissionDenied) on immediate re-bind with FILE_FLAG_FIRST_PIPE_INSTANCE.
+        let bind_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let server_b = loop {
+            match IpcServer::bind(endpoint.clone()) {
+                Ok(srv) => break srv.with_auth_token(token_b.clone()),
+                Err(IpcError::Io(ref e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::AlreadyExists
+                            | std::io::ErrorKind::AddrInUse
+                    ) && tokio::time::Instant::now() < bind_deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(err) => panic!("bind server B: {err:?}"),
+            }
+        };
         let (tx_b, rx_b) = watch::channel(false);
         let task_b = tokio::spawn(server_b.serve(
             |req| async move {
