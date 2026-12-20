@@ -28,6 +28,7 @@ use crate::video_session::VideoSessionManager;
 use crate::voice_controller::sanitize_voice_config;
 
 const IDENTITY_FILE: &str = "daemon_identity.json";
+const PROFILE_FILE: &str = "profile.json";
 const MAX_MESSAGES_PAGE: usize = 200;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,7 +97,14 @@ impl LocalDaemonBackend {
         let _ = std::fs::create_dir_all(data_dir.join("blobs"));
         let persisted = load_or_create_identity(&data_dir);
         let now_ms = unix_now_ms();
-        let display_name = default_display_name();
+        let profile = load_local_profile(&data_dir).unwrap_or_else(|| UserProfile {
+            display_name: default_display_name(),
+            status: UserStatus::Online,
+            status_text: None,
+            avatar_blob: None,
+            banner_blob: None,
+            group_nicknames: BTreeMap::new(),
+        });
         let device = DeviceRecord {
             device_id: persisted.device_id.clone(),
             device_name: std::env::consts::OS.to_string(),
@@ -112,14 +120,7 @@ impl LocalDaemonBackend {
             peer_id: persisted.peer_id,
             device_id: persisted.device_id,
             x25519_pubkey: persisted.x25519_pubkey,
-            profile: UserProfile {
-                display_name,
-                status: UserStatus::Online,
-                status_text: None,
-                avatar_blob: None,
-                banner_blob: None,
-                group_nicknames: BTreeMap::new(),
-            },
+            profile,
             devices: vec![device],
         };
 
@@ -212,7 +213,13 @@ impl LocalDaemonBackend {
                 let state = self.state.read();
                 DaemonResponse::Identity(state.identity.clone())
             }
-            DaemonRequest::UpdateProfile { profile } => {
+            DaemonRequest::UpdateProfile { mut profile } => {
+                let trimmed = profile.display_name.trim().to_owned();
+                if trimmed.is_empty() {
+                    return Self::err("invalid_name", "Please enter a display name.");
+                }
+                profile.display_name = trimmed;
+                save_local_profile(&self.data_dir, &profile);
                 let (identity, events) = {
                     let mut state = self.state.write();
                     state.identity.profile = profile.clone();
@@ -293,7 +300,7 @@ impl LocalDaemonBackend {
             DaemonRequest::CreateGroup { name, description } => {
                 let trimmed = name.trim();
                 if trimmed.is_empty() {
-                    return Self::err("invalid_name", "Group name cannot be empty");
+                    return Self::err("invalid_name", "Please enter a group name.");
                 }
                 let now = unix_now_ms();
                 let group_id = GroupId::generate();
@@ -311,7 +318,7 @@ impl LocalDaemonBackend {
                     id: ChannelId::generate(),
                     group_id: group_id.clone(),
                     name: "Lounge".into(),
-                    topic: Some("Voice & 4K60 screen share".into()),
+                    topic: Some("Voice & screen share".into()),
                     kind: ChannelKind::Voice,
                     position: 1,
                     created_at_ms: now,
@@ -361,13 +368,29 @@ impl LocalDaemonBackend {
                 DaemonResponse::GroupCreated(summary)
             }
             DaemonRequest::JoinGroupByTicket { ticket } => {
-                let decoded = match InviteTicket::decode_ticket(&ticket) {
+                let trimmed = ticket.trim();
+                if trimmed.is_empty() {
+                    return Self::err(
+                        "invalid_ticket",
+                        "Please paste an invite code to join a group.",
+                    );
+                }
+                let decoded = match InviteTicket::decode_ticket(trimmed) {
                     Ok(t) => t,
-                    Err(e) => return Self::err("invalid_ticket", e.to_string()),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "invalid invite ticket");
+                        return Self::err(
+                            "invalid_ticket",
+                            "That invite code looks invalid. Ask your friend to copy a fresh invite.",
+                        );
+                    }
                 };
                 let now = unix_now_ms();
                 if decoded.is_expired(now) {
-                    return Self::err("ticket_expired", "Invite ticket has expired");
+                    return Self::err(
+                        "ticket_expired",
+                        "This invite has expired. Ask your friend to copy a fresh invite.",
+                    );
                 }
                 let (summary, channels, status) = {
                     let mut state = self.state.write();
@@ -421,7 +444,7 @@ impl LocalDaemonBackend {
                             return Self::err(
                                 "group_full",
                                 format!(
-                                    "Group has reached the maximum of {MAX_GROUP_MEMBERS} active members"
+                                    "This group is full ({MAX_GROUP_MEMBERS}/{MAX_GROUP_MEMBERS} members)."
                                 ),
                             );
                         }
@@ -1630,11 +1653,28 @@ fn load_or_create_identity(data_dir: &Path) -> PersistedIdentity {
 }
 
 fn default_display_name() -> String {
-    std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "Peer".into())
+    crate::friendly_default_display_name()
+}
+
+fn load_local_profile(data_dir: &Path) -> Option<UserProfile> {
+    let path = data_dir.join(PROFILE_FILE);
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut profile: UserProfile = serde_json::from_str(&raw).ok()?;
+    if profile.display_name.trim().is_empty() {
+        profile.display_name = default_display_name();
+    }
+    Some(profile)
+}
+
+fn save_local_profile(data_dir: &Path, profile: &UserProfile) {
+    let path = data_dir.join(PROFILE_FILE);
+    let tmp_path = data_dir.join(format!("{PROFILE_FILE}.tmp"));
+    let Ok(json) = serde_json::to_string_pretty(profile) else {
+        return;
+    };
+    if std::fs::write(&tmp_path, json).is_ok() {
+        let _ = std::fs::rename(&tmp_path, &path);
+    }
 }
 
 fn unix_now_ms() -> u64 {

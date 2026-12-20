@@ -3,7 +3,7 @@ import {
   CornerUpLeft,
   Film,
   Link2,
-  Paperclip,
+  PlusCircle,
   SendHorizontal,
   Smile,
   X,
@@ -104,7 +104,7 @@ export const MessageComposer: React.FC = () => {
     >
       {dragOver && (
         <div className="chat-drop-overlay" aria-live="polite">
-          Drop files or instant-replay .mp4 clips to hash with BLAKE3 and share peer-to-peer
+          Drop files or video clips to share in #{channel?.name ?? 'chat'}
         </div>
       )}
 
@@ -140,7 +140,7 @@ export const MessageComposer: React.FC = () => {
         <div className="chat-preview-hint">
           <Link2 size={12} />
           <span className="muted" style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-            Sender-only preview available for {detectedUrl}
+            Add a link preview for {detectedUrl}
           </span>
           <button
             type="button"
@@ -148,7 +148,7 @@ export const MessageComposer: React.FC = () => {
             disabled={previewLoading}
             onClick={() => void handleGeneratePreview()}
           >
-            {previewLoading ? 'Fetching…' : 'Attach preview'}
+            {previewLoading ? 'Loading…' : 'Attach preview'}
           </button>
         </div>
       )}
@@ -183,7 +183,6 @@ export const MessageComposer: React.FC = () => {
               <div key={att.blob_hash} className="chat-pending-chip">
                 {isReplayClip && <Film size={12} aria-label="Replay clip" />}
                 <span>{att.filename}</span>
-                <span className="mono muted">{att.blob_hash.slice(0, 6)}</span>
                 <button
                   type="button"
                   className="icon-button"
@@ -201,18 +200,18 @@ export const MessageComposer: React.FC = () => {
       <div className="chat-composer-box">
         <button
           type="button"
-          className="icon-button"
-          aria-label="Attach files"
-          title="Attach files or .mp4 replay clips (BLAKE3 verified)"
+          className="icon-button chat-attach-btn"
+          aria-label="Upload file"
+          title="Upload a file"
           onClick={() => void handlePickFiles()}
         >
-          <Paperclip size={16} />
+          <PlusCircle size={18} />
         </button>
 
         <textarea
           className="chat-composer-input"
           aria-label={channel ? `Message #${channel.name}` : 'Message composer'}
-          placeholder={channel ? `Message #${channel.name}…` : 'Select a channel…'}
+          placeholder={channel ? `Message #${channel.name}` : 'Select a channel'}
           rows={1}
           spellCheck={true}
           disabled={!channel}

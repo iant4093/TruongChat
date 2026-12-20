@@ -1,39 +1,42 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
   Hash,
   HeadphoneOff,
   Headphones,
+  LogOut,
   Mic,
   MicOff,
   Monitor,
   MonitorOff,
   Music2,
   PhoneOff,
+  Plus,
+  Settings,
   Settings2,
-  Ticket,
+  UserPlus,
   Volume2,
   Wifi,
 } from 'lucide-react';
 import { MAX_GROUP_MEMBERS } from '../../types/ipc';
-import { Dropdown } from '../Dropdown';
 import { StatusBanner } from '../Feedback';
-import { useChatStore, type NoiseSuppressionMode } from '../../store/useChatStore';
+import { useAppStore } from '../../store/useAppStore';
+import { useChatStore } from '../../store/useChatStore';
+import { toast } from '../../store/feedback';
 import { Avatar } from './Avatar';
 import { SoundboardPopover } from './SoundboardPopover';
-
-const NOISE_OPTIONS: ReadonlyArray<readonly [NoiseSuppressionMode, string]> = [
-  ['rnnoise', 'RNNoise'],
-  ['studio', 'Studio'],
-  ['off', 'Off'],
-];
 
 export const ChannelSidebar: React.FC = () => {
   const [textCollapsed, setTextCollapsed] = useState(false);
   const [voiceCollapsed, setVoiceCollapsed] = useState(false);
   const [soundboardOpen, setSoundboardOpen] = useState(false);
+  const [groupMenuOpen, setGroupMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
 
+  const setPage = useAppStore((s) => s.setPage);
+
+  const identity = useChatStore((s) => s.identity);
   const groups = useChatStore((s) => s.groups);
   const activeGroupId = useChatStore((s) => s.activeGroupId);
   const activeChannelId = useChatStore((s) => s.activeChannelId);
@@ -42,30 +45,49 @@ export const ChannelSidebar: React.FC = () => {
   const voiceByGroup = useChatStore((s) => s.voiceByGroup);
   const metricsByGroup = useChatStore((s) => s.metricsByGroup);
   const audioLevelsByPeer = useChatStore((s) => s.audioLevelsByPeer);
-  const voiceConfig = useChatStore((s) => s.voiceConfig);
   const status = useChatStore((s) => s.status);
+  const joinedVoiceGroupId = useChatStore((s) => s.joinedVoiceGroupId);
   const joinedVoiceChannelId = useChatStore((s) => s.joinedVoiceChannelId);
   const muted = useChatStore((s) => s.muted);
   const deafened = useChatStore((s) => s.deafened);
   const screenSharing = useChatStore((s) => s.screenSharing);
-  const audioPrefs = useChatStore((s) => s.audioPrefs);
   const sidebarWidth = useChatStore((s) => s.sidebarWidth);
 
   const selectChannel = useChatStore((s) => s.selectChannel);
   const joinVoice = useChatStore((s) => s.joinVoice);
   const leaveVoice = useChatStore((s) => s.leaveVoice);
+  const watchStream = useChatStore((s) => s.watchStream);
   const toggleMute = useChatStore((s) => s.toggleMute);
   const toggleDeafen = useChatStore((s) => s.toggleDeafen);
   const toggleScreenShare = useChatStore((s) => s.toggleScreenShare);
   const setScreenShareModalOpen = useChatStore((s) => s.setScreenShareModalOpen);
-  const updateAudioPrefs = useChatStore((s) => s.updateAudioPrefs);
-  const saveVoiceConfig = useChatStore((s) => s.saveVoiceConfig);
   const openModal = useChatStore((s) => s.openModal);
+  const leaveGroup = useChatStore((s) => s.leaveGroup);
   const setSidebarWidth = useChatStore((s) => s.setSidebarWidth);
+
+  useEffect(() => {
+    if (!groupMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setGroupMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setGroupMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [groupMenuOpen]);
 
   const activeGroup = groups.find((g) => g.id === activeGroupId);
   const channels = activeGroupId ? (channelsByGroup[activeGroupId] ?? []) : [];
-  const members = activeGroupId ? (membersByGroup[activeGroupId] ?? []).filter((m) => !m.revoked) : [];
+  const members = activeGroupId
+    ? (membersByGroup[activeGroupId] ?? []).filter((m) => !m.revoked)
+    : [];
   const voiceSnapshots = activeGroupId ? (voiceByGroup[activeGroupId] ?? []) : [];
   const metrics = activeGroupId ? (metricsByGroup[activeGroupId] ?? []) : [];
 
@@ -81,6 +103,26 @@ export const ChannelSidebar: React.FC = () => {
             Math.max(1, metrics.filter((m) => m.rtt_ms != null).length),
         )
       : null;
+
+  const connectionTooltip = (() => {
+    const mode =
+      status?.health === 'DirectMesh'
+        ? 'Direct connection'
+        : status?.health === 'Relayed'
+          ? 'Relayed connection'
+          : 'Connecting';
+    return avgRtt != null && avgRtt > 0 ? `${mode} · ${avgRtt} ms` : mode;
+  })();
+
+  const activeVoiceGroupChannels = joinedVoiceGroupId
+    ? (channelsByGroup[joinedVoiceGroupId] ?? [])
+    : [];
+  const activeVoiceChannel = joinedVoiceChannelId
+    ? activeVoiceGroupChannels.find((c) => c.id === joinedVoiceChannelId)
+    : undefined;
+  const activeVoiceGroupName = joinedVoiceGroupId
+    ? groups.find((g) => g.id === joinedVoiceGroupId)?.name
+    : undefined;
 
   const memberName = (peerId: string) =>
     members.find((m) => m.peer_id === peerId)?.profile.display_name ?? peerId.slice(0, 8);
@@ -100,79 +142,140 @@ export const ChannelSidebar: React.FC = () => {
     window.addEventListener('mouseup', onUp);
   };
 
-  const healthLabel =
-    status?.health === 'DirectMesh'
-      ? 'Direct P2P'
-      : status?.health === 'Relayed'
-        ? 'Relayed'
-        : 'Offline';
-
-  const activeVoiceChannel = joinedVoiceChannelId
-    ? channels.find((c) => c.id === joinedVoiceChannelId)
-    : undefined;
+  const myName = identity?.profile.display_name || 'You';
+  const myStatus = identity?.profile.status ?? 'Online';
+  const myStatusLabel =
+    identity?.profile.status_text ||
+    (myStatus === 'DoNotDisturb' ? 'Do Not Disturb' : myStatus);
 
   return (
     <aside className="chat-channel-sidebar" aria-label="Channels">
-      {/* Group header */}
-      <div className="chat-sidebar-header">
-        <div className="chat-sidebar-group-meta">
-          <div className="chat-sidebar-group-name" title={activeGroup?.name}>
-            {activeGroup?.name ?? 'No group selected'}
-          </div>
+      {/* Group Header */}
+      <div className="chat-sidebar-header" ref={menuRef}>
+        <button
+          type="button"
+          className="chat-sidebar-group-btn"
+          aria-expanded={groupMenuOpen}
+          aria-haspopup="menu"
+          disabled={!activeGroup}
+          onClick={() => setGroupMenuOpen((v) => !v)}
+        >
+          <span className="chat-sidebar-group-name" title={activeGroup?.name}>
+            {activeGroup?.name ?? 'TruongChat'}
+          </span>
           {activeGroup && (
-            <div className="chat-sidebar-group-sub">
-              <span
-                className={`badge ${isGroupFull ? 'badge-warn' : 'badge-ok'}`}
-                title={
-                  isGroupFull
-                    ? `Group has reached the ${MAX_GROUP_MEMBERS}-member cap`
-                    : `${memberCount} of ${MAX_GROUP_MEMBERS} members`
-                }
-              >
-                {memberCount}/{MAX_GROUP_MEMBERS}
-                {isGroupFull ? ' FULL' : ''}
-              </span>
-              <span className="muted tabular">E{activeGroup.current_epoch}</span>
-            </div>
+            <ChevronDown
+              size={15}
+              className={`chat-sidebar-chevron${groupMenuOpen ? ' is-open' : ''}`}
+            />
           )}
-        </div>
+        </button>
 
         {activeGroup && (
-          <div className="chat-sidebar-header-actions">
+          <button
+            type="button"
+            className="icon-button chat-sidebar-invite-btn"
+            aria-label="Invite People"
+            title={isGroupFull ? 'Group is full (10/10)' : 'Invite People'}
+            onClick={() => openModal({ kind: 'invite-ticket', groupId: activeGroup.id })}
+          >
+            <UserPlus size={15} />
+          </button>
+        )}
+
+        {groupMenuOpen && activeGroup && (
+          <div className="panel chat-group-dropdown" role="menu" aria-label="Group menu">
             <button
               type="button"
-              className="icon-button"
-              aria-label="Create invite ticket"
-              title={isGroupFull ? 'Group is full (10/10)' : 'Create invite ticket'}
-              onClick={() => openModal({ kind: 'invite-ticket', groupId: activeGroup.id })}
+              role="menuitem"
+              className="chat-group-menu-item is-accent"
+              onClick={() => {
+                setGroupMenuOpen(false);
+                openModal({ kind: 'invite-ticket', groupId: activeGroup.id });
+              }}
             >
-              <Ticket size={14} />
+              <span>Invite People</span>
+              <UserPlus size={14} />
             </button>
             <button
               type="button"
-              className="icon-button"
-              aria-label="Group settings"
-              title="Group settings"
-              onClick={() => openModal({ kind: 'group-settings', groupId: activeGroup.id })}
+              role="menuitem"
+              className="chat-group-menu-item"
+              onClick={() => {
+                setGroupMenuOpen(false);
+                openModal({
+                  kind: 'create-channel',
+                  groupId: activeGroup.id,
+                  defaultKind: 'Text',
+                });
+              }}
             >
+              <span>Create Channel</span>
+              <Plus size={14} />
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="chat-group-menu-item"
+              onClick={() => {
+                setGroupMenuOpen(false);
+                openModal({ kind: 'group-settings', groupId: activeGroup.id });
+              }}
+            >
+              <span>Group Settings</span>
               <Settings2 size={14} />
+            </button>
+            <div className="chat-menu-sep" aria-hidden="true" />
+            <button
+              type="button"
+              role="menuitem"
+              className="chat-group-menu-item is-danger"
+              onClick={() => {
+                setGroupMenuOpen(false);
+                const name = activeGroup.name;
+                void leaveGroup(activeGroup.id).then(() => {
+                  toast.success(`Left ${name}`);
+                });
+              }}
+            >
+              <span>Leave Group</span>
+              <LogOut size={14} />
             </button>
           </div>
         )}
       </div>
 
-      {/* Collapsible channel list */}
+      {/* Collapsible Channel List */}
       <div className="chat-channel-scroll">
         <div className="chat-channel-section">
-          <button
-            type="button"
-            className="chat-channel-section-toggle"
-            aria-expanded={!textCollapsed}
-            onClick={() => setTextCollapsed((v) => !v)}
-          >
-            {textCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
-            <span>Text Channels</span>
-          </button>
+          <div className="chat-channel-section-header">
+            <button
+              type="button"
+              className="chat-channel-section-toggle"
+              aria-expanded={!textCollapsed}
+              onClick={() => setTextCollapsed((v) => !v)}
+            >
+              {textCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+              <span>Text Channels</span>
+            </button>
+            {activeGroup && (
+              <button
+                type="button"
+                className="chat-channel-add-btn"
+                aria-label="Create text channel"
+                title="Create Channel"
+                onClick={() =>
+                  openModal({
+                    kind: 'create-channel',
+                    groupId: activeGroup.id,
+                    defaultKind: 'Text',
+                  })
+                }
+              >
+                <Plus size={13} />
+              </button>
+            )}
+          </div>
 
           {!textCollapsed && (
             <div className="chat-channel-list">
@@ -186,7 +289,7 @@ export const ChannelSidebar: React.FC = () => {
                     aria-current={active ? 'page' : undefined}
                     onClick={() => void selectChannel(channel.id)}
                   >
-                    <Hash size={14} className="chat-channel-icon" />
+                    <Hash size={15} className="chat-channel-icon" />
                     <span className="chat-channel-name">{channel.name}</span>
                   </button>
                 );
@@ -196,15 +299,34 @@ export const ChannelSidebar: React.FC = () => {
         </div>
 
         <div className="chat-channel-section">
-          <button
-            type="button"
-            className="chat-channel-section-toggle"
-            aria-expanded={!voiceCollapsed}
-            onClick={() => setVoiceCollapsed((v) => !v)}
-          >
-            {voiceCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
-            <span>Voice Rooms</span>
-          </button>
+          <div className="chat-channel-section-header">
+            <button
+              type="button"
+              className="chat-channel-section-toggle"
+              aria-expanded={!voiceCollapsed}
+              onClick={() => setVoiceCollapsed((v) => !v)}
+            >
+              {voiceCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+              <span>Voice Channels</span>
+            </button>
+            {activeGroup && (
+              <button
+                type="button"
+                className="chat-channel-add-btn"
+                aria-label="Create voice channel"
+                title="Create Voice Channel"
+                onClick={() =>
+                  openModal({
+                    kind: 'create-channel',
+                    groupId: activeGroup.id,
+                    defaultKind: 'Voice',
+                  })
+                }
+              >
+                <Plus size={13} />
+              </button>
+            )}
+          </div>
 
           {!voiceCollapsed && (
             <div className="chat-channel-list">
@@ -212,45 +334,60 @@ export const ChannelSidebar: React.FC = () => {
                 const snap = voiceSnapshots.find((v) => v.channel_id === channel.id);
                 const participants = snap?.participants ?? [];
                 const active = channel.id === activeChannelId;
-                const hasLive4K = participants.some((p) => p.screen_sharing);
+                const isJoinedHere = channel.id === joinedVoiceChannelId;
 
                 return (
                   <div key={channel.id} className="chat-voice-room-block">
                     <button
                       type="button"
-                      className={`chat-channel-item${active ? ' is-active' : ''}`}
+                      className={`chat-channel-item${active ? ' is-active' : ''}${isJoinedHere ? ' is-connected' : ''}`}
                       onClick={() => {
                         if (activeGroupId) void joinVoice(activeGroupId, channel.id);
                       }}
                     >
-                      <Volume2 size={14} className="chat-channel-icon" />
+                      <Volume2 size={15} className="chat-channel-icon" />
                       <span className="chat-channel-name">{channel.name}</span>
-                      {hasLive4K && <span className="chat-live-badge">LIVE 4K60</span>}
                     </button>
 
                     {participants.length > 0 && (
                       <div className="chat-voice-participants">
                         {participants.map((p) => {
-                          const isSpeaking = audioLevelsByPeer[p.peer_id]?.is_speaking ?? p.speaking;
+                          const isSpeaking =
+                            audioLevelsByPeer[p.peer_id]?.is_speaking ?? p.speaking;
                           const member = members.find((m) => m.peer_id === p.peer_id);
+                          const display = memberName(p.peer_id);
                           return (
                             <div
                               key={p.peer_id}
                               className={`chat-voice-member${isSpeaking ? ' is-speaking' : ''}`}
                             >
                               <Avatar
-                                name={memberName(p.peer_id)}
+                                name={display}
                                 size="xs"
                                 speaking={isSpeaking}
                                 avatarBlob={member?.profile.avatar_blob}
                               />
-                              <span className="chat-voice-member-name">{memberName(p.peer_id)}</span>
+                              <span className="chat-voice-member-name">{display}</span>
                               <span className="chat-voice-member-icons">
-                                {p.screen_sharing && <Monitor size={11} className="is-live" />}
+                                {p.screen_sharing && (
+                                  <button
+                                    type="button"
+                                    className="chat-live-badge is-clickable"
+                                    title={`Watch ${display}'s stream`}
+                                    onClick={() => {
+                                      if (!activeGroupId) return;
+                                      void joinVoice(activeGroupId, channel.id).then(() =>
+                                        watchStream(activeGroupId, channel.id, p.peer_id),
+                                      );
+                                    }}
+                                  >
+                                    LIVE
+                                  </button>
+                                )}
                                 {p.deafened ? (
-                                  <HeadphoneOff size={11} className="is-muted" />
+                                  <HeadphoneOff size={12} className="is-muted" />
                                 ) : p.muted ? (
-                                  <MicOff size={11} className="is-muted" />
+                                  <MicOff size={12} className="is-muted" />
                                 ) : null}
                               </span>
                             </div>
@@ -266,54 +403,90 @@ export const ChannelSidebar: React.FC = () => {
         </div>
       </div>
 
-      {/* Sidebar footer: status banner + persistent Voice & Stream Dock */}
+      {/* Bottom Dock: Status banner + Slide-up Voice Connected (only when in voice!) + Classic Discord User Bar */}
       <div className="chat-sidebar-footer">
         <StatusBanner />
 
-        <div className="chat-voice-dock">
-          <div className="chat-voice-dock-status">
-            <div className="chat-voice-dock-health">
-              <Wifi size={12} className={status?.health === 'DirectMesh' ? 'is-ok' : 'is-warn'} />
-              <span>{activeVoiceChannel ? activeVoiceChannel.name : healthLabel}</span>
-              {avgRtt != null && avgRtt > 0 && <span className="tabular muted">{avgRtt}ms</span>}
+        {activeVoiceChannel && (
+          <div className="chat-voice-connected-panel" role="status" aria-label="Voice connected">
+            <div className="chat-voice-connected-top">
+              <div className="chat-voice-connected-meta" title={connectionTooltip}>
+                <div className="chat-voice-connected-status">
+                  <Wifi size={13} className="is-ok" />
+                  <span>Voice Connected</span>
+                </div>
+                <div className="chat-voice-connected-room">
+                  {activeVoiceChannel.name}
+                  {activeVoiceGroupName ? ` · ${activeVoiceGroupName}` : ''}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="icon-button chat-hangup-btn"
+                aria-label="Disconnect voice"
+                title="Disconnect"
+                onClick={() => void leaveVoice()}
+              >
+                <PhoneOff size={15} />
+              </button>
             </div>
-            <div className="chat-voice-dock-sub">
-              {activeVoiceChannel
-                ? `Voice connected · ${healthLabel}`
-                : status?.relay_url
-                  ? 'Relay standby ready'
-                  : 'Direct mesh active'}
+
+            <div className="chat-voice-connected-actions" style={{ position: 'relative' }}>
+              {soundboardOpen && activeGroupId && (
+                <SoundboardPopover
+                  groupId={activeGroupId}
+                  onClose={() => setSoundboardOpen(false)}
+                />
+              )}
+              <button
+                type="button"
+                className={`chat-dock-pill-btn${screenSharing ? ' is-active' : ''}`}
+                aria-label={screenSharing ? 'Stop screen share' : 'Share screen'}
+                aria-pressed={screenSharing}
+                onClick={() => {
+                  if (screenSharing) {
+                    void toggleScreenShare();
+                  } else {
+                    setScreenShareModalOpen(true);
+                  }
+                }}
+              >
+                {screenSharing ? <MonitorOff size={14} /> : <Monitor size={14} />}
+                <span>{screenSharing ? 'Stop Sharing' : 'Share Screen'}</span>
+              </button>
+              <button
+                type="button"
+                className={`chat-dock-pill-btn${soundboardOpen ? ' is-active' : ''}`}
+                aria-label="Open soundboard"
+                aria-pressed={soundboardOpen}
+                onClick={() => setSoundboardOpen((v) => !v)}
+              >
+                <Music2 size={14} />
+                <span>Soundboard</span>
+              </button>
             </div>
           </div>
+        )}
 
-          <div className="chat-voice-dock-noise">
-            <Dropdown
-              label="Noise suppression"
-              value={audioPrefs.noiseSuppression}
-              options={NOISE_OPTIONS}
-              onChange={(next) => {
-                updateAudioPrefs({ noiseSuppression: next });
-                if (voiceConfig) {
-                  void saveVoiceConfig({
-                    ...voiceConfig,
-                    noise_suppression:
-                      next === 'off' ? 'Off' : next === 'studio' ? 'Studio' : 'RnNoise',
-                  });
-                }
-              }}
+        {/* Classic Discord User Profile Bar */}
+        <div className="chat-user-bar" aria-label="User controls">
+          <div className="chat-user-bar-profile">
+            <Avatar
+              name={myName}
+              size="sm"
+              status={myStatus}
+              avatarBlob={identity?.profile.avatar_blob}
             />
+            <div className="chat-user-bar-info">
+              <div className="chat-user-bar-name">{myName}</div>
+              <div className="chat-user-bar-status">{myStatusLabel}</div>
+            </div>
           </div>
 
-          <div className="chat-voice-dock-controls" style={{ position: 'relative' }}>
-            {soundboardOpen && activeGroupId && (
-              <SoundboardPopover
-                groupId={activeGroupId}
-                onClose={() => setSoundboardOpen(false)}
-              />
-            )}
+          <div className="chat-user-bar-actions">
             <button
               type="button"
-              className={`chat-dock-btn${muted ? ' is-danger' : ''}`}
+              className={`icon-button chat-user-btn${muted ? ' is-danger' : ''}`}
               aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
               aria-pressed={muted}
               title={muted ? 'Unmute' : 'Mute'}
@@ -323,7 +496,7 @@ export const ChannelSidebar: React.FC = () => {
             </button>
             <button
               type="button"
-              className={`chat-dock-btn${deafened ? ' is-danger' : ''}`}
+              className={`icon-button chat-user-btn${deafened ? ' is-danger' : ''}`}
               aria-label={deafened ? 'Undeafen audio' : 'Deafen audio'}
               aria-pressed={deafened}
               title={deafened ? 'Undeafen' : 'Deafen'}
@@ -333,40 +506,12 @@ export const ChannelSidebar: React.FC = () => {
             </button>
             <button
               type="button"
-              className={`chat-dock-btn${screenSharing ? ' is-active' : ''}`}
-              aria-label={screenSharing ? 'Stop screen share' : 'Share screen'}
-              aria-pressed={screenSharing}
-              title={screenSharing ? 'Stop sharing' : 'Share screen (4K60)'}
-              onClick={() => {
-                if (screenSharing) {
-                  void toggleScreenShare();
-                } else {
-                  setScreenShareModalOpen(true);
-                }
-              }}
+              className="icon-button chat-user-btn"
+              aria-label="Settings"
+              title="Settings (⌘,)"
+              onClick={() => setPage('settings')}
             >
-              {screenSharing ? <MonitorOff size={15} /> : <Monitor size={15} />}
-            </button>
-            <button
-              type="button"
-              className={`chat-dock-btn${soundboardOpen ? ' is-active' : ''}`}
-              aria-label="Open soundboard"
-              aria-pressed={soundboardOpen}
-              title="Soundboard"
-              disabled={!activeGroupId}
-              onClick={() => setSoundboardOpen((v) => !v)}
-            >
-              <Music2 size={15} />
-            </button>
-            <button
-              type="button"
-              className="chat-dock-btn is-hangup"
-              aria-label="Disconnect voice"
-              title="Disconnect voice"
-              disabled={!activeVoiceChannel}
-              onClick={() => void leaveVoice()}
-            >
-              <PhoneOff size={15} />
+              <Settings size={15} />
             </button>
           </div>
         </div>

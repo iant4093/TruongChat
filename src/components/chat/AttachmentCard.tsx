@@ -1,5 +1,14 @@
 import React from 'react';
-import { Download, FileAudio, FileCode, FileImage, FileText, FileVideo, Radio } from 'lucide-react';
+import {
+  CheckCircle2,
+  Clock,
+  Download,
+  FileAudio,
+  FileCode,
+  FileImage,
+  FileText,
+  FileVideo,
+} from 'lucide-react';
 import type { AttachmentMeta, BlobTransferProgress } from '../../types/ipc';
 import { formatBytes } from '../../lib/format';
 
@@ -25,6 +34,15 @@ export const AttachmentCard: React.FC<{
     totalBytes > 0 ? Math.min(100, Math.round((transferred / totalBytes) * 100)) : 0;
   const isOffline = seeders === 0 || progress?.state === 'Unavailable';
   const isTransferring = progress?.state === 'Transferring';
+  const isCompleted = progress?.state === 'Completed';
+
+  const statusLabel = isCompleted
+    ? 'Downloaded'
+    : isTransferring
+      ? `Downloading ${pct}%`
+      : isOffline
+        ? 'Waiting for sender to come online'
+        : 'Available';
 
   return (
     <div className="chat-attachment-card">
@@ -38,29 +56,29 @@ export const AttachmentCard: React.FC<{
         </div>
 
         <div className="chat-attachment-meta">
-          <span className="mono chat-blake-pill" title={`BLAKE3: ${attachment.blob_hash}`}>
-            BLAKE3 {attachment.blob_hash.slice(0, 8)}…
-          </span>
           <span
             className={`chat-seeder-badge ${isOffline ? 'is-offline' : 'is-online'}`}
           >
-            <Radio size={11} />
-            <span>
-              {isOffline
-                ? 'Queued until sender returns'
-                : `${seeders} ${seeders === 1 ? 'seeder' : 'seeders'} online`}
-            </span>
+            {isCompleted ? (
+              <CheckCircle2 size={11} />
+            ) : isOffline ? (
+              <Clock size={11} />
+            ) : null}
+            <span>{statusLabel}</span>
           </span>
         </div>
 
-        {(isTransferring || progress?.state === 'Completed') && (
+        {(isTransferring || isCompleted) && (
           <div className="chat-attachment-progress">
-            <div className="progress-bar" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
-              <div style={{ width: `${progress?.state === 'Completed' ? 100 : pct}%` }} />
+            <div
+              className="progress-bar"
+              role="progressbar"
+              aria-valuenow={isCompleted ? 100 : pct}
+              aria-valuemin={0}
+              aria-valuemax={100}
+            >
+              <div style={{ width: `${isCompleted ? 100 : pct}%` }} />
             </div>
-            <span className="muted tabular">
-              {progress?.state === 'Completed' ? 'Verified' : `${pct}%`}
-            </span>
           </div>
         )}
       </div>
@@ -69,7 +87,7 @@ export const AttachmentCard: React.FC<{
         type="button"
         className="icon-button"
         aria-label={`Download ${attachment.filename}`}
-        title={isOffline ? 'Queued until sender returns' : 'Download'}
+        title={isOffline ? 'Waiting for sender to come online' : 'Download'}
         onClick={() => onDownload(attachment.blob_hash, attachment.filename)}
       >
         <Download size={14} />

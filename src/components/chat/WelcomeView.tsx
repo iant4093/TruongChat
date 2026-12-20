@@ -1,0 +1,236 @@
+import React, { useEffect, useState } from 'react';
+import { ArrowRight, Check, MessageSquarePlus, UserPlus } from 'lucide-react';
+import { INVITE_TICKET_PREFIX } from '../../types/ipc';
+import { useChatStore } from '../../store/useChatStore';
+import { toast } from '../../store/feedback';
+
+export const WelcomeView: React.FC = () => {
+  const identity = useChatStore((s) => s.identity);
+  const updateProfile = useChatStore((s) => s.updateProfile);
+  const createGroup = useChatStore((s) => s.createGroup);
+  const joinGroupByTicket = useChatStore((s) => s.joinGroupByTicket);
+
+  const currentName = identity?.profile.display_name ?? '';
+  const [displayName, setDisplayName] = useState(currentName);
+  const [nameSaved, setNameSaved] = useState(false);
+  const [savingName, setSavingName] = useState(false);
+
+  const [groupName, setGroupName] = useState('');
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+
+  const [inviteCode, setInviteCode] = useState('');
+  const [joining, setJoining] = useState(false);
+  const [joinError, setJoinError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (currentName && !displayName) {
+      setDisplayName(currentName);
+    }
+  }, [currentName, displayName]);
+
+  const handleSaveName = async () => {
+    const trimmed = displayName.trim();
+    if (!trimmed || trimmed === currentName) return;
+    setSavingName(true);
+    const res = await updateProfile({ display_name: trimmed });
+    setSavingName(false);
+    if (!res.ok) {
+      toast.error(res.error ?? 'Could not save your name.');
+      return;
+    }
+    setNameSaved(true);
+    window.setTimeout(() => setNameSaved(false), 2000);
+  };
+
+  const handleCreateGroup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = groupName.trim();
+    if (!trimmed) {
+      setCreateError('Give your group a name to get started.');
+      return;
+    }
+    setCreateError(null);
+    setCreating(true);
+    const res = await createGroup(trimmed, null);
+    setCreating(false);
+    if (!res.ok) {
+      setCreateError(res.error ?? 'Could not create group. Please try again.');
+      return;
+    }
+    setGroupName('');
+    toast.success(`Created ${trimmed}! Invite your friends anytime.`);
+  };
+
+  const handleJoinGroup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = inviteCode.trim();
+    if (!trimmed) {
+      setJoinError('Paste an invite code from your friend.');
+      return;
+    }
+    if (!trimmed.startsWith(INVITE_TICKET_PREFIX) || trimmed.length <= INVITE_TICKET_PREFIX.length + 6) {
+      setJoinError(`That doesn't look like a valid invite code (it starts with ${INVITE_TICKET_PREFIX}).`);
+      return;
+    }
+    setJoinError(null);
+    setJoining(true);
+    const res = await joinGroupByTicket(trimmed);
+    setJoining(false);
+    if (!res.ok) {
+      setJoinError(res.error ?? 'That invite code may be expired or invalid.');
+      return;
+    }
+    setInviteCode('');
+    toast.success('Joined group!');
+  };
+
+  return (
+    <main className="chat-welcome-screen" aria-label="Welcome to TruongChat">
+      <div className="chat-welcome-card">
+        <div className="chat-welcome-hero">
+          <img
+            src="/app-icon.png"
+            alt="TruongChat"
+            className="chat-welcome-icon"
+            onError={(e) => {
+              (e.currentTarget as HTMLImageElement).style.display = 'none';
+            }}
+          />
+          <h1 className="chat-welcome-title">Welcome to TruongChat</h1>
+          <p className="chat-welcome-subtitle">
+            Private voice, chat, and 4K screen sharing directly with your friends — no servers needed.
+          </p>
+        </div>
+
+        {/* Step 1: Display Name */}
+        <section className="chat-welcome-step" aria-labelledby="welcome-step-name">
+          <div className="chat-welcome-step-label">
+            <span className="chat-welcome-step-num">1</span>
+            <h2 id="welcome-step-name">Your Name</h2>
+          </div>
+          <form
+            className="chat-welcome-name-row"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleSaveName();
+            }}
+          >
+            <input
+              type="text"
+              className="text-input"
+              aria-label="What should friends call you?"
+              placeholder="What should friends call you?"
+              value={displayName}
+              maxLength={48}
+              onChange={(e) => {
+                setDisplayName(e.target.value);
+                setNameSaved(false);
+              }}
+              onBlur={() => void handleSaveName()}
+            />
+            <button
+              type="submit"
+              className={`button${nameSaved ? ' is-saved' : ''}`}
+              disabled={savingName || !displayName.trim()}
+            >
+              {nameSaved ? (
+                <>
+                  <Check size={14} />
+                  <span>Saved</span>
+                </>
+              ) : (
+                <span>{savingName ? 'Saving…' : 'Save'}</span>
+              )}
+            </button>
+          </form>
+        </section>
+
+        {/* Step 2: Create or Join */}
+        <section className="chat-welcome-step" aria-labelledby="welcome-step-start">
+          <div className="chat-welcome-step-label">
+            <span className="chat-welcome-step-num">2</span>
+            <h2 id="welcome-step-start">Jump Right In</h2>
+          </div>
+
+          <div className="chat-welcome-actions-grid">
+            <form
+              className="chat-welcome-action-card"
+              onSubmit={(e) => void handleCreateGroup(e)}
+            >
+              <div className="chat-welcome-action-icon">
+                <MessageSquarePlus size={20} />
+              </div>
+              <h3>Create a Group</h3>
+              <p className="muted">
+                Start a space for up to 10 friends with text chat and a voice room ready to go.
+              </p>
+              <input
+                type="text"
+                className="text-input"
+                aria-label="Group name"
+                placeholder="Game Night"
+                value={groupName}
+                maxLength={64}
+                onChange={(e) => {
+                  setGroupName(e.target.value);
+                  setCreateError(null);
+                }}
+              />
+              {createError && (
+                <div className="error-banner" role="alert">
+                  {createError}
+                </div>
+              )}
+              <button
+                type="submit"
+                className="button button-primary chat-welcome-cta"
+                disabled={creating}
+              >
+                <span>{creating ? 'Creating…' : 'Create Group'}</span>
+                <ArrowRight size={14} />
+              </button>
+            </form>
+
+            <form
+              className="chat-welcome-action-card"
+              onSubmit={(e) => void handleJoinGroup(e)}
+            >
+              <div className="chat-welcome-action-icon is-secondary">
+                <UserPlus size={20} />
+              </div>
+              <h3>Join a Friend&apos;s Group</h3>
+              <p className="muted">
+                Already have an invite code? Paste it below to join right away.
+              </p>
+              <input
+                type="text"
+                className="text-input mono"
+                aria-label="Invite code"
+                placeholder={`${INVITE_TICKET_PREFIX}...`}
+                value={inviteCode}
+                onChange={(e) => {
+                  setInviteCode(e.target.value);
+                  setJoinError(null);
+                }}
+              />
+              {joinError && (
+                <div className="error-banner" role="alert">
+                  {joinError}
+                </div>
+              )}
+              <button
+                type="submit"
+                className="button chat-welcome-cta"
+                disabled={joining}
+              >
+                <span>{joining ? 'Joining…' : 'Join Group'}</span>
+                <ArrowRight size={14} />
+              </button>
+            </form>
+          </div>
+        </section>
+      </div>
+    </main>
+  );
+};

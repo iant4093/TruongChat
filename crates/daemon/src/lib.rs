@@ -219,6 +219,38 @@ async fn supervise_wake_lock(backend: Arc<dyn DaemonBackend>, mut shutdown: watc
     drop(guard);
 }
 
+/// Returns a friendly default display name derived from the OS username (title-cased with
+/// separators turned into spaces), falling back to `"User"` if unavailable.
+///
+/// Never returns an empty string, `"Peer"`, or a raw hex `PeerId`.
+pub(crate) fn friendly_default_display_name() -> String {
+    let raw = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .ok()
+        .unwrap_or_default();
+    format_friendly_name(&raw)
+}
+
+pub(crate) fn format_friendly_name(raw: &str) -> String {
+    let cleaned: Vec<String> = raw
+        .split(['_', '.', '-'])
+        .flat_map(str::split_whitespace)
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "User".to_owned()
+    } else {
+        cleaned.join(" ")
+    }
+}
+
 fn default_daemon_data_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
     if let Some(home) = std::env::var_os("HOME") {
@@ -368,5 +400,15 @@ mod tests {
             .expect("daemon clean exit");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn friendly_name_formats_os_usernames() {
+        assert_eq!(format_friendly_name("alice"), "Alice");
+        assert_eq!(format_friendly_name("ian_truong"), "Ian Truong");
+        assert_eq!(format_friendly_name("jane.doe-dev"), "Jane Doe Dev");
+        assert_eq!(format_friendly_name("   "), "User");
+        assert_eq!(format_friendly_name(""), "User");
+        assert_eq!(format_friendly_name("___"), "User");
     }
 }

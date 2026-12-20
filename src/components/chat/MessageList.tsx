@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   CornerUpLeft,
+  Hash,
   Pencil,
   Pin,
   Smile,
   Trash2,
+  UserPlus,
+  Volume2,
 } from 'lucide-react';
 import type { AttachmentMeta, ChatMessage, CustomEmote, MemberRecord } from '../../types/ipc';
 import { useChatStore } from '../../store/useChatStore';
@@ -372,6 +375,7 @@ export const MessageList: React.FC<{
 
   const activeGroupId = useChatStore((s) => s.activeGroupId);
   const activeChannelId = useChatStore((s) => s.activeChannelId);
+  const channelsByGroup = useChatStore((s) => s.channelsByGroup);
   const localPeerId = useChatStore((s) => s.identity?.peer_id ?? null);
   const messages = useChatStore((s) =>
     s.activeChannelId ? (s.messagesByChannel[s.activeChannelId] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES,
@@ -398,6 +402,14 @@ export const MessageList: React.FC<{
   const togglePin = useChatStore((s) => s.togglePin);
   const loadOlderMessages = useChatStore((s) => s.loadOlderMessages);
   const downloadBlob = useChatStore((s) => s.downloadBlob);
+  const openModal = useChatStore((s) => s.openModal);
+  const joinVoice = useChatStore((s) => s.joinVoice);
+
+  const channels = activeGroupId ? (channelsByGroup[activeGroupId] ?? []) : [];
+  const activeChannel = channels.find((c) => c.id === activeChannelId);
+  const firstVoiceChannel = channels.find((c) => c.kind === 'Voice');
+  const activeMembersCount = members.filter((m) => !m.revoked).length;
+  const showStarterActions = messages.length <= 2 || activeMembersCount <= 1;
 
   const memberMap = useMemo(() => {
     const map = new Map<string, MemberRecord>();
@@ -674,6 +686,40 @@ export const MessageList: React.FC<{
       aria-label="Message timeline"
       onScroll={handleScroll}
     >
+      {!hasMore && activeChannel && (
+        <div className="chat-channel-starter" aria-label={`Welcome to #${activeChannel.name}`}>
+          <div className="chat-channel-starter-icon">
+            <Hash size={28} />
+          </div>
+          <h3 className="chat-channel-starter-title">Welcome to #{activeChannel.name}!</h3>
+          <p className="chat-channel-starter-sub muted">
+            {activeChannel.topic || `This is the start of #${activeChannel.name}.`}
+          </p>
+          {showStarterActions && activeGroupId && (
+            <div className="chat-channel-starter-actions">
+              <button
+                type="button"
+                className="button button-primary chat-starter-pill"
+                onClick={() => openModal({ kind: 'invite-ticket', groupId: activeGroupId })}
+              >
+                <UserPlus size={14} />
+                <span>Invite Friends</span>
+              </button>
+              {firstVoiceChannel && (
+                <button
+                  type="button"
+                  className="button chat-starter-pill"
+                  onClick={() => void joinVoice(activeGroupId, firstVoiceChannel.id)}
+                >
+                  <Volume2 size={14} />
+                  <span>Join {firstVoiceChannel.name} Voice</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       {hasMore ? (
         <div className="chat-load-older-wrap">
           <button
@@ -697,14 +743,7 @@ export const MessageList: React.FC<{
         </div>
       ) : null}
 
-      {messages.length === 0 ? (
-        <div className="chat-empty-timeline">
-          <div className="empty-state-title">No messages yet</div>
-          <div className="empty-state-description">
-            Messages are encrypted end-to-end and synced peer-to-peer across your group mesh.
-          </div>
-        </div>
-      ) : (
+      {messages.length === 0 ? null : (
         <>
           {topSpacer > 0 && (
             <div style={{ height: topSpacer, flexShrink: 0 }} aria-hidden="true" />

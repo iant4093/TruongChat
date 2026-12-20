@@ -1,5 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { AppWindow, Monitor, Sparkles, Volume2, X } from 'lucide-react';
+import {
+  AppWindow,
+  ChevronDown,
+  ChevronRight,
+  Monitor,
+  Sparkles,
+  Volume2,
+  X,
+} from 'lucide-react';
 import type { CaptureSourceInfo, CaptureSourceKind, VideoCodec } from '../../types/ipc';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { daemonRequest, hasVariant } from '../../lib/daemonClient';
@@ -7,11 +15,17 @@ import { useChatStore } from '../../store/useChatStore';
 import { SegmentedControl, ToggleRow } from '../ui';
 import { toast } from '../../store/feedback';
 
-const KIND_FILTERS: ReadonlyArray<readonly ['All' | CaptureSourceKind, string]> = [
-  ['All', 'All'],
-  ['Display', 'Displays'],
+type SourceTab = 'Display' | 'Window';
+type QualityPreset = 'standard' | 'ultra';
+
+const SOURCE_TABS: ReadonlyArray<readonly [SourceTab, string]> = [
+  ['Display', 'Screens'],
   ['Window', 'Windows'],
-  ['Application', 'Apps'],
+];
+
+const QUALITY_PRESETS: ReadonlyArray<readonly [QualityPreset, string]> = [
+  ['standard', 'Standard (1080p 60fps)'],
+  ['ultra', 'Ultra (4K 60fps)'],
 ];
 
 const CODEC_OPTIONS: ReadonlyArray<readonly [VideoCodec, string]> = [
@@ -39,9 +53,11 @@ export const ScreenShareModal: React.FC<{
 
   const [sources, setSources] = useState<CaptureSourceInfo[]>([]);
   const [loading, setLoading] = useState(false);
-  const [filter, setFilter] = useState<'All' | CaptureSourceKind>('All');
+  const [tab, setTab] = useState<SourceTab>('Display');
   const [selectedSourceId, setSelectedSourceId] = useState<string>('');
+  const [qualityPreset, setQualityPreset] = useState<QualityPreset>('ultra');
   const [includeAppAudio, setIncludeAppAudio] = useState(true);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [hdrToSdr, setHdrToSdr] = useState(videoPrefs.hdrToSdr);
   const [preferredCodec, setPreferredCodec] = useState<VideoCodec>(
     videoPrefs.codec === 'av1' ? 'Av1' : videoPrefs.codec === 'hevc' ? 'Hevc' : 'H264',
@@ -71,6 +87,7 @@ export const ScreenShareModal: React.FC<{
 
   useEffect(() => {
     if (!open) return;
+    setAdvancedOpen(false);
     let cancelled = false;
     setLoading(true);
     void daemonRequest('ListCaptureSources')
@@ -82,6 +99,11 @@ export const ScreenShareModal: React.FC<{
           setSelectedSourceId((prev) =>
             list.some((s) => s.id === prev) ? prev : list[0].id,
           );
+          if (!list.some((s) => s.kind === 'Display')) {
+            setTab('Window');
+          } else {
+            setTab('Display');
+          }
         }
       })
       .catch(() => {
@@ -95,10 +117,10 @@ export const ScreenShareModal: React.FC<{
     };
   }, [open]);
 
-  const filteredSources = useMemo(
-    () => (filter === 'All' ? sources : sources.filter((s) => s.kind === filter)),
-    [filter, sources],
-  );
+  const filteredSources = useMemo(() => {
+    if (tab === 'Display') return sources.filter((s) => s.kind === 'Display');
+    return sources.filter((s) => s.kind === 'Window' || s.kind === 'Application');
+  }, [tab, sources]);
 
   if (!open) return null;
 
@@ -116,10 +138,21 @@ export const ScreenShareModal: React.FC<{
     return target ? { groupId: activeGroupId, channelId: target.id } : null;
   };
 
+  const applyPreset = (preset: QualityPreset) => {
+    setQualityPreset(preset);
+    if (preset === 'standard') {
+      setTargetFps('60');
+      setBitrateMbps(10);
+    } else {
+      setTargetFps('60');
+      setBitrateMbps(20);
+    }
+  };
+
   const handleStart = async () => {
     const voiceTarget = resolveVoiceTarget();
     if (!voiceTarget) {
-      toast.error('Join or create a Voice Room before sharing your screen.');
+      toast.error('Join a voice channel before sharing your screen.');
       return;
     }
     const sourceId = selectedSource?.id || 'primary-display';
@@ -145,9 +178,9 @@ export const ScreenShareModal: React.FC<{
   };
 
   const iconForKind = (kind: CaptureSourceKind) => {
-    if (kind === 'Display') return <Monitor size={18} />;
-    if (kind === 'Application') return <Volume2 size={18} />;
-    return <AppWindow size={18} />;
+    if (kind === 'Display') return <Monitor size={20} />;
+    if (kind === 'Application') return <Volume2 size={20} />;
+    return <AppWindow size={20} />;
   };
 
   return (
@@ -156,14 +189,14 @@ export const ScreenShareModal: React.FC<{
         className="panel chat-modal chat-modal-wide"
         role="dialog"
         aria-modal="true"
-        aria-label="Share Screen"
+        aria-label="Share Your Screen"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="chat-modal-header">
           <div>
-            <h3>Share Screen (4K60)</h3>
+            <h3>Share Your Screen</h3>
             <span className="muted" style={{ fontSize: 12 }}>
-              Hardware-encoded zero-copy stream via P2P k=2 relay tree
+              Pick what you want to share with your voice channel.
             </span>
           </div>
           <button
@@ -178,19 +211,20 @@ export const ScreenShareModal: React.FC<{
 
         <div className="chat-modal-segment">
           <SegmentedControl
-            value={filter}
-            options={KIND_FILTERS}
-            onChange={(next) => setFilter(next)}
+            value={tab}
+            options={SOURCE_TABS}
+            onChange={(next) => setTab(next)}
           />
         </div>
 
         <div className="chat-capture-grid" role="listbox" aria-label="Capture sources">
           {loading ? (
-            <div className="muted chat-capture-empty">Enumerating displays and windows…</div>
+            <div className="muted chat-capture-empty">Looking for screens and windows…</div>
           ) : filteredSources.length === 0 ? (
             <div className="muted chat-capture-empty">
-              No capture sources reported by the daemon. You can still start with the primary
-              display fallback.
+              {tab === 'Display'
+                ? 'Ready to share your main screen.'
+                : 'No open windows found right now.'}
             </div>
           ) : (
             filteredSources.map((src) => {
@@ -217,7 +251,7 @@ export const ScreenShareModal: React.FC<{
                       {src.name}
                     </strong>
                     <span className="muted tabular">
-                      {src.kind} · {src.width}×{src.height}
+                      {src.kind === 'Display' ? 'Screen' : 'Window'} · {src.width}×{src.height}
                     </span>
                   </div>
                 </button>
@@ -226,59 +260,83 @@ export const ScreenShareModal: React.FC<{
           )}
         </div>
 
-        <div className="chat-share-options">
-          <div className="chat-share-options-grid">
-            <div className="settings-field">
-              <span>Preferred Codec</span>
-              <SegmentedControl
-                value={preferredCodec}
-                options={CODEC_OPTIONS}
-                onChange={(next) => setPreferredCodec(next)}
-              />
-            </div>
-
-            <div className="settings-field">
-              <span>Target Frame Rate</span>
-              <SegmentedControl
-                value={targetFps}
-                options={FPS_OPTIONS}
-                onChange={(next) => setTargetFps(next)}
-              />
-            </div>
+        <div className="chat-share-simple-options">
+          <div className="settings-field">
+            <span>Stream Quality</span>
+            <SegmentedControl
+              value={qualityPreset}
+              options={QUALITY_PRESETS}
+              onChange={(next) => applyPreset(next)}
+            />
           </div>
 
-          <label className="settings-field" style={{ marginTop: 12 }}>
-            <span>
-              Max Bitrate:{' '}
-              <strong className="tabular">{bitrateMbps} Mbps</strong>
-            </span>
-            <input
-              type="range"
-              aria-label="Max bitrate Mbps"
-              min={4}
-              max={50}
-              step={1}
-              value={bitrateMbps}
-              onChange={(e) => setBitrateMbps(Number(e.target.value))}
-            />
-          </label>
-
-          <div className="card" style={{ marginTop: 12 }}>
-            <div className="card-body stack" style={{ gap: 10 }}>
+          <div className="card">
+            <div className="card-body">
               <ToggleRow
-                label="Per-App System Audio"
-                description="Capture isolated audio from the selected window/app without echo."
+                label="Share Audio"
+                description="Let friends hear sound from what you're sharing."
                 checked={includeAppAudio}
                 onChange={setIncludeAppAudio}
               />
-              <ToggleRow
-                label="HDR → SDR Tone Mapping"
-                description="Map 10-bit HDR captures cleanly for viewers on SDR displays."
-                checked={hdrToSdr}
-                onChange={setHdrToSdr}
-              />
             </div>
           </div>
+
+          <button
+            type="button"
+            className="chat-disclosure-btn"
+            aria-expanded={advancedOpen}
+            onClick={() => setAdvancedOpen((v) => !v)}
+          >
+            {advancedOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            <span>Advanced Settings</span>
+          </button>
+
+          {advancedOpen && (
+            <div className="card chat-advanced-panel" data-testid="screen-share-advanced">
+              <div className="card-body stack" style={{ gap: 12 }}>
+                <div className="chat-share-options-grid">
+                  <div className="settings-field">
+                    <span>Codec</span>
+                    <SegmentedControl
+                      value={preferredCodec}
+                      options={CODEC_OPTIONS}
+                      onChange={(next) => setPreferredCodec(next)}
+                    />
+                  </div>
+                  <div className="settings-field">
+                    <span>Frame Rate</span>
+                    <SegmentedControl
+                      value={targetFps}
+                      options={FPS_OPTIONS}
+                      onChange={(next) => setTargetFps(next)}
+                    />
+                  </div>
+                </div>
+
+                <label className="settings-field">
+                  <span>
+                    Max Bitrate: <strong className="tabular">{bitrateMbps} Mbps</strong>
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="Max bitrate Mbps"
+                    min={4}
+                    max={50}
+                    step={1}
+                    value={bitrateMbps}
+                    onChange={(e) => setBitrateMbps(Number(e.target.value))}
+                  />
+                </label>
+
+                <ToggleRow
+                  label="HDR Tone Mapping"
+                  description="Keep colors looking natural for friends on standard screens."
+                  checked={hdrToSdr}
+                  onChange={setHdrToSdr}
+                />
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="row" style={{ justifyContent: 'flex-end', marginTop: 16, gap: 8 }}>
@@ -291,7 +349,7 @@ export const ScreenShareModal: React.FC<{
             disabled={submitting}
             onClick={() => void handleStart()}
           >
-            {submitting ? 'Starting…' : 'Start Sharing'}
+            {submitting ? 'Starting…' : 'Go Live'}
           </button>
         </div>
       </div>

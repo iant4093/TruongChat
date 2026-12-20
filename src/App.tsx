@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Columns2, Hash, MessageSquare, Monitor, Volume2 } from 'lucide-react';
 import { useAppStore } from './store/useAppStore';
 import { useChatStore } from './store/useChatStore';
 import { FeedbackHost } from './components/Feedback';
@@ -23,6 +22,7 @@ import { RightInspector } from './components/chat/RightInspector';
 import { GroupModals } from './components/chat/GroupModals';
 import { ScreenShareModal } from './components/chat/ScreenShareModal';
 import { SettingsModal } from './components/chat/SettingsModal';
+import { WelcomeView } from './components/chat/WelcomeView';
 
 const inTauri = () => '__TAURI_INTERNALS__' in window;
 const nativeMacTitlebar = typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
@@ -39,10 +39,10 @@ export const App: React.FC = () => {
   const page = useAppStore((s) => s.page);
   const setPage = useAppStore((s) => s.setPage);
 
+  const ready = useChatStore((s) => s.ready);
+  const groups = useChatStore((s) => s.groups);
   const bootstrap = useChatStore((s) => s.bootstrap);
-  const activeGroupId = useChatStore((s) => s.activeGroupId);
   const activeChannelId = useChatStore((s) => s.activeChannelId);
-  const channelsByGroup = useChatStore((s) => s.channelsByGroup);
   const stageMode = useChatStore((s) => s.stageMode);
   const setStageMode = useChatStore((s) => s.setStageMode);
   const inspectorOpen = useChatStore((s) => s.inspectorOpen);
@@ -114,9 +114,6 @@ export const App: React.FC = () => {
     };
   }, [pttEnabled, pttKeybind, setPttActive]);
 
-  const channels = activeGroupId ? (channelsByGroup[activeGroupId] ?? []) : [];
-  const activeChannel = channels.find((c) => c.id === activeChannelId);
-
   const jumpToMessage = (channelId: string, messageId: string) => {
     closeSearch();
     if (channelId !== activeChannelId) {
@@ -143,77 +140,44 @@ export const App: React.FC = () => {
     ['--chat-channel-sidebar-width' as string]: `${sidebarWidth}px`,
   } as React.CSSProperties;
 
+  const showWelcome = ready && groups.length === 0;
+
   return (
     <div className={frameClass}>
-      <Titlebar inTauri={inTauri()} windowsCaption={windowsCaption} />
+      <Titlebar
+        inTauri={inTauri()}
+        windowsCaption={windowsCaption}
+        onJumpToMessage={jumpToMessage}
+      />
 
-      <div
-        className={`chat-workspace-grid${inspectorOpen ? '' : ' is-members-hidden'}`}
-        style={gridStyle}
-      >
-        <GroupRail />
-        <ChannelSidebar />
+      {showWelcome ? (
+        <WelcomeView />
+      ) : (
+        <div
+          className={`chat-workspace-grid${inspectorOpen ? '' : ' is-members-hidden'}`}
+          style={gridStyle}
+        >
+          <GroupRail />
+          <ChannelSidebar />
 
-        <main className="chat-main-pane">
-          {/* Channel / stage sub-header */}
-          <div className="chat-stage-header">
-            <div className="chat-stage-title-wrap">
-              {activeChannel?.kind === 'Voice' ? <Volume2 size={16} /> : <Hash size={16} />}
-              <h2 className="chat-stage-title">{activeChannel?.name ?? 'general'}</h2>
-              {activeChannel?.topic && (
-                <span className="chat-stage-topic muted" title={activeChannel.topic}>
-                  {activeChannel.topic}
-                </span>
+          <main className="chat-main-pane">
+            <SearchDrawer onJumpToMessage={jumpToMessage} />
+
+            <div className={`chat-stage-content is-mode-${stageMode}`}>
+              {(stageMode === 'voice' || stageMode === 'split') && <VoiceStage />}
+
+              {(stageMode === 'text' || stageMode === 'split') && (
+                <div className="chat-text-pane">
+                  <MessageList highlightedMessageId={highlightedMessageId} />
+                  <MessageComposer />
+                </div>
               )}
             </div>
+          </main>
 
-            <div className="segmented-control chat-mode-switch" role="group" aria-label="Stage mode">
-              <button
-                type="button"
-                className="button"
-                aria-pressed={stageMode === 'text'}
-                onClick={() => setStageMode('text')}
-              >
-                <MessageSquare size={13} />
-                <span>Text</span>
-              </button>
-              <button
-                type="button"
-                className="button"
-                aria-pressed={stageMode === 'split'}
-                onClick={() => setStageMode('split')}
-              >
-                <Columns2 size={13} />
-                <span>Split</span>
-              </button>
-              <button
-                type="button"
-                className="button"
-                aria-pressed={stageMode === 'voice'}
-                onClick={() => setStageMode('voice')}
-              >
-                <Monitor size={13} />
-                <span>Stage</span>
-              </button>
-            </div>
-          </div>
-
-          <SearchDrawer onJumpToMessage={jumpToMessage} />
-
-          <div className={`chat-stage-content is-mode-${stageMode}`}>
-            {(stageMode === 'voice' || stageMode === 'split') && <VoiceStage />}
-
-            {(stageMode === 'text' || stageMode === 'split') && (
-              <div className="chat-text-pane">
-                <MessageList highlightedMessageId={highlightedMessageId} />
-                <MessageComposer />
-              </div>
-            )}
-          </div>
-        </main>
-
-        <RightInspector onJumpToMessage={jumpToMessage} />
-      </div>
+          <RightInspector />
+        </div>
+      )}
 
       <GroupModals />
       <ScreenShareModal

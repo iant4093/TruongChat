@@ -2,21 +2,23 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { getVersion } from '@tauri-apps/api/app';
 import {
   AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   HardDrive,
   Info,
-  KeyRound,
   Link2,
   Mic,
   Palette,
-  RefreshCw,
   Trash2,
-  Video,
+  User,
   X,
 } from 'lucide-react';
 import type {
   DevicePairingChallenge,
   NoiseSuppressionMode as ProtocolNoiseMode,
+  UserStatus,
   VoiceConfig,
 } from '../../types/ipc';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
@@ -33,45 +35,41 @@ import {
   getGroupQuotaMb,
   useChatStore,
   type SettingsTab,
-  type VideoCodecPref,
 } from '../../store/useChatStore';
+import { Avatar } from './Avatar';
 
 const TABS: ReadonlyArray<{
   id: SettingsTab;
   label: string;
   icon: React.ComponentType<{ size?: number }>;
 }> = [
-  { id: 'appearance', label: 'Appearance & Themes', icon: Palette },
-  { id: 'audio', label: 'Audio & Voice', icon: Mic },
-  { id: 'video', label: 'Video & 4K60', icon: Video },
-  { id: 'identity', label: 'Identity & Recovery', icon: KeyRound },
-  { id: 'storage', label: 'Storage & Quotas', icon: HardDrive },
-  { id: 'updates', label: 'Updates', icon: RefreshCw },
-  { id: 'about', label: 'About', icon: Info },
+  { id: 'account', label: 'My Account', icon: User },
+  { id: 'voice', label: 'Voice & Video', icon: Mic },
+  { id: 'appearance', label: 'Appearance', icon: Palette },
+  { id: 'storage', label: 'Storage', icon: HardDrive },
+  { id: 'updates', label: 'Updates & About', icon: Info },
+];
+
+const STATUS_OPTIONS: ReadonlyArray<readonly [UserStatus, string]> = [
+  ['Online', 'Online'],
+  ['Idle', 'Idle'],
+  ['DoNotDisturb', 'Do Not Disturb'],
 ];
 
 const FALLBACK_MIC_OPTIONS: ReadonlyArray<readonly [string, string]> = [
   ['MacBook Pro Microphone', 'MacBook Pro Microphone'],
-  ['Shure MV7 USB', 'Shure MV7 USB'],
-  ['AirPods Max (Bluetooth HFP)', 'AirPods Max (Bluetooth HFP)'],
+  ['USB Microphone', 'USB Microphone'],
 ];
 
 const FALLBACK_OUTPUT_OPTIONS: ReadonlyArray<readonly [string, string]> = [
-  ['Studio Headphones (AirPods Max · Bluetooth)', 'Studio Headphones (AirPods Max · Bluetooth)'],
+  ['Default Speakers / Headphones', 'Default Speakers / Headphones'],
   ['MacBook Pro Speakers', 'MacBook Pro Speakers'],
-  ['External DAC (48 kHz)', 'External DAC (48 kHz)'],
 ];
 
 const NOISE_OPTIONS: ReadonlyArray<readonly [ProtocolNoiseMode, string]> = [
-  ['RnNoise', 'RNNoise (AI)'],
-  ['Studio', 'Studio Gate'],
+  ['RnNoise', 'Auto'],
+  ['Studio', 'High'],
   ['Off', 'Off'],
-];
-
-const CODEC_OPTIONS: ReadonlyArray<readonly [VideoCodecPref, string]> = [
-  ['av1', 'AV1 (Hardware)'],
-  ['hevc', 'HEVC / H.265'],
-  ['h264', 'H.264 (Fallback)'],
 ];
 
 const DEFAULT_VOICE_CONFIG: VoiceConfig = {
@@ -100,12 +98,17 @@ export const SettingsModal: React.FC<{
   onClose: () => void;
 }> = ({ open, onClose }) => {
   const [version, setVersion] = useState('1.0.0');
+  const [displayName, setDisplayName] = useState('');
+  const [nameSaved, setNameSaved] = useState(false);
+
+  const [backupOpen, setBackupOpen] = useState(false);
+  const [advancedAudioOpen, setAdvancedAudioOpen] = useState(false);
+
   const [passphrase, setPassphrase] = useState('');
   const [exportedBundle, setExportedBundle] = useState<string | null>(null);
   const [importText, setImportText] = useState('');
   const [recordingPtt, setRecordingPtt] = useState(false);
 
-  // Device pairing state
   const [pairingChallenge, setPairingChallenge] = useState<DevicePairingChallenge | null>(null);
   const [pairingRemainingMs, setPairingRemainingMs] = useState(0);
   const [pairCodeInput, setPairCodeInput] = useState('');
@@ -113,13 +116,12 @@ export const SettingsModal: React.FC<{
 
   const settingsTab = useChatStore((s) => s.settingsTab);
   const setSettingsTab = useChatStore((s) => s.setSettingsTab);
+  const updateProfile = useChatStore((s) => s.updateProfile);
   const audioDevices = useChatStore((s) => s.audioDevices);
   const voiceConfig = useChatStore((s) => s.voiceConfig);
   const audioPrefs = useChatStore((s) => s.audioPrefs);
   const loadAudioState = useChatStore((s) => s.loadAudioState);
   const saveVoiceConfig = useChatStore((s) => s.saveVoiceConfig);
-  const videoPrefs = useChatStore((s) => s.videoPrefs);
-  const updateVideoPrefs = useChatStore((s) => s.updateVideoPrefs);
   const identity = useChatStore((s) => s.identity);
   const groups = useChatStore((s) => s.groups);
   const storagePrefs = useChatStore((s) => s.storagePrefs);
@@ -151,6 +153,13 @@ export const SettingsModal: React.FC<{
   }, []);
 
   useEffect(() => {
+    if (open) {
+      setDisplayName(identity?.profile.display_name ?? '');
+      setNameSaved(false);
+    }
+  }, [open, identity?.profile.display_name]);
+
+  useEffect(() => {
     if (!open) return;
     const token = pushEscapeLayer();
     const onKey = (e: KeyboardEvent) => {
@@ -173,13 +182,11 @@ export const SettingsModal: React.FC<{
     };
   }, [open, onClose, recordingPtt]);
 
-  // Fetch live audio devices and voice config when modal opens on audio tab (or on open).
   useEffect(() => {
     if (!open) return;
     void loadAudioState();
   }, [open, loadAudioState]);
 
-  // Fetch live per-group storage quotas when Storage tab is viewed.
   useEffect(() => {
     if (!open || settingsTab !== 'storage') return;
     for (const grp of groups) {
@@ -187,7 +194,6 @@ export const SettingsModal: React.FC<{
     }
   }, [open, settingsTab, groups, loadStorageQuota]);
 
-  // PTT keybind interactive recorder.
   useEffect(() => {
     if (!recordingPtt) return;
     const onCapture = (e: KeyboardEvent) => {
@@ -200,13 +206,12 @@ export const SettingsModal: React.FC<{
       const keyName = e.code && e.code !== 'Unidentified' ? e.code : e.key;
       setRecordingPtt(false);
       void saveVoiceConfig({ ...effectiveConfig, ptt_keybind: keyName });
-      toast.success(`PTT keybind set to ${keyName}`);
+      toast.success(`Push-to-Talk key set to ${keyName}`);
     };
     window.addEventListener('keydown', onCapture, true);
     return () => window.removeEventListener('keydown', onCapture, true);
   });
 
-  // Device pairing expiry countdown timer.
   useEffect(() => {
     if (!pairingChallenge) return;
     const update = () => {
@@ -230,7 +235,7 @@ export const SettingsModal: React.FC<{
     if (inputDevices.length === 0) return FALLBACK_MIC_OPTIONS;
     return inputDevices.map((d) => [
       d.id,
-      d.is_bluetooth_hfp ? `${d.name} (Bluetooth HFP)` : d.name,
+      d.is_bluetooth_hfp ? `${d.name} (Bluetooth)` : d.name,
     ]);
   }, [inputDevices]);
 
@@ -247,19 +252,29 @@ export const SettingsModal: React.FC<{
   const selectedMicInfo = inputDevices.find((d) => d.id === selectedMicId);
   const selectedOutputInfo = outputDevices.find((d) => d.id === selectedOutputId);
 
-  const micIsBluetoothHfp = Boolean(
-    selectedMicInfo?.is_bluetooth_hfp || /hfp|bluetooth/i.test(selectedMicId),
-  );
+  // Only show the Bluetooth warning when a real Bluetooth HFP conflict is detected.
+  const micIsBluetoothHfp = Boolean(selectedMicInfo?.is_bluetooth_hfp);
   const outputIsBluetooth = Boolean(
     selectedOutputInfo?.is_bluetooth_hfp ||
-      /bluetooth|airpods|sony wh|bose qc|beats/i.test(selectedOutputInfo?.name ?? '') ||
-      /bluetooth|airpods/i.test(selectedOutputId),
+      /bluetooth|airpods|sony wh|bose qc|beats/i.test(selectedOutputInfo?.name ?? ''),
   );
-  const showBluetoothHfpWarning =
-    (micIsBluetoothHfp && outputIsBluetooth) || Boolean(selectedMicInfo?.is_bluetooth_hfp);
+  const showBluetoothHfpWarning = micIsBluetoothHfp && (outputIsBluetooth || Boolean(selectedMicInfo?.is_bluetooth_hfp));
 
   const patchVoice = (patch: Partial<VoiceConfig>) => {
     void saveVoiceConfig({ ...effectiveConfig, ...patch });
+  };
+
+  const handleSaveName = async () => {
+    const trimmed = displayName.trim();
+    if (!trimmed) return;
+    const res = await updateProfile({ display_name: trimmed });
+    if (!res.ok) {
+      toast.error(res.error ?? 'Could not update name.');
+      return;
+    }
+    setNameSaved(true);
+    toast.success('Display name saved');
+    window.setTimeout(() => setNameSaved(false), 2000);
   };
 
   const handleExportBundle = async () => {
@@ -274,7 +289,7 @@ export const SettingsModal: React.FC<{
     if (hasVariant(res, 'RecoveryBundle')) {
       const json = JSON.stringify(res.RecoveryBundle, null, 2);
       setExportedBundle(json);
-      toast.success('Argon2id recovery bundle generated');
+      toast.success('Recovery backup created');
     }
   };
 
@@ -285,27 +300,27 @@ export const SettingsModal: React.FC<{
       if (hasVariant(res, 'Error')) {
         toast.error(res.Error.message);
       } else {
-        toast.success('Identity recovery bundle imported');
+        toast.success('Account restored from backup');
       }
     } catch {
-      toast.error('Invalid recovery bundle JSON.');
+      toast.error('That backup file does not look valid.');
     }
   };
 
   const handleCreatePairingChallenge = async () => {
     const res = await daemonRequest('CreateDevicePairingChallenge').catch((err) => {
-      toast.error(err, 'Pairing challenge failed');
+      toast.error(err, 'Pairing failed');
       return null;
     });
     if (hasVariant(res, 'DevicePairing')) {
       setPairingChallenge(res.DevicePairing);
-      toast.success('Device pairing code ready');
+      toast.success('Pairing code ready');
     }
   };
 
   const handleCompletePairing = async () => {
     const code = pairCodeInput.trim();
-    const device_name = pairDeviceName.trim() || 'Linked Device';
+    const device_name = pairDeviceName.trim() || 'Linked Computer';
     if (!code) {
       toast.error('Enter the 6-digit pairing code.');
       return;
@@ -313,7 +328,7 @@ export const SettingsModal: React.FC<{
     const res = await daemonRequest({
       CompleteDevicePairing: { code, device_name },
     }).catch((err) => {
-      toast.error(err, 'Device pairing failed');
+      toast.error(err, 'Pairing failed');
       return null;
     });
     if (hasVariant(res, 'Error')) {
@@ -321,7 +336,7 @@ export const SettingsModal: React.FC<{
     } else if (res) {
       setPairCodeInput('');
       setPairDeviceName('');
-      toast.success(`Paired “${device_name}”`);
+      toast.success(`Linked “${device_name}”`);
     }
   };
 
@@ -337,7 +352,7 @@ export const SettingsModal: React.FC<{
         onClick={(e) => e.stopPropagation()}
       >
         <nav className="chat-settings-nav" aria-label="Settings sections">
-          <div className="chat-settings-nav-title">Settings</div>
+          <div className="chat-settings-nav-title">User Settings</div>
           {TABS.map((tab) => {
             const Icon = tab.icon;
             const active = settingsTab === tab.id;
@@ -369,30 +384,252 @@ export const SettingsModal: React.FC<{
           </div>
 
           <div className="chat-settings-scroll">
-            {settingsTab === 'appearance' && (
+            {settingsTab === 'account' && (
               <div className="stack-md">
-                <SectionTitle>Theme</SectionTitle>
-                <ThemePicker />
+                <div className="card">
+                  <div className="card-body stack-md">
+                    <div className="row" style={{ gap: 14 }}>
+                      <Avatar
+                        name={displayName || identity?.profile.display_name || 'You'}
+                        size="lg"
+                        status={identity?.profile.status ?? 'Online'}
+                        avatarBlob={identity?.profile.avatar_blob}
+                      />
+                      <div className="stack" style={{ gap: 2 }}>
+                        <strong>{identity?.profile.display_name || 'You'}</strong>
+                        <span className="muted" style={{ fontSize: 12 }}>
+                          {identity?.profile.status === 'DoNotDisturb'
+                            ? 'Do Not Disturb'
+                            : (identity?.profile.status ?? 'Online')}
+                        </span>
+                      </div>
+                    </div>
+
+                    <form
+                      className="settings-field"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void handleSaveName();
+                      }}
+                    >
+                      <span>Display Name</span>
+                      <div className="row" style={{ gap: 8 }}>
+                        <input
+                          type="text"
+                          className="text-input"
+                          aria-label="Display Name"
+                          value={displayName}
+                          maxLength={48}
+                          onChange={(e) => {
+                            setDisplayName(e.target.value);
+                            setNameSaved(false);
+                          }}
+                        />
+                        <button type="submit" className="button button-primary">
+                          {nameSaved ? (
+                            <>
+                              <Check size={14} /> Saved
+                            </>
+                          ) : (
+                            'Save'
+                          )}
+                        </button>
+                      </div>
+                    </form>
+
+                    <div className="settings-field">
+                      <span>Status</span>
+                      <SegmentedControl
+                        value={identity?.profile.status ?? 'Online'}
+                        options={STATUS_OPTIONS}
+                        onChange={(status) => void updateProfile({ status })}
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  className="chat-disclosure-btn"
+                  aria-expanded={backupOpen}
+                  onClick={() => setBackupOpen((v) => !v)}
+                >
+                  {backupOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                  <span>Account Backup &amp; Linked Devices</span>
+                </button>
+
+                {backupOpen && (
+                  <div className="stack-md" data-testid="account-backup-section">
+                    <div className="card">
+                      <div className="card-body stack">
+                        <div className="row-between">
+                          <strong>Account ID</strong>
+                          <button
+                            type="button"
+                            className="button"
+                            onClick={() => {
+                              if (!identity?.peer_id) return;
+                              void copyText(identity.peer_id).then((ok) => {
+                                if (ok) toast.success('Account ID copied');
+                              });
+                            }}
+                          >
+                            <Copy size={13} /> Copy
+                          </button>
+                        </div>
+                        <div className="mono selectable muted" style={{ wordBreak: 'break-all' }}>
+                          {identity?.peer_id ?? 'Unavailable'}
+                        </div>
+                      </div>
+                    </div>
+
+                    <SectionTitle>Pair Another Device</SectionTitle>
+                    <div className="card">
+                      <div className="card-body stack" style={{ gap: 10 }}>
+                        <div className="row-between">
+                          <span className="muted">
+                            Create a one-time code to sign in on another computer.
+                          </span>
+                          <button
+                            type="button"
+                            className="button button-primary"
+                            onClick={() => void handleCreatePairingChallenge()}
+                          >
+                            <Link2 size={13} /> Create Code
+                          </button>
+                        </div>
+
+                        {pairingChallenge && (
+                          <div className="chat-ticket-box" data-testid="pairing-challenge">
+                            <div className="row-between">
+                              <strong className="mono" style={{ fontSize: 20, letterSpacing: '0.18em' }}>
+                                {pairingChallenge.code}
+                              </strong>
+                              <span className="badge badge-info tabular">
+                                {pairingRemainingMs > 0
+                                  ? `Expires in ${formatCountdown(pairingRemainingMs)}`
+                                  : 'Expired'}
+                              </span>
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="chat-inline-add-row">
+                          <input
+                            type="text"
+                            className="text-input mono"
+                            aria-label="Pairing code"
+                            placeholder="6-digit code"
+                            value={pairCodeInput}
+                            onChange={(e) => setPairCodeInput(e.target.value)}
+                          />
+                          <input
+                            type="text"
+                            className="text-input"
+                            aria-label="New device name"
+                            placeholder="Device name"
+                            value={pairDeviceName}
+                            onChange={(e) => setPairDeviceName(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="button"
+                            onClick={() => void handleCompletePairing()}
+                          >
+                            Link
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <SectionTitle>Encrypted Recovery Backup</SectionTitle>
+                    <div className="card">
+                      <div className="card-body stack">
+                        <label className="settings-field">
+                          <span>Backup Passphrase</span>
+                          <input
+                            type="password"
+                            className="text-input"
+                            placeholder="Choose a strong passphrase"
+                            value={passphrase}
+                            onChange={(e) => setPassphrase(e.target.value)}
+                          />
+                        </label>
+                        <div className="row">
+                          <button
+                            type="button"
+                            className="button button-primary"
+                            onClick={() => void handleExportBundle()}
+                          >
+                            Export Backup
+                          </button>
+                        </div>
+                        {exportedBundle && (
+                          <textarea
+                            readOnly
+                            rows={4}
+                            className="text-input mono selectable"
+                            value={exportedBundle}
+                          />
+                        )}
+                        <label className="settings-field">
+                          <span>Restore from Backup</span>
+                          <textarea
+                            rows={3}
+                            className="text-input mono"
+                            placeholder="Paste backup text here"
+                            value={importText}
+                            onChange={(e) => setImportText(e.target.value)}
+                          />
+                        </label>
+                        <div className="row">
+                          <button
+                            type="button"
+                            className="button"
+                            onClick={() => void handleImportBundle()}
+                          >
+                            Restore
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <SectionTitle>Linked Devices</SectionTitle>
+                    <div className="card">
+                      {(identity?.devices ?? []).map((dev) => (
+                        <div key={dev.device_id} className="folder-row">
+                          <div className="stack" style={{ gap: 2 }}>
+                            <strong>{dev.device_name}</strong>
+                            <span className="muted">{dev.platform}</span>
+                          </div>
+                          <span className={`badge ${dev.revoked ? 'badge-danger' : 'badge-ok'}`}>
+                            {dev.revoked ? 'Removed' : 'Active'}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
-            {settingsTab === 'audio' && (
+            {settingsTab === 'voice' && (
               <div className="stack-md">
                 {showBluetoothHfpWarning && (
                   <div className="warn-banner" role="alert" data-testid="bluetooth-hfp-warning">
                     <span className="row" style={{ gap: 8 }}>
                       <AlertTriangle size={15} />
                       <span>
-                        <strong>Bluetooth HFP detected:</strong> Using a Bluetooth microphone with
-                        Bluetooth headphones drops audio quality to mono 16 kHz. Select a separate
-                        built-in or USB microphone for full-band 48 kHz voice &amp; stereo audio.
+                        <strong>Bluetooth Hands-Free active:</strong> Using a Bluetooth headset mic
+                        with Bluetooth audio lowers sound quality to mono 16 kHz. Switch your
+                        microphone to a built-in or USB mic for clear stereo audio.
                       </span>
                     </span>
                   </div>
                 )}
 
                 <label className="settings-field">
-                  <span>Input Microphone</span>
+                  <span>Microphone</span>
                   <Dropdown
                     label="Input microphone"
                     value={selectedMicId}
@@ -402,7 +639,7 @@ export const SettingsModal: React.FC<{
                 </label>
 
                 <label className="settings-field">
-                  <span>Output Headphones / Speakers</span>
+                  <span>Speakers / Headphones</span>
                   <Dropdown
                     label="Output device"
                     value={selectedOutputId}
@@ -420,70 +657,23 @@ export const SettingsModal: React.FC<{
                   />
                 </div>
 
-                <label className="settings-field">
-                  <span>
-                    Opus Bitrate:{' '}
-                    <strong className="tabular">{effectiveConfig.bitrate_kbps} kbps</strong>
-                  </span>
-                  <input
-                    type="range"
-                    aria-label="Opus bitrate kbps"
-                    min={32}
-                    max={512}
-                    step={16}
-                    value={effectiveConfig.bitrate_kbps}
-                    onChange={(e) => patchVoice({ bitrate_kbps: Number(e.target.value) })}
-                  />
-                </label>
-
-                <label className="settings-field">
-                  <span>
-                    Screen-Share Audio Ducking:{' '}
-                    <strong className="tabular">{effectiveConfig.duck_screen_share_pct}%</strong>
-                  </span>
-                  <input
-                    type="range"
-                    aria-label="Screen-share audio ducking percent"
-                    min={0}
-                    max={100}
-                    step={5}
-                    value={effectiveConfig.duck_screen_share_pct}
-                    onChange={(e) =>
-                      patchVoice({ duck_screen_share_pct: Number(e.target.value) })
-                    }
-                  />
-                </label>
-
                 <div className="card">
                   <div className="card-body stack" style={{ gap: 10 }}>
                     <ToggleRow
-                      label="High-Bitrate Stereo Music Mode"
-                      description="Disables speech DTX/mono downmix for up to 512 kbps lossless-feel stereo."
-                      checked={effectiveConfig.stereo_music_mode}
-                      onChange={(stereo_music_mode) =>
-                        patchVoice({
-                          stereo_music_mode,
-                          bitrate_kbps: stereo_music_mode
-                            ? Math.max(256, effectiveConfig.bitrate_kbps)
-                            : effectiveConfig.bitrate_kbps,
-                        })
-                      }
-                    />
-                    <ToggleRow
-                      label="Echo Cancellation (AEC3)"
-                      description="Prevents speaker and screen-share audio from feeding back into your mic."
+                      label="Echo Cancellation"
+                      description="Keeps audio from your speakers out of your microphone."
                       checked={effectiveConfig.echo_cancellation}
                       onChange={(echo_cancellation) => patchVoice({ echo_cancellation })}
                     />
                     <ToggleRow
-                      label="Push-to-Talk (PTT)"
-                      description="Hold your keybind to transmit instead of voice activity detection."
+                      label="Push-to-Talk"
+                      description="Hold a key to speak instead of always-on mic."
                       checked={effectiveConfig.ptt_enabled}
                       onChange={(ptt_enabled) => patchVoice({ ptt_enabled })}
                     />
                     {effectiveConfig.ptt_enabled && (
                       <div className="settings-field" style={{ marginTop: 4 }}>
-                        <span>PTT Keybind</span>
+                        <span>Shortcut Key</span>
                         <div className="row" style={{ gap: 8 }}>
                           <input
                             type="text"
@@ -501,308 +691,191 @@ export const SettingsModal: React.FC<{
                             className={`button${recordingPtt ? ' button-primary' : ''}`}
                             onClick={() => setRecordingPtt((v) => !v)}
                           >
-                            {recordingPtt ? 'Cancel' : 'Record'}
+                            {recordingPtt ? 'Cancel' : 'Change'}
                           </button>
                         </div>
                       </div>
                     )}
                   </div>
                 </div>
-              </div>
-            )}
 
-            {settingsTab === 'video' && (
-              <div className="stack-md">
-                <div className="settings-field">
-                  <span>Codec Preference</span>
-                  <SegmentedControl
-                    value={videoPrefs.codec}
-                    options={CODEC_OPTIONS}
-                    onChange={(codec) => updateVideoPrefs({ codec })}
-                  />
-                </div>
+                <button
+                  type="button"
+                  className="chat-disclosure-btn"
+                  aria-expanded={advancedAudioOpen}
+                  onClick={() => setAdvancedAudioOpen((v) => !v)}
+                >
+                  {advancedAudioOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                  <span>Advanced Audio</span>
+                </button>
 
-                <label className="settings-field">
-                  <span>
-                    Max Stream Bitrate:{' '}
-                    <strong className="tabular">
-                      {(videoPrefs.maxBitrateKbps / 1000).toFixed(0)} Mbps
-                    </strong>
-                  </span>
-                  <input
-                    type="range"
-                    min={4000}
-                    max={50000}
-                    step={1000}
-                    value={videoPrefs.maxBitrateKbps}
-                    onChange={(e) => updateVideoPrefs({ maxBitrateKbps: Number(e.target.value) })}
-                  />
-                </label>
-
-                <div className="card">
-                  <div className="card-body">
-                    <ToggleRow
-                      label="HDR → SDR Tone Mapping"
-                      description="Convert 10-bit HDR captures smoothly for SDR monitors."
-                      checked={videoPrefs.hdrToSdr}
-                      onChange={(hdrToSdr) => updateVideoPrefs({ hdrToSdr })}
-                    />
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {settingsTab === 'identity' && (
-              <div className="stack-md">
-                <div className="card">
-                  <div className="card-body stack">
-                    <div className="row-between">
-                      <strong>Your PeerId (Ed25519)</strong>
-                      <button
-                        type="button"
-                        className="button"
-                        onClick={() => {
-                          if (!identity?.peer_id) return;
-                          void copyText(identity.peer_id).then((ok) => {
-                            if (ok) toast.success('PeerId copied');
-                          });
-                        }}
-                      >
-                        <Copy size={13} /> Copy
-                      </button>
-                    </div>
-                    <div className="mono selectable muted" style={{ wordBreak: 'break-all' }}>
-                      {identity?.peer_id ?? 'Unavailable'}
-                    </div>
-                  </div>
-                </div>
-
-                <SectionTitle>Device Pairing (PAKE)</SectionTitle>
-                <div className="card">
-                  <div className="card-body stack" style={{ gap: 10 }}>
-                    <div className="row-between">
-                      <span className="muted">
-                        Generate a short-lived code to link a second computer securely.
-                      </span>
-                      <button
-                        type="button"
-                        className="button button-primary"
-                        onClick={() => void handleCreatePairingChallenge()}
-                      >
-                        <Link2 size={13} /> Generate Code
-                      </button>
-                    </div>
-
-                    {pairingChallenge && (
-                      <div className="chat-ticket-box" data-testid="pairing-challenge">
-                        <div className="row-between">
-                          <strong className="mono" style={{ fontSize: 20, letterSpacing: '0.18em' }}>
-                            {pairingChallenge.code}
-                          </strong>
-                          <span className="badge badge-info tabular">
-                            {pairingRemainingMs > 0
-                              ? `Expires in ${formatCountdown(pairingRemainingMs)}`
-                              : 'Expired'}
-                          </span>
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="chat-inline-add-row">
-                      <input
-                        type="text"
-                        className="text-input mono"
-                        aria-label="Pairing code"
-                        placeholder="6-digit code"
-                        value={pairCodeInput}
-                        onChange={(e) => setPairCodeInput(e.target.value)}
+                {advancedAudioOpen && (
+                  <div className="card" data-testid="advanced-audio-section">
+                    <div className="card-body stack" style={{ gap: 12 }}>
+                      <ToggleRow
+                        label="Stereo Music Mode"
+                        description="Higher quality stereo sound for music or instruments."
+                        checked={effectiveConfig.stereo_music_mode}
+                        onChange={(stereo_music_mode) =>
+                          patchVoice({
+                            stereo_music_mode,
+                            bitrate_kbps: stereo_music_mode
+                              ? Math.max(256, effectiveConfig.bitrate_kbps)
+                              : effectiveConfig.bitrate_kbps,
+                          })
+                        }
                       />
-                      <input
-                        type="text"
-                        className="text-input"
-                        aria-label="New device name"
-                        placeholder="Device name (e.g. Steam Deck)"
-                        value={pairDeviceName}
-                        onChange={(e) => setPairDeviceName(e.target.value)}
-                      />
-                      <button
-                        type="button"
-                        className="button"
-                        onClick={() => void handleCompletePairing()}
-                      >
-                        Pair
-                      </button>
-                    </div>
-                  </div>
-                </div>
 
-                <SectionTitle>Argon2id Encrypted Recovery Bundle</SectionTitle>
-                <div className="card">
-                  <div className="card-body stack">
-                    <label className="settings-field">
-                      <span>Recovery Passphrase</span>
-                      <input
-                        type="password"
-                        className="text-input"
-                        placeholder="Enter passphrase to encrypt/decrypt bundle"
-                        value={passphrase}
-                        onChange={(e) => setPassphrase(e.target.value)}
-                      />
-                    </label>
-                    <div className="row">
-                      <button
-                        type="button"
-                        className="button button-primary"
-                        onClick={() => void handleExportBundle()}
-                      >
-                        Export Bundle
-                      </button>
-                    </div>
-                    {exportedBundle && (
-                      <textarea
-                        readOnly
-                        rows={4}
-                        className="text-input mono selectable"
-                        value={exportedBundle}
-                      />
-                    )}
-                    <label className="settings-field">
-                      <span>Import Recovery Bundle JSON</span>
-                      <textarea
-                        rows={3}
-                        className="text-input mono"
-                        placeholder='{"version":1,"peer_id":"..."}'
-                        value={importText}
-                        onChange={(e) => setImportText(e.target.value)}
-                      />
-                    </label>
-                    <div className="row">
-                      <button
-                        type="button"
-                        className="button"
-                        onClick={() => void handleImportBundle()}
-                      >
-                        Import Bundle
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                <SectionTitle>Linked Devices</SectionTitle>
-                <div className="card">
-                  {(identity?.devices ?? []).map((dev) => (
-                    <div key={dev.device_id} className="folder-row">
-                      <div className="stack" style={{ gap: 2 }}>
-                        <strong>{dev.device_name}</strong>
-                        <span className="muted">
-                          {dev.platform} · {dev.device_id}
+                      <label className="settings-field">
+                        <span>
+                          Audio Quality:{' '}
+                          <strong className="tabular">{effectiveConfig.bitrate_kbps} kbps</strong>
                         </span>
-                      </div>
-                      <span className={`badge ${dev.revoked ? 'badge-danger' : 'badge-ok'}`}>
-                        {dev.revoked ? 'Revoked' : 'Active'}
-                      </span>
+                        <input
+                          type="range"
+                          aria-label="Audio bitrate kbps"
+                          min={32}
+                          max={512}
+                          step={16}
+                          value={effectiveConfig.bitrate_kbps}
+                          onChange={(e) => patchVoice({ bitrate_kbps: Number(e.target.value) })}
+                        />
+                      </label>
+
+                      <label className="settings-field">
+                        <span>
+                          Lower Stream Volume When Friends Speak:{' '}
+                          <strong className="tabular">
+                            {effectiveConfig.duck_screen_share_pct}%
+                          </strong>
+                        </span>
+                        <input
+                          type="range"
+                          aria-label="Screen-share audio ducking percent"
+                          min={0}
+                          max={100}
+                          step={5}
+                          value={effectiveConfig.duck_screen_share_pct}
+                          onChange={(e) =>
+                            patchVoice({ duck_screen_share_pct: Number(e.target.value) })
+                          }
+                        />
+                      </label>
                     </div>
-                  ))}
-                </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {settingsTab === 'appearance' && (
+              <div className="stack-md">
+                <SectionTitle>Theme</SectionTitle>
+                <ThemePicker />
               </div>
             )}
 
             {settingsTab === 'storage' && (
               <div className="stack-md">
-                {groups.map((grp) => {
-                  const quota = storageQuotasByGroup[grp.id];
-                  const quotaMb = quota
-                    ? Math.round(quota.max_cache_bytes / (1024 * 1024))
-                    : getGroupQuotaMb(storagePrefs, grp.id);
-                  const quotaGb = Math.max(0.5, Math.round((quotaMb / 1024) * 2) / 2);
-                  const maxAgeDays = quota?.max_blob_age_days ?? 30;
-                  const usedBytes = quota?.used_cache_bytes ?? storagePrefs.usedBytesByGroup[grp.id] ?? 0;
-                  const pinnedBytes = quota?.pinned_bytes ?? 0;
-                  const pct = Math.min(
-                    100,
-                    Math.round((usedBytes / Math.max(1, quotaMb * 1024 * 1024)) * 100),
-                  );
-                  return (
-                    <div key={grp.id} className="card">
-                      <div className="card-body stack">
-                        <div className="row-between">
-                          <strong>{grp.name}</strong>
-                          <span className="muted tabular">
-                            {formatBytes(usedBytes)} / {quotaGb} GB ({pct}%)
-                          </span>
-                        </div>
-                        <div className="progress-bar">
-                          <div style={{ width: `${pct}%` }} />
-                        </div>
-                        {pinnedBytes > 0 && (
-                          <div className="muted" style={{ fontSize: 11 }}>
-                            {formatBytes(pinnedBytes)} pinned (protected during LRU cleanup)
+                <p className="muted" style={{ margin: 0 }}>
+                  Control how much disk space cached images and downloads can use. Clearing cached
+                  files frees up space — your chat messages stay safe.
+                </p>
+
+                {groups.length === 0 ? (
+                  <div className="card">
+                    <div className="card-body muted">
+                      Join or create a group to manage its media cache.
+                    </div>
+                  </div>
+                ) : (
+                  groups.map((grp) => {
+                    const quota = storageQuotasByGroup[grp.id];
+                    const quotaMb = quota
+                      ? Math.round(quota.max_cache_bytes / (1024 * 1024))
+                      : getGroupQuotaMb(storagePrefs, grp.id);
+                    const quotaGb = Math.max(0.5, Math.round((quotaMb / 1024) * 2) / 2);
+                    const maxAgeDays = quota?.max_blob_age_days ?? 30;
+                    const usedBytes =
+                      quota?.used_cache_bytes ?? storagePrefs.usedBytesByGroup[grp.id] ?? 0;
+                    const pct = Math.min(
+                      100,
+                      Math.round((usedBytes / Math.max(1, quotaMb * 1024 * 1024)) * 100),
+                    );
+                    return (
+                      <div key={grp.id} className="card">
+                        <div className="card-body stack">
+                          <div className="row-between">
+                            <strong>{grp.name}</strong>
+                            <span className="muted tabular">
+                              {formatBytes(usedBytes)} / {quotaGb} GB
+                            </span>
                           </div>
-                        )}
-                        <label className="settings-field">
-                          <span>Cache Quota: {quotaGb} GB</span>
-                          <input
-                            type="range"
-                            aria-label={`${grp.name} cache quota GB`}
-                            min={1}
-                            max={32}
-                            step={1}
-                            value={Math.max(1, Math.round(quotaGb))}
-                            onChange={(e) => {
-                              const nextBytes = Number(e.target.value) * 1024 * 1024 * 1024;
-                              void updateStorageQuota(grp.id, nextBytes, maxAgeDays);
-                            }}
-                          />
-                        </label>
-                        <label className="settings-field">
-                          <span>Max Cache Age: {maxAgeDays} days</span>
-                          <input
-                            type="range"
-                            aria-label={`${grp.name} cache retention days`}
-                            min={7}
-                            max={365}
-                            step={7}
-                            value={maxAgeDays}
-                            onChange={(e) => {
-                              const nextDays = Number(e.target.value);
-                              const currentBytes =
-                                quota?.max_cache_bytes ?? quotaMb * 1024 * 1024;
-                              void updateStorageQuota(grp.id, currentBytes, nextDays);
-                            }}
-                          />
-                        </label>
-                        <div className="row">
-                          <button
-                            type="button"
-                            className="button button-danger-quiet"
-                            onClick={() => {
-                              clearGroupCache(grp.id);
-                              toast.success(
-                                `Cleared LRU cache for ${grp.name} (text history & pins preserved)`,
-                              );
-                            }}
-                          >
-                            <Trash2 size={13} /> Clear LRU Cache
-                          </button>
+                          <div className="progress-bar">
+                            <div style={{ width: `${pct}%` }} />
+                          </div>
+                          <label className="settings-field">
+                            <span>Media Cache Limit: {quotaGb} GB</span>
+                            <input
+                              type="range"
+                              aria-label={`${grp.name} media cache limit GB`}
+                              min={1}
+                              max={32}
+                              step={1}
+                              value={Math.max(1, Math.round(quotaGb))}
+                              onChange={(e) => {
+                                const nextBytes = Number(e.target.value) * 1024 * 1024 * 1024;
+                                void updateStorageQuota(grp.id, nextBytes, maxAgeDays);
+                              }}
+                            />
+                          </label>
+                          <label className="settings-field">
+                            <span>Keep Cached Files: {maxAgeDays} days</span>
+                            <input
+                              type="range"
+                              aria-label={`${grp.name} keep cached files days`}
+                              min={7}
+                              max={365}
+                              step={7}
+                              value={maxAgeDays}
+                              onChange={(e) => {
+                                const nextDays = Number(e.target.value);
+                                const currentBytes =
+                                  quota?.max_cache_bytes ?? quotaMb * 1024 * 1024;
+                                void updateStorageQuota(grp.id, currentBytes, nextDays);
+                              }}
+                            />
+                          </label>
+                          <div className="row">
+                            <button
+                              type="button"
+                              className="button button-danger-quiet"
+                              onClick={() => {
+                                clearGroupCache(grp.id);
+                                toast.success(`Cleared cached files for ${grp.name}`);
+                              }}
+                            >
+                              <Trash2 size={13} /> Clear Cached Files
+                            </button>
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })
+                )}
               </div>
             )}
 
             {settingsTab === 'updates' && (
-              <UpdateSettingsCard
-                appName="TruongChat"
-                currentVersion={version}
-                releasesUrl="https://github.com/iant4093/TruongChat/releases"
-                onError={onError}
-                autoUpdate
-              />
+              <div className="stack-md">
+                <UpdateSettingsCard
+                  appName="TruongChat"
+                  currentVersion={version}
+                  releasesUrl="https://github.com/iant4093/TruongChat/releases"
+                  onError={onError}
+                />
+                <AboutCard onError={onError} />
+              </div>
             )}
-
-            {settingsTab === 'about' && <AboutCard onError={onError} />}
           </div>
         </div>
       </div>

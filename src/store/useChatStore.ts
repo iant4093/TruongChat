@@ -26,6 +26,7 @@ import type {
   SoundboardClip,
   StorageQuotaConfig,
   StreamStatsSnapshot,
+  UserProfile,
   VoiceConfig,
   VoicePresenceSnapshot,
 } from '../types/ipc';
@@ -44,19 +45,18 @@ export type InspectorTab = 'members' | 'pins' | 'media';
 export type NoiseSuppressionMode = 'rnnoise' | 'studio' | 'off';
 export type VideoCodecPref = 'av1' | 'hevc' | 'h264';
 export type SettingsTab =
+  | 'account'
+  | 'voice'
   | 'appearance'
-  | 'audio'
-  | 'video'
-  | 'identity'
   | 'storage'
-  | 'updates'
-  | 'about';
+  | 'updates';
 
 export type ActiveModal =
   | null
   | { kind: 'create-join-group'; tab: 'create' | 'join' }
   | { kind: 'invite-ticket'; groupId: GroupId }
-  | { kind: 'group-settings'; groupId: GroupId };
+  | { kind: 'group-settings'; groupId: GroupId }
+  | { kind: 'create-channel'; groupId: GroupId; defaultKind: ChannelKind };
 
 export interface AudioPrefs {
   inputDevice: string;
@@ -228,6 +228,7 @@ function hasPendingCoalescedEvents(): boolean {
 
 interface ChatStore {
   initialized: boolean;
+  ready: boolean;
   status: DaemonStatus | null;
   identity: LocalIdentitySummary | null;
   groups: GroupSummary[];
@@ -336,7 +337,9 @@ interface ChatStore {
     maxBlobAgeDays: number,
   ) => Promise<void>;
 
+  updateProfile: (patch: Partial<UserProfile>) => Promise<{ ok: boolean; error?: string }>;
   createGroup: (name: string, description: string | null) => Promise<{ ok: boolean; error?: string }>;
+  leaveGroup: (groupId: GroupId) => Promise<void>;
   joinGroupByTicket: (ticket: string) => Promise<{ ok: boolean; error?: string }>;
   createInviteTicket: (
     groupId: GroupId,
@@ -398,6 +401,7 @@ function guessMime(path: string): string {
 
 export const useChatStore = create<ChatStore>((set, get) => ({
   initialized: false,
+  ready: false,
   status: null,
   identity: null,
   groups: [],
@@ -500,7 +504,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     const identity = hasVariant(identityRes, 'Identity') ? identityRes.Identity : null;
     const groups = hasVariant(groupsRes, 'Groups') ? groupsRes.Groups : [];
 
-    set({ status, identity, groups });
+    set({ status, identity, groups, ready: true });
 
     const firstGroup = groups[0];
     if (firstGroup) {
@@ -512,7 +516,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     resetCoalesceBuffers();
     const fn = get().unlistenEvents;
     if (fn) fn();
-    set({ unlistenEvents: null, initialized: false, loadingOlderByChannel: {} });
+    set({ unlistenEvents: null, initialized: false, ready: false, loadingOlderByChannel: {} });
   },
 
   flushPendingEvents: () => {
@@ -1231,6 +1235,39 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     }
   },
 
+  updateProfile: async (patch) => {
+    const current = get().identity;
+    if (!current) {
+      return { ok: false, error: 'Profile is still loading.' };
+    }
+    const nextProfile: UserProfile = {
+      ...current.profile,
+      ...patch,
+    };
+    const res = await daemonRequest({ UpdateProfile: { profile: nextProfile } }).catch((err) => ({
+      Error: { code: 'PROFILE_FAILED', message: err instanceof Error ? err.message : String(err) },
+    }));
+    if (hasVariant(res, 'Error')) {
+      return { ok: false, error: res.Error.message };
+    }
+    const updatedIdentity = hasVariant(res, 'Identity')
+      ? res.Identity
+      : { ...current, profile: nextProfile };
+    set((s) => {
+      const nextMembersByGroup: Record<GroupId, MemberRecord[]> = {};
+      for (const [gid, list] of Object.entries(s.membersByGroup)) {
+        nextMembersByGroup[gid] = list.map((m) =>
+          m.peer_id === updatedIdentity.peer_id ? { ...m, profile: updatedIdentity.profile } : m,
+        );
+      }
+      return {
+        identity: updatedIdentity,
+        membersByGroup: nextMembersByGroup,
+      };
+    });
+    return { ok: true };
+  },
+
   createGroup: async (name, description) => {
     const res = await daemonRequest({ CreateGroup: { name, description } });
     if (hasVariant(res, 'Error')) {
@@ -1245,6 +1282,23 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       return { ok: true };
     }
     return { ok: false, error: 'Unexpected response creating group.' };
+  },
+
+  leaveGroup: async (groupId) => {
+    if (get().joinedVoiceGroupId === groupId) {
+      await get().leaveVoice();
+    }
+    await daemonRequest({ LeaveGroup: { group_id: groupId } }).catch(() => null);
+    const remaining = get().groups.filter((g) => g.id !== groupId);
+    const wasActive = get().activeGroupId === groupId;
+    set({
+      groups: remaining,
+      activeGroupId: wasActive ? (remaining[0]?.id ?? null) : get().activeGroupId,
+      activeChannelId: wasActive ? null : get().activeChannelId,
+    });
+    if (wasActive && remaining[0]) {
+      await get().selectGroup(remaining[0].id);
+    }
   },
 
   joinGroupByTicket: async (ticket) => {
@@ -1572,13 +1626,19 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   },
 
   leaveVoice: async () => {
+    const prevGroupId = get().activeGroupId;
+    const prevChannelId = get().activeChannelId;
     await daemonRequest('LeaveVoiceChannel').catch(() => null);
+    const channels = prevGroupId ? (get().channelsByGroup[prevGroupId] ?? []) : [];
+    const onVoiceChannel = channels.some((c) => c.id === prevChannelId && c.kind === 'Voice');
+    const firstText = channels.find((c) => c.kind === 'Text');
     set({
       joinedVoiceGroupId: null,
       joinedVoiceChannelId: null,
       screenSharing: false,
       watchingStreamPeerId: null,
       stageMode: 'text',
+      activeChannelId: onVoiceChannel && firstText ? firstText.id : prevChannelId,
     });
   },
 

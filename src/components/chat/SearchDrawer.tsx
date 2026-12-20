@@ -26,7 +26,7 @@ export const SearchDrawer: React.FC<{
         <div className="row">
           <Search size={13} />
           <span>
-            FTS5 results for <strong>&ldquo;{searchQuery}&rdquo;</strong>
+            Results for <strong>&ldquo;{searchQuery}&rdquo;</strong>
           </span>
           <span className="badge">{searchResults.length}</span>
         </div>
@@ -42,7 +42,7 @@ export const SearchDrawer: React.FC<{
 
       <div className="chat-search-drawer-list">
         {searchLoading ? (
-          <div className="muted chat-search-empty">Searching local encrypted index…</div>
+          <div className="muted chat-search-empty">Searching messages…</div>
         ) : searchResults.length === 0 ? (
           <div className="muted chat-search-empty">No matching messages in this group.</div>
         ) : (

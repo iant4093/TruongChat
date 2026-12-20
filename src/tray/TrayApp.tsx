@@ -12,7 +12,7 @@ import {
   type TrayQuickAction,
 } from '../lib/daemonClient';
 
-/** The menu bar / tray mini view: quick voice controls, unread pings, and P2P seeding status. */
+/** The menu bar / tray mini view: quick voice controls and unread count. */
 export const TrayApp: React.FC = () => {
   const [status, setStatus] = useState<DaemonStatus | null>(null);
   const [unreadCount, setUnreadCount] = useState(0);
@@ -20,6 +20,7 @@ export const TrayApp: React.FC = () => {
   const [deafened, setDeafened] = useState(false);
   const [sharing, setSharing] = useState(false);
   const [inVoice, setInVoice] = useState(false);
+  const [voiceRoomName, setVoiceRoomName] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
@@ -39,6 +40,16 @@ export const TrayApp: React.FC = () => {
         setMuted(mockVoice.muted);
         setDeafened(mockVoice.deafened);
         setSharing(mockVoice.sharing);
+        const channelsRes = await daemonRequest({
+          ListChannels: { group_id: mockVoice.groupId },
+        }).catch(() => null);
+        if (hasVariant(channelsRes, 'Channels')) {
+          const ch = channelsRes.Channels.find((c) => c.id === mockVoice.channelId);
+          setVoiceRoomName(ch?.name ?? null);
+        }
+      } else {
+        setInVoice(false);
+        setVoiceRoomName(null);
       }
       setError(null);
     } catch (err) {
@@ -61,29 +72,24 @@ export const TrayApp: React.FC = () => {
       if (action === 'disconnect_voice') {
         setInVoice(false);
         setSharing(false);
+        setVoiceRoomName(null);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const tone: MiniTone =
-    status?.health === 'DirectMesh'
+  const tone: MiniTone = inVoice
+    ? 'ok'
+    : status?.running
       ? 'ok'
-      : status?.health === 'Relayed'
-        ? 'warn'
-        : status?.running
-          ? 'info'
-          : 'muted';
+      : 'muted';
 
-  const statusLabel =
-    status?.health === 'DirectMesh'
-      ? 'Direct P2P'
-      : status?.health === 'Relayed'
-        ? 'Relayed'
-        : status?.running
-          ? 'Ready'
-          : 'Offline';
+  const statusLabel = inVoice
+    ? `In Voice · ${voiceRoomName ?? 'Call'}`
+    : status?.running
+      ? 'Ready · Online'
+      : 'Offline';
 
   return (
     <MiniView
@@ -123,7 +129,7 @@ export const TrayApp: React.FC = () => {
               onClick={() => void runAction('toggle_screen_share')}
             >
               {sharing ? <MonitorOff size={14} /> : <Monitor size={14} />}
-              <span>{sharing ? 'Stop Share' : 'Share'}</span>
+              <span>{sharing ? 'Stop Share' : 'Share Screen'}</span>
             </button>
             <button
               type="button"
@@ -132,16 +138,15 @@ export const TrayApp: React.FC = () => {
               onClick={() => void runAction('disconnect_voice')}
             >
               <PhoneOff size={14} />
-              <span>Disconnect</span>
+              <span>Leave Call</span>
             </button>
           </MiniActions>
         </>
       }
     >
-      <MiniRow label="Activity">{inVoice ? 'In voice call' : 'Idle · seeding blobs'}</MiniRow>
-      <MiniRow label="Peers">{status?.connected_peers ?? 0} connected</MiniRow>
-      <MiniRow label="Groups">{status?.active_groups ?? 0} active</MiniRow>
-      <MiniRow label="Unread pings">{unreadCount}</MiniRow>
+      <MiniRow label="Status">{statusLabel}</MiniRow>
+      <MiniRow label="Groups">{status?.active_groups ?? 0}</MiniRow>
+      <MiniRow label="Unread">{unreadCount}</MiniRow>
     </MiniView>
   );
 };

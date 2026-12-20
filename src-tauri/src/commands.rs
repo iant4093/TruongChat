@@ -132,7 +132,10 @@ pub fn open_external_url(url: String) -> Result<(), String> {
         .arg(&url)
         .spawn()
         .map(|_| ())
-        .map_err(|err| format!("failed to open external URL: {err}"))
+        .map_err(|err| {
+            tracing::warn!(url = %url, error = %err, "failed to open external URL");
+            "Couldn't open that link in your browser.".into()
+        })
 }
 
 /// Opens a native multi-file picker dialog and returns selected local file paths.
@@ -151,7 +154,7 @@ pub async fn pick_attachment_files(app: AppHandle) -> Result<Vec<String>, String
         let _ = tx.send(paths);
     });
     rx.await
-        .map_err(|_| "file picker dialog closed unexpectedly".into())
+        .map_err(|_| "Couldn't open the file picker. Please try again.".into())
 }
 
 /// Executes a voice/screen-share quick action from the tray mini view or menu.
@@ -164,7 +167,7 @@ pub async fn tray_quick_action(app: AppHandle, action: String) -> Result<DaemonS
 fn daemon_bridge(app: &AppHandle) -> Result<Arc<DaemonBridge>, String> {
     app.try_state::<Arc<DaemonBridge>>()
         .map(|s| Arc::clone(s.inner()))
-        .ok_or_else(|| "daemon bridge is not initialized".into())
+        .ok_or_else(|| "TruongChat is still starting up. Please try again in a moment.".into())
 }
 
 /// Validates that `url` is a well-formed `http://` or `https://` URL with a non-empty host.

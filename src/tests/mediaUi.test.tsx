@@ -23,7 +23,7 @@ beforeEach(() => {
     activeChannelId: 'vc-main',
     joinedVoiceGroupId: 'grp-lab',
     joinedVoiceChannelId: 'vc-main',
-    settingsTab: 'audio',
+    settingsTab: 'voice',
     statsForNerds: false,
     watchingStreamPeerId: null,
     audioDevices: [],
@@ -192,9 +192,11 @@ describe('SettingsModal Bluetooth HFP warning', () => {
 
     await waitFor(() => {
       const warning = screen.getByTestId('bluetooth-hfp-warning');
-      expect(warning.textContent).toMatch(/Bluetooth HFP detected/i);
+      expect(warning.textContent).toMatch(/Bluetooth Hands-Free active/i);
       expect(warning.textContent).toMatch(/mono 16 kHz/i);
     });
+    // Advanced audio stays collapsed by default
+    expect(screen.queryByTestId('advanced-audio-section')).toBeNull();
   });
 });
 
@@ -234,11 +236,15 @@ describe('ScreenShareModal', () => {
     await waitFor(() => {
       expect(screen.getByText('Pro Display XDR')).toBeTruthy();
       expect(screen.getByText('HDR')).toBeTruthy();
-      expect(screen.getByText('Cyberpunk 2077')).toBeTruthy();
     });
 
+    // Advanced Settings collapsed by default; expand to verify codec/FPS/bitrate/HDR live inside
+    expect(screen.queryByTestId('screen-share-advanced')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /Advanced Settings/i }));
+    expect(screen.getByTestId('screen-share-advanced')).toBeTruthy();
+
     fireEvent.click(screen.getByRole('option', { name: /Pro Display XDR/i }));
-    fireEvent.click(screen.getByRole('button', { name: 'Start Sharing' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Go Live' }));
 
     await waitFor(() => {
       expect(spy).toHaveBeenCalledWith({

@@ -1,7 +1,6 @@
 import React from 'react';
-import { Plus, Settings } from 'lucide-react';
+import { Plus } from 'lucide-react';
 import { useChatStore } from '../../store/useChatStore';
-import { useAppStore } from '../../store/useAppStore';
 
 function groupInitials(name: string): string {
   const words = name.trim().split(/\s+/).filter(Boolean);
@@ -15,8 +14,6 @@ export const GroupRail: React.FC = () => {
   const activeGroupId = useChatStore((s) => s.activeGroupId);
   const selectGroup = useChatStore((s) => s.selectGroup);
   const openModal = useChatStore((s) => s.openModal);
-  const page = useAppStore((s) => s.page);
-  const setPage = useAppStore((s) => s.setPage);
 
   return (
     <nav className="chat-group-rail" aria-label="Groups">
@@ -34,18 +31,24 @@ export const GroupRail: React.FC = () => {
                 className={`chat-group-button${active ? ' is-active' : ''}`}
                 aria-label={group.name}
                 aria-pressed={active}
-                title={`${group.name} (${group.member_count}/10)`}
+                title={group.name}
                 onClick={() => {
                   void selectGroup(group.id);
                 }}
               >
                 <span>{groupInitials(group.name)}</span>
                 {group.mention_count > 0 ? (
-                  <span className="chat-rail-badge is-mention" aria-label={`${group.mention_count} mentions`}>
+                  <span
+                    className="chat-rail-badge is-mention"
+                    aria-label={`${group.mention_count} mentions`}
+                  >
                     {group.mention_count}
                   </span>
                 ) : group.unread_count > 0 ? (
-                  <span className="chat-rail-badge" aria-label={`${group.unread_count} unread`}>
+                  <span
+                    className="chat-rail-badge"
+                    aria-label={`${group.unread_count} unread`}
+                  >
                     {group.unread_count}
                   </span>
                 ) : null}
@@ -54,28 +57,16 @@ export const GroupRail: React.FC = () => {
           );
         })}
 
-        <div className="chat-rail-divider" aria-hidden="true" />
+        {groups.length > 0 && <div className="chat-rail-divider" aria-hidden="true" />}
 
         <button
           type="button"
           className="chat-group-button chat-group-add"
-          aria-label="Create or join group"
-          title="Create or join group"
+          aria-label="Add a Group"
+          title="Add a Group"
           onClick={() => openModal({ kind: 'create-join-group', tab: 'create' })}
         >
-          <Plus size={18} />
-        </button>
-      </div>
-
-      <div className="chat-group-rail-footer">
-        <button
-          type="button"
-          className={`chat-group-button chat-rail-settings${page === 'settings' ? ' is-active' : ''}`}
-          aria-label="Settings"
-          title="Settings (⌘,)"
-          onClick={() => setPage('settings')}
-        >
-          <Settings size={17} />
+          <Plus size={20} />
         </button>
       </div>
     </nav>

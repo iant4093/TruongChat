@@ -1,45 +1,53 @@
-import React from 'react';
-import {
-  FileText,
-  Pin,
-  Shield,
-  UserMinus,
-  Users,
-  Volume2,
-} from 'lucide-react';
-import { MAX_GROUP_MEMBERS, type MemberRole } from '../../types/ipc';
+import React, { useEffect, useRef, useState } from 'react';
+import { Shield, UserMinus, UserPlus, Volume2, X } from 'lucide-react';
+import { MAX_GROUP_MEMBERS, type MemberRecord, type MemberRole } from '../../types/ipc';
 import { useChatStore } from '../../store/useChatStore';
-import { formatBytes, formatRelativeTime } from '../../lib/format';
 import { Avatar } from './Avatar';
 
 const ROLE_ORDER: MemberRole[] = ['Owner', 'Admin', 'Moderator', 'Member'];
 
-export const RightInspector: React.FC<{
-  onJumpToMessage: (channelId: string, messageId: string) => void;
-}> = ({ onJumpToMessage }) => {
+export const RightInspector: React.FC = () => {
+  const [selectedPeerId, setSelectedPeerId] = useState<string | null>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+
   const inspectorOpen = useChatStore((s) => s.inspectorOpen);
-  const inspectorTab = useChatStore((s) => s.inspectorTab);
-  const setInspectorTab = useChatStore((s) => s.setInspectorTab);
   const activeGroupId = useChatStore((s) => s.activeGroupId);
-  const activeChannelId = useChatStore((s) => s.activeChannelId);
   const identity = useChatStore((s) => s.identity);
   const membersByGroup = useChatStore((s) => s.membersByGroup);
-  const messagesByChannel = useChatStore((s) => s.messagesByChannel);
-  const channelsByGroup = useChatStore((s) => s.channelsByGroup);
-  const metricsByGroup = useChatStore((s) => s.metricsByGroup);
   const memberVolumes = useChatStore((s) => s.memberVolumes);
   const audioLevelsByPeer = useChatStore((s) => s.audioLevelsByPeer);
   const setMemberVolume = useChatStore((s) => s.setMemberVolume);
   const setMemberRole = useChatStore((s) => s.setMemberRole);
   const kickMember = useChatStore((s) => s.kickMember);
+  const openModal = useChatStore((s) => s.openModal);
+
+  useEffect(() => {
+    setSelectedPeerId(null);
+  }, [activeGroupId]);
+
+  useEffect(() => {
+    if (!selectedPeerId) return;
+    const onDown = (e: MouseEvent) => {
+      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
+        setSelectedPeerId(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSelectedPeerId(null);
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [selectedPeerId]);
 
   if (!inspectorOpen) return null;
 
   const members = activeGroupId
     ? (membersByGroup[activeGroupId] ?? []).filter((m) => !m.revoked)
     : [];
-  const metrics = activeGroupId ? (metricsByGroup[activeGroupId] ?? []) : [];
-  const channels = activeGroupId ? (channelsByGroup[activeGroupId] ?? []) : [];
 
   const localMember = members.find((m) => m.peer_id === identity?.peer_id);
   const canModerate = localMember?.role === 'Owner' || localMember?.role === 'Admin';
@@ -47,207 +55,184 @@ export const RightInspector: React.FC<{
   const onlineMembers = members.filter((m) => m.profile.status !== 'Offline');
   const offlineMembers = members.filter((m) => m.profile.status === 'Offline');
 
-  const groupMessages = channels.flatMap((c) => messagesByChannel[c.id] ?? []);
-  const pinnedMessages = groupMessages.filter((m) => m.pinned && !m.deleted);
-  const sharedAttachments = groupMessages.flatMap((m) =>
-    m.attachments.map((att) => ({ ...att, message: m })),
-  );
-
   const memberCount = members.length;
   const isFull = memberCount >= MAX_GROUP_MEMBERS;
+  const selectedMember = selectedPeerId
+    ? members.find((m) => m.peer_id === selectedPeerId) ?? null
+    : null;
 
-  const renderMember = (m: (typeof members)[number]) => {
-    const net = metrics.find((x) => x.peer_id === m.peer_id);
-    const isSelf = m.peer_id === identity?.peer_id;
-    const vol = memberVolumes[m.peer_id] ?? 100;
-
+  const renderMemberRow = (m: MemberRecord) => {
+    const isOffline = m.profile.status === 'Offline';
     const isSpeaking = audioLevelsByPeer[m.peer_id]?.is_speaking ?? false;
+    const isSelected = selectedPeerId === m.peer_id;
+
     return (
-      <div key={m.peer_id} className="chat-member-card">
-        <div className="chat-member-top">
-          <Avatar
-            name={m.profile.display_name}
-            size="sm"
-            status={m.profile.status}
-            speaking={isSpeaking}
-            avatarBlob={m.profile.avatar_blob}
-          />
-          <div className="chat-member-info">
-            <div className="chat-member-name-row">
-              <span className="chat-member-name">{m.profile.display_name}</span>
-              {m.role !== 'Member' && (
-                <span className={`chat-role-badge is-${m.role.toLowerCase()}`}>{m.role}</span>
-              )}
-            </div>
-            <div className="chat-member-sub muted">
-              {m.profile.status_text ?? m.profile.status}
-            </div>
+      <button
+        key={m.peer_id}
+        type="button"
+        className={`chat-member-row${isOffline ? ' is-offline' : ''}${isSelected ? ' is-selected' : ''}`}
+        aria-expanded={isSelected}
+        onClick={() => setSelectedPeerId((prev) => (prev === m.peer_id ? null : m.peer_id))}
+      >
+        <Avatar
+          name={m.profile.display_name}
+          size="sm"
+          status={m.profile.status}
+          speaking={isSpeaking}
+          avatarBlob={m.profile.avatar_blob}
+        />
+        <div className="chat-member-info">
+          <div className="chat-member-name-row">
+            <span className="chat-member-name">{m.profile.display_name}</span>
+            {m.role !== 'Member' && (
+              <span className={`chat-role-badge is-${m.role.toLowerCase()}`}>{m.role}</span>
+            )}
           </div>
+          {m.profile.status_text && (
+            <div className="chat-member-sub muted">{m.profile.status_text}</div>
+          )}
         </div>
-
-        <div className="chat-member-net-row">
-          <span className={`chat-nat-pill ${net?.direct === false ? 'is-relay' : 'is-direct'}`}>
-            {net ? (net.direct ? `Direct · ${net.rtt_ms ?? '—'}ms` : `Relay · ${net.rtt_ms ?? '—'}ms`) : m.profile.status}
-          </span>
-        </div>
-
-        {!isSelf && (
-          <div className="chat-member-volume">
-            <Volume2 size={11} className="muted" />
-            <input
-              type="range"
-              min={0}
-              max={200}
-              value={vol}
-              aria-label={`Volume for ${m.profile.display_name}`}
-              onChange={(e) => setMemberVolume(m.peer_id, Number(e.target.value))}
-            />
-            <span className="tabular muted">{vol}%</span>
-          </div>
-        )}
-
-        {canModerate && !isSelf && activeGroupId && (
-          <div className="chat-member-admin-actions">
-            <button
-              type="button"
-              className="button button-quiet chat-mini-btn"
-              title="Cycle role"
-              onClick={() => {
-                const idx = ROLE_ORDER.indexOf(m.role);
-                const next = ROLE_ORDER[(idx + 1) % ROLE_ORDER.length];
-                void setMemberRole(activeGroupId, m.peer_id, next === 'Owner' ? 'Admin' : next);
-              }}
-            >
-              <Shield size={11} />
-              <span>Role</span>
-            </button>
-            <button
-              type="button"
-              className="button button-quiet button-danger-quiet chat-mini-btn"
-              title="Kick and revoke member"
-              onClick={() => void kickMember(activeGroupId, m.peer_id, 'Removed by admin')}
-            >
-              <UserMinus size={11} />
-              <span>Kick</span>
-            </button>
-          </div>
-        )}
-      </div>
+      </button>
     );
   };
 
   return (
-    <aside className="chat-member-rail" aria-label="Inspector">
-      <div className="chat-inspector-tabs" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={inspectorTab === 'members'}
-          className={`chat-inspector-tab${inspectorTab === 'members' ? ' is-active' : ''}`}
-          onClick={() => setInspectorTab('members')}
-        >
-          <Users size={13} />
-          <span className="tabular">
-            {memberCount}/{MAX_GROUP_MEMBERS}
-          </span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={inspectorTab === 'pins'}
-          className={`chat-inspector-tab${inspectorTab === 'pins' ? ' is-active' : ''}`}
-          onClick={() => setInspectorTab('pins')}
-        >
-          <Pin size={13} />
-          <span className="tabular">{pinnedMessages.length}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={inspectorTab === 'media'}
-          className={`chat-inspector-tab${inspectorTab === 'media' ? ' is-active' : ''}`}
-          onClick={() => setInspectorTab('media')}
-        >
-          <FileText size={13} />
-          <span className="tabular">{sharedAttachments.length}</span>
-        </button>
+    <aside className="chat-member-rail" aria-label="Members">
+      <div className="chat-members-header">
+        <span className="chat-members-header-title">Members</span>
+        <span className={`chat-members-count tabular${isFull ? ' is-full' : ''}`}>
+          {memberCount} / {MAX_GROUP_MEMBERS}
+        </span>
       </div>
 
       <div className="chat-inspector-body">
-        {inspectorTab === 'members' && (
+        {isFull && (
+          <div className="warn-banner chat-cap-warning">
+            Group is full ({MAX_GROUP_MEMBERS}/{MAX_GROUP_MEMBERS}).
+          </div>
+        )}
+
+        <div className="chat-inspector-section-title">Online — {onlineMembers.length}</div>
+        <div className="chat-member-list">{onlineMembers.map(renderMemberRow)}</div>
+
+        {offlineMembers.length > 0 && (
           <>
-            {isFull && (
-              <div className="warn-banner chat-cap-warning">
-                Group is at the {MAX_GROUP_MEMBERS}/{MAX_GROUP_MEMBERS} member cap.
-              </div>
-            )}
-            <div className="chat-inspector-section-title">Online — {onlineMembers.length}</div>
-            <div className="chat-member-list">{onlineMembers.map(renderMember)}</div>
-            {offlineMembers.length > 0 && (
-              <>
-                <div className="chat-inspector-section-title">
-                  Offline — {offlineMembers.length}
-                </div>
-                <div className="chat-member-list">{offlineMembers.map(renderMember)}</div>
-              </>
-            )}
+            <div className="chat-inspector-section-title">
+              Offline — {offlineMembers.length}
+            </div>
+            <div className="chat-member-list">{offlineMembers.map(renderMemberRow)}</div>
           </>
         )}
 
-        {inspectorTab === 'pins' && (
-          <div className="chat-pins-list">
-            {pinnedMessages.length === 0 ? (
-              <div className="muted chat-inspector-empty">No pinned messages yet.</div>
-            ) : (
-              pinnedMessages.map((msg) => {
-                const author = members.find((m) => m.peer_id === msg.author_id);
-                return (
-                  <button
-                    key={msg.id}
-                    type="button"
-                    className="chat-pin-card"
-                    onClick={() => onJumpToMessage(msg.channel_id, msg.id)}
-                  >
-                    <div className="chat-pin-meta">
-                      <strong>{author?.profile.display_name ?? msg.author_id.slice(0, 8)}</strong>
-                      <span className="muted">{formatRelativeTime(msg.timestamp_ms)}</span>
-                    </div>
-                    <div className="chat-pin-content">{msg.content}</div>
-                  </button>
-                );
-              })
-            )}
-          </div>
-        )}
-
-        {inspectorTab === 'media' && (
-          <div className="chat-media-list">
-            {sharedAttachments.length === 0 ? (
-              <div className="muted chat-inspector-empty">
-                No shared files in {activeChannelId ? 'this group' : 'view'}.
-              </div>
-            ) : (
-              sharedAttachments.map((att) => (
-                <button
-                  key={`${att.message.id}-${att.blob_hash}`}
-                  type="button"
-                  className="chat-media-item"
-                  onClick={() => onJumpToMessage(att.message.channel_id, att.message.id)}
-                >
-                  <div className="chat-media-name" title={att.filename}>
-                    {att.filename}
-                  </div>
-                  <div className="chat-media-meta muted">
-                    <span className="tabular">{formatBytes(att.size_bytes)}</span>
-                    <span>·</span>
-                    <span className="mono">{att.blob_hash.slice(0, 6)}</span>
-                  </div>
-                </button>
-              ))
-            )}
-          </div>
+        {activeGroupId && !isFull && (
+          <button
+            type="button"
+            className="button chat-members-invite-btn"
+            onClick={() => openModal({ kind: 'invite-ticket', groupId: activeGroupId })}
+          >
+            <UserPlus size={14} />
+            <span>Invite Friends</span>
+          </button>
         )}
       </div>
+
+      {selectedMember && (
+        <div
+          ref={popoverRef}
+          className="panel chat-member-popover"
+          role="dialog"
+          aria-label={`${selectedMember.profile.display_name} profile`}
+        >
+          <div className="chat-member-popover-top">
+            <Avatar
+              name={selectedMember.profile.display_name}
+              size="md"
+              status={selectedMember.profile.status}
+              avatarBlob={selectedMember.profile.avatar_blob}
+            />
+            <div className="chat-member-popover-identity">
+              <div className="chat-member-name-row">
+                <strong>{selectedMember.profile.display_name}</strong>
+                {selectedMember.role !== 'Member' && (
+                  <span className={`chat-role-badge is-${selectedMember.role.toLowerCase()}`}>
+                    {selectedMember.role}
+                  </span>
+                )}
+              </div>
+              <span className="muted" style={{ fontSize: 12 }}>
+                {selectedMember.profile.status_text ||
+                  (selectedMember.profile.status === 'DoNotDisturb'
+                    ? 'Do Not Disturb'
+                    : selectedMember.profile.status)}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="icon-button"
+              aria-label="Close member card"
+              onClick={() => setSelectedPeerId(null)}
+            >
+              <X size={13} />
+            </button>
+          </div>
+
+          {selectedMember.peer_id !== identity?.peer_id && (
+            <div className="chat-member-popover-section">
+              <div className="row-between" style={{ fontSize: 12 }}>
+                <span className="row" style={{ gap: 5 }}>
+                  <Volume2 size={13} className="muted" />
+                  <span>User Volume</span>
+                </span>
+                <span className="tabular muted">
+                  {memberVolumes[selectedMember.peer_id] ?? 100}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={200}
+                value={memberVolumes[selectedMember.peer_id] ?? 100}
+                aria-label={`Volume for ${selectedMember.profile.display_name}`}
+                onChange={(e) =>
+                  setMemberVolume(selectedMember.peer_id, Number(e.target.value))
+                }
+              />
+            </div>
+          )}
+
+          {canModerate && selectedMember.peer_id !== identity?.peer_id && activeGroupId && (
+            <div className="chat-member-popover-actions">
+              <button
+                type="button"
+                className="button button-quiet chat-mini-btn"
+                onClick={() => {
+                  const idx = ROLE_ORDER.indexOf(selectedMember.role);
+                  const next = ROLE_ORDER[(idx + 1) % ROLE_ORDER.length];
+                  void setMemberRole(
+                    activeGroupId,
+                    selectedMember.peer_id,
+                    next === 'Owner' ? 'Admin' : next,
+                  );
+                }}
+              >
+                <Shield size={12} />
+                <span>Change Role</span>
+              </button>
+              <button
+                type="button"
+                className="button button-quiet button-danger-quiet chat-mini-btn"
+                onClick={() => {
+                  void kickMember(activeGroupId, selectedMember.peer_id, 'Removed by admin');
+                  setSelectedPeerId(null);
+                }}
+              >
+                <UserMinus size={12} />
+                <span>Kick</span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
     </aside>
   );
 };

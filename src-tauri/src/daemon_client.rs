@@ -61,11 +61,10 @@ impl ActivityState {
         let Some(ref v) = self.voice else {
             return (false, false, false);
         };
-        let entry = self
-            .local_peer_id
-            .as_ref()
-            .and_then(|me| v.participants.iter().find(|p| &p.peer_id == me))
-            .or_else(|| v.participants.first());
+        let entry = match self.local_peer_id.as_ref() {
+            Some(me) => v.participants.iter().find(|p| &p.peer_id == me),
+            None => v.participants.first(),
+        };
         match entry {
             Some(e) => (true, e.muted, e.deafened),
             None => (false, false, false),
@@ -142,10 +141,16 @@ impl DaemonBridge {
         request: DaemonRequest,
     ) -> Result<DaemonResponse, String> {
         let client = self.ensure_client(app).await?;
-        let response = client
-            .request(request)
-            .await
-            .map_err(|err| format!("daemon IPC error: {err}"))?;
+        let response = match client.request(request).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                tracing::warn!(error = %err, "daemon IPC request failed; dropping cached client");
+                *self.client.lock().await = None;
+                return Err(
+                    "Lost connection to TruongChat's background service. Please try again.".into(),
+                );
+            }
+        };
         self.observe_response(&response);
         Ok(response)
     }
@@ -154,8 +159,11 @@ impl DaemonBridge {
     pub async fn get_status(&self, app: &AppHandle) -> Result<DaemonStatus, String> {
         match self.request(app, DaemonRequest::GetStatus).await? {
             DaemonResponse::Status(status) => Ok(status),
-            DaemonResponse::Error { code, message } => Err(format!("{code}: {message}")),
-            _ => Err("Unexpected daemon response to GetStatus".into()),
+            DaemonResponse::Error { code, message } => {
+                tracing::warn!(code = %code, message = %message, "GetStatus returned daemon error");
+                Err(message)
+            }
+            _ => Err("TruongChat is still starting up. Please try again in a moment.".into()),
         }
     }
 
@@ -219,7 +227,10 @@ impl DaemonBridge {
             "disconnect_voice" => {
                 let _ = self.request(app, DaemonRequest::LeaveVoiceChannel).await?;
             }
-            other => return Err(format!("Unknown tray quick action: {other}")),
+            other => {
+                tracing::warn!(action = %other, "unknown tray quick action requested");
+                return Err("That quick action isn't available right now.".into());
+            }
         }
         self.get_status(app).await
     }
@@ -253,26 +264,34 @@ impl DaemonBridge {
         }
 
         // 2. Spawn our own binary with `--daemon` detached and retry connecting with bounded backoff.
-        let spawn_result = self.spawn_detached_daemon();
-        if let Err(ref err) = spawn_result {
-            tracing::warn!(error = %err, "failed to spawn --daemon child; trying in-process fallback");
-        } else if let Some(client) = self.retry_connect().await {
-            self.spawn_event_forwarder(app.clone(), &client);
-            *guard = Some(client.clone());
-            return Ok(client);
+        match self.spawn_detached_daemon() {
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to spawn --daemon child; trying in-process fallback");
+            }
+            Ok(mut child) => {
+                if let Some(client) = self.retry_connect(&mut child).await {
+                    self.spawn_event_forwarder(app.clone(), &client);
+                    *guard = Some(client.clone());
+                    return Ok(client);
+                }
+            }
         }
 
         // 3. Fallback: start the daemon in-process (useful in tests or restricted environments).
         self.start_in_process_fallback().await?;
         let client = IpcClient::connect(self.endpoint.clone())
             .await
-            .map_err(|err| format!("failed to connect to in-process daemon: {err}"))?;
+            .map_err(|err| {
+                tracing::error!(error = %err, "failed to connect to in-process daemon");
+                "TruongChat couldn't start its background service. Please restart the app."
+                    .to_owned()
+            })?;
         self.spawn_event_forwarder(app.clone(), &client);
         *guard = Some(client.clone());
         Ok(client)
     }
 
-    fn spawn_detached_daemon(&self) -> std::io::Result<()> {
+    fn spawn_detached_daemon(&self) -> std::io::Result<std::process::Child> {
         let exe = std::env::current_exe()?;
         let mut cmd = Command::new(exe);
         cmd.arg("--daemon")
@@ -292,16 +311,19 @@ impl DaemonBridge {
             cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
         }
 
-        let _child = cmd.spawn()?;
-        Ok(())
+        cmd.spawn()
     }
 
-    async fn retry_connect(&self) -> Option<IpcClient> {
+    async fn retry_connect(&self, child: &mut std::process::Child) -> Option<IpcClient> {
         let mut delay_ms = INITIAL_RETRY_MS;
         for _ in 0..CONNECT_ATTEMPTS {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             if let Ok(client) = IpcClient::connect(self.endpoint.clone()).await {
                 return Some(client);
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                tracing::warn!(%status, "detached --daemon exited early; falling back in-process");
+                return None;
             }
             delay_ms = (delay_ms + 25).min(MAX_RETRY_MS);
         }
@@ -325,8 +347,13 @@ impl DaemonBridge {
         });
         tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
-            .map_err(|_| "in-process daemon startup timed out".to_string())?
-            .map_err(|_| "in-process daemon failed to initialize".to_string())?;
+            .map_err(|_| {
+                "TruongChat is taking longer than expected to start. Please try again.".to_string()
+            })?
+            .map_err(|_| {
+                "TruongChat couldn't start its background service. Please restart the app."
+                    .to_string()
+            })?;
         Ok(())
     }
 
@@ -368,7 +395,11 @@ impl DaemonBridge {
                 activity.local_peer_id = Some(status.peer_id.clone());
             }
             DaemonEvent::VoicePresenceChanged(snap) => {
-                if snap.participants.is_empty() {
+                let includes_local = match activity.local_peer_id.as_ref() {
+                    Some(me) => snap.participants.iter().any(|p| &p.peer_id == me),
+                    None => !snap.participants.is_empty(),
+                };
+                if !includes_local {
                     if activity
                         .voice
                         .as_ref()

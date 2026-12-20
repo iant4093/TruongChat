@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::sync::{broadcast, watch};
@@ -145,6 +146,7 @@ pub struct P2pDaemonBackend {
     voice: VoiceController,
     video: VideoSessionManager,
     data_dir: Option<PathBuf>,
+    use_relays: bool,
     secret_store: Arc<dyn SecretStore>,
     secret_account: String,
     runtime: Mutex<RuntimeState>,
@@ -237,27 +239,48 @@ impl P2pDaemonBackend {
         let voice = VoiceController::spawn(initial_voice_cfg, local_ssrc, 1);
         let video = VideoSessionManager::new();
 
-        let (state_store, blob_store) = match &options.data_dir {
-            Some(dir) => (
-                StateStore::open(dir, identity.peer_id())?,
-                BlobStoreConfig::Disk(dir.join("blobs")),
-            ),
-            None => (
-                StateStore::open_in_memory(identity.peer_id())?,
-                BlobStoreConfig::Memory,
-            ),
-        };
+        let service = {
+            let mut attempt = 0u32;
+            loop {
+                let (state_store, blob_store) = match &options.data_dir {
+                    Some(dir) => (
+                        StateStore::open(dir, identity.peer_id())?,
+                        BlobStoreConfig::Disk(dir.join("blobs")),
+                    ),
+                    None => (
+                        StateStore::open_in_memory(identity.peer_id())?,
+                        BlobStoreConfig::Memory,
+                    ),
+                };
 
-        let p2p_config = P2pConfig {
-            use_relays: options.use_relays,
-            blob_store,
-            app_version: env!("CARGO_PKG_VERSION").to_owned(),
-        };
+                let p2p_config = P2pConfig {
+                    use_relays: options.use_relays,
+                    blob_store,
+                    app_version: env!("CARGO_PKG_VERSION").to_owned(),
+                };
 
-        let service = Arc::new(
-            TruongP2pService::start(identity.clone(), profile, Arc::new(state_store), p2p_config)
-                .await?,
-        );
+                match TruongP2pService::start(
+                    identity.clone(),
+                    profile.clone(),
+                    Arc::new(state_store),
+                    p2p_config,
+                )
+                .await
+                {
+                    Ok(svc) => break Arc::new(svc),
+                    Err(err) if attempt < 15 && is_transient_store_lock_error(&err) => {
+                        attempt += 1;
+                        tracing::debug!(
+                            attempt,
+                            error = %err,
+                            "blob store lock still releasing after restart; retrying"
+                        );
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        };
 
         let mut svc_rx = service.subscribe_events();
         let ipc_tx = events.clone();
@@ -281,6 +304,7 @@ impl P2pDaemonBackend {
             voice,
             video,
             data_dir: options.data_dir,
+            use_relays: options.use_relays,
             secret_store: options.secret_store,
             secret_account: options.secret_account,
             runtime: Mutex::new(RuntimeState {
@@ -319,22 +343,137 @@ impl P2pDaemonBackend {
     }
 
     fn map_p2p_err(err: NetP2pError) -> DaemonResponse {
-        let code = match &err {
-            NetP2pError::NotFound(_) => "not_found",
-            NetP2pError::InviteRejected(_) => "invalid_ticket",
-            NetP2pError::RevokedPeer(_) => "revoked_peer",
-            NetP2pError::VersionSkew { .. } => "version_skew",
-            NetP2pError::FrameTooLarge { .. } => "frame_too_large",
-            NetP2pError::Blob(_) => "blob_error",
-            NetP2pError::State(StateCrdtError::MemberLimitExceeded { .. }) => "group_full",
-            NetP2pError::State(StateCrdtError::Unauthorized(_)) => "forbidden",
-            NetP2pError::State(StateCrdtError::ExpiredTicket) => "ticket_expired",
-            NetP2pError::State(StateCrdtError::MediaGuard(_)) => "media_rejected",
-            NetP2pError::State(StateCrdtError::InvalidArgument(_)) => "invalid_argument",
-            NetP2pError::State(StateCrdtError::NotFound(_)) => "not_found",
-            _ => "p2p_error",
+        let (code, user_message) = match &err {
+            NetP2pError::NotFound(_) => (
+                "not_found",
+                "Couldn't find that item. It may have been deleted.".to_owned(),
+            ),
+            NetP2pError::InviteRejected(_) => (
+                "invalid_ticket",
+                "That invite code looks invalid. Ask your friend to copy a fresh invite."
+                    .to_owned(),
+            ),
+            NetP2pError::RevokedPeer(_) => (
+                "revoked_peer",
+                "You can't access this group right now. Ask the group owner for help.".to_owned(),
+            ),
+            NetP2pError::VersionSkew { .. } => (
+                "version_skew",
+                "This was created with a different version of TruongChat. Please update the app."
+                    .to_owned(),
+            ),
+            NetP2pError::FrameTooLarge { .. } => (
+                "frame_too_large",
+                "That item is too large to send.".to_owned(),
+            ),
+            NetP2pError::Blob(_) => (
+                "blob_error",
+                "Couldn't process that file. Make sure it exists and try again.".to_owned(),
+            ),
+            NetP2pError::Io(_) => (
+                "io_error",
+                "Couldn't read or save that file. Check your permissions and try again.".to_owned(),
+            ),
+            NetP2pError::State(StateCrdtError::MemberLimitExceeded { .. }) => (
+                "group_full",
+                format!("This group is full ({MAX_GROUP_MEMBERS}/{MAX_GROUP_MEMBERS} members)."),
+            ),
+            NetP2pError::State(StateCrdtError::Unauthorized(_)) => (
+                "forbidden",
+                "You don't have permission to do that.".to_owned(),
+            ),
+            NetP2pError::State(StateCrdtError::ExpiredTicket) => (
+                "ticket_expired",
+                "This invite has expired. Ask your friend to copy a fresh invite.".to_owned(),
+            ),
+            NetP2pError::State(StateCrdtError::MediaGuard(detail)) => {
+                let lower = detail.to_ascii_lowercase();
+                let msg = if lower.contains("svg") {
+                    "SVG images aren't supported for safety reasons. Try PNG, JPEG, or WebP instead."
+                } else {
+                    "That file type isn't supported for safety reasons."
+                };
+                ("media_rejected", msg.to_owned())
+            }
+            NetP2pError::State(StateCrdtError::InvalidArgument(_)) => (
+                "invalid_argument",
+                "Some of the provided details aren't valid. Please check and try again.".to_owned(),
+            ),
+            NetP2pError::State(StateCrdtError::NotFound(_)) => (
+                "not_found",
+                "Couldn't find that item. It may have been deleted.".to_owned(),
+            ),
+            NetP2pError::Protocol(_) => (
+                "invalid_ticket",
+                "That request couldn't be understood. Please try again.".to_owned(),
+            ),
+            NetP2pError::Transport(_) => (
+                "unreachable",
+                "Couldn't reach the group right now. Check your internet connection and try again."
+                    .to_owned(),
+            ),
+            _ => (
+                "p2p_error",
+                "Something went wrong. Please try again.".to_owned(),
+            ),
         };
-        Self::err(code, err.to_string())
+        tracing::warn!(code, error = %err, "daemon backend request failed");
+        Self::err(code, user_message)
+    }
+
+    fn map_join_ticket_err(err: NetP2pError) -> DaemonResponse {
+        let lower = err.to_string().to_ascii_lowercase();
+        let (code, user_message) = match &err {
+            NetP2pError::State(StateCrdtError::ExpiredTicket) => (
+                "ticket_expired",
+                "This invite has expired. Ask your friend to copy a fresh invite.".to_owned(),
+            ),
+            NetP2pError::State(StateCrdtError::MemberLimitExceeded { .. }) => (
+                "group_full",
+                format!("This group is full ({MAX_GROUP_MEMBERS}/{MAX_GROUP_MEMBERS} members)."),
+            ),
+            NetP2pError::VersionSkew { .. }
+            | NetP2pError::Protocol(truongchat_protocol::ProtocolError::UnsupportedProtocolVersion { .. }) => (
+                "version_skew",
+                "This invite was created with a different version of TruongChat. Make sure everyone is on the latest version.".to_owned(),
+            ),
+            NetP2pError::RevokedPeer(_) => (
+                "revoked_peer",
+                "You can't join this group right now. Ask the group owner for help.".to_owned(),
+            ),
+            NetP2pError::Transport(_) => (
+                "group_unreachable",
+                "Couldn't reach anyone in this group right now — make sure at least one member has TruongChat open.".to_owned(),
+            ),
+            _ if lower.contains("expired") => (
+                "ticket_expired",
+                "This invite has expired. Ask your friend to copy a fresh invite.".to_owned(),
+            ),
+            _ if lower.contains("maximum") || lower.contains("limit") || lower.contains("full") => (
+                "group_full",
+                format!("This group is full ({MAX_GROUP_MEMBERS}/{MAX_GROUP_MEMBERS} members)."),
+            ),
+            _ if lower.contains("connect")
+                || lower.contains("unreachable")
+                || lower.contains("timeout")
+                || lower.contains("timed out")
+                || lower.contains("relay")
+                || lower.contains("closed") => (
+                "group_unreachable",
+                "Couldn't reach anyone in this group right now — make sure at least one member has TruongChat open.".to_owned(),
+            ),
+            _ if lower.contains("revoked") => (
+                "revoked_peer",
+                "You can't join this group right now. Ask the group owner for help.".to_owned(),
+            ),
+            _ => (
+                "invalid_ticket",
+                "That invite code looks invalid. Ask your friend to copy a fresh invite."
+                    .to_owned(),
+            ),
+        };
+        tracing::warn!(code, error = %err, "join group by invite ticket failed");
+        Self::err(code, user_message)
     }
 
     fn identity_summary(&self) -> LocalIdentitySummary {
@@ -466,7 +605,12 @@ impl P2pDaemonBackend {
             },
             DaemonRequest::GetStatus => DaemonResponse::Status(self.status()),
             DaemonRequest::GetIdentity => DaemonResponse::Identity(self.identity_summary()),
-            DaemonRequest::UpdateProfile { profile } => {
+            DaemonRequest::UpdateProfile { mut profile } => {
+                let trimmed = profile.display_name.trim().to_owned();
+                if trimmed.is_empty() {
+                    return Self::err("invalid_name", "Please enter a display name.");
+                }
+                profile.display_name = trimmed;
                 self.service.update_profile(profile.clone());
                 if let Some(ref dir) = self.data_dir {
                     save_profile(dir, &profile);
@@ -508,7 +652,13 @@ impl P2pDaemonBackend {
                     current_device_id,
                 ) {
                     Ok(id) => id,
-                    Err(err) => return Self::err("invalid_recovery_bundle", err.to_string()),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "import recovery bundle failed");
+                        return Self::err(
+                            "invalid_recovery_bundle",
+                            "Couldn't unlock that backup. Double-check your passphrase and try again.",
+                        );
+                    }
                 };
                 if let Err(err) =
                     recovered.persist(self.secret_store.as_ref(), &self.secret_account)
@@ -527,7 +677,7 @@ impl P2pDaemonBackend {
             DaemonRequest::CreateGroup { name, description } => {
                 let trimmed = name.trim();
                 if trimmed.is_empty() {
-                    return Self::err("invalid_name", "Group name cannot be empty");
+                    return Self::err("invalid_name", "Please enter a group name.");
                 }
                 let summary = match self
                     .service
@@ -537,14 +687,14 @@ impl P2pDaemonBackend {
                     Ok(s) => s,
                     Err(err) => return Self::map_p2p_err(err),
                 };
-                // Provision a default voice channel alongside #general so voice/4K60 stage works out of the box.
+                // Provision a default voice channel alongside #general so voice/screen share works out of the box.
                 if let Err(err) = self
                     .service
                     .create_channel(
                         &summary.id,
                         "Lounge".to_owned(),
                         ChannelKind::Voice,
-                        Some("Voice & 4K60 screen share".to_owned()),
+                        Some("Voice & screen share".to_owned()),
                     )
                     .await
                 {
@@ -555,12 +705,19 @@ impl P2pDaemonBackend {
                 DaemonResponse::GroupCreated(summary)
             }
             DaemonRequest::JoinGroupByTicket { ticket } => {
-                match self.service.join_group_by_ticket(&ticket).await {
+                let trimmed = ticket.trim();
+                if trimmed.is_empty() {
+                    return Self::err(
+                        "invalid_ticket",
+                        "Please paste an invite code to join a group.",
+                    );
+                }
+                match self.service.join_group_by_ticket(trimmed).await {
                     Ok(summary) => {
                         self.emit(DaemonEvent::StatusChanged(self.status()));
                         DaemonResponse::GroupCreated(summary)
                     }
-                    Err(err) => Self::map_p2p_err(err),
+                    Err(err) => Self::map_join_ticket_err(err),
                 }
             }
             DaemonRequest::CreateInviteTicket { group_id, ttl_secs } => {
@@ -569,9 +726,26 @@ impl P2pDaemonBackend {
                     if active >= MAX_GROUP_MEMBERS {
                         return Self::err(
                             "group_full",
-                            format!("Group has reached the {MAX_GROUP_MEMBERS}-member cap"),
+                            format!(
+                                "This group is full ({MAX_GROUP_MEMBERS}/{MAX_GROUP_MEMBERS} members)."
+                            ),
                         );
                     }
+                }
+                // Wait briefly on fresh launches so relay hints are embedded in open-internet invites.
+                if self.use_relays
+                    && self
+                        .service
+                        .node()
+                        .local_bootstrap_peer()
+                        .relay_url
+                        .is_none()
+                {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(2500),
+                        self.service.node().endpoint().online(),
+                    )
+                    .await;
                 }
                 let ttl = ttl_secs.clamp(60, 7 * 24 * 3600);
                 match self.service.create_invite_ticket(&group_id, ttl) {
@@ -892,6 +1066,12 @@ impl P2pDaemonBackend {
                 mime_type,
             } => {
                 let path = Path::new(&file_path);
+                if !path.is_file() {
+                    return Self::err(
+                        "io_error",
+                        "Couldn't find that file. Make sure it hasn't been moved or deleted.",
+                    );
+                }
                 let filename = path
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -1006,7 +1186,7 @@ impl P2pDaemonBackend {
                     .iter()
                     .any(|c| c.id == channel_id && c.kind == ChannelKind::Voice)
                 {
-                    return Self::err("channel_not_found", "Voice channel not found");
+                    return Self::err("channel_not_found", "That voice channel couldn't be found.");
                 }
                 let epoch_id = self
                     .service
@@ -1508,17 +1688,27 @@ impl P2pDaemonBackend {
                     rt.pending_pairings.remove(trimmed_code)
                 };
                 let Some(challenge) = pending else {
-                    return Self::err("invalid_pairing_code", "Invalid or unknown pairing code");
+                    return Self::err(
+                        "invalid_pairing_code",
+                        "That pairing code isn't valid. Generate a new code and try again.",
+                    );
                 };
                 let now = now_ms();
                 if now > challenge.expires_at_ms {
-                    return Self::err("pairing_expired", "Pairing code has expired");
+                    return Self::err(
+                        "pairing_expired",
+                        "That pairing code has expired. Generate a new code and try again.",
+                    );
                 }
                 let payload = pairing_challenge_bytes(&challenge.code, challenge.expires_at_ms);
                 if let Err(err) =
                     verify_peer_signature(&self.identity.peer_id(), &payload, &challenge.signature)
                 {
-                    return Self::err("invalid_pairing_signature", err.to_string());
+                    tracing::warn!(error = %err, "pairing signature verification failed");
+                    return Self::err(
+                        "invalid_pairing_signature",
+                        "Couldn't verify that pairing code. Generate a new code and try again.",
+                    );
                 }
 
                 let secondary_device_id = DeviceId::generate();
@@ -1534,10 +1724,20 @@ impl P2pDaemonBackend {
                     false,
                 ) {
                     Ok(rec) => rec,
-                    Err(err) => return Self::err("pairing_sign_failed", err.to_string()),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "pairing device record signing failed");
+                        return Self::err(
+                            "pairing_sign_failed",
+                            "Couldn't link that device right now. Please try again.",
+                        );
+                    }
                 };
                 if let Err(err) = verify_device_record(&self.identity.peer_id(), &record) {
-                    return Self::err("pairing_verify_failed", err.to_string());
+                    tracing::warn!(error = %err, "pairing device record verification failed");
+                    return Self::err(
+                        "pairing_verify_failed",
+                        "Couldn't verify the new device. Please try again.",
+                    );
                 }
 
                 let devices_snapshot = {
@@ -1618,6 +1818,11 @@ fn pairing_challenge_bytes(code: &str, expires_at_ms: u64) -> Vec<u8> {
     out
 }
 
+fn is_transient_store_lock_error(err: &NetP2pError) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("database already open") || lower.contains("cannot acquire lock")
+}
+
 fn load_json<T: serde::de::DeserializeOwned>(data_dir: Option<&Path>, filename: &str) -> Option<T> {
     let path = data_dir?.join(filename);
     let raw = std::fs::read_to_string(path).ok()?;
@@ -1632,13 +1837,8 @@ fn save_json<T: serde::Serialize>(data_dir: &Path, filename: &str, value: &T) {
 }
 
 fn default_profile() -> UserProfile {
-    let display_name = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "TruongChat User".to_owned());
     UserProfile {
-        display_name,
+        display_name: crate::friendly_default_display_name(),
         status: UserStatus::Online,
         status_text: None,
         avatar_blob: None,
@@ -1650,13 +1850,30 @@ fn default_profile() -> UserProfile {
 fn load_profile(data_dir: Option<&Path>) -> Option<UserProfile> {
     let path = data_dir?.join(PROFILE_FILE);
     let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+    let mut profile: UserProfile = serde_json::from_str(&raw).ok()?;
+    if profile.display_name.trim().is_empty() {
+        profile.display_name = crate::friendly_default_display_name();
+    }
+    Some(profile)
 }
 
 fn save_profile(data_dir: &Path, profile: &UserProfile) {
     let path = data_dir.join(PROFILE_FILE);
-    if let Ok(json) = serde_json::to_string_pretty(profile) {
-        let _ = std::fs::write(path, json);
+    let tmp_path = data_dir.join(format!("{PROFILE_FILE}.tmp"));
+    let json = match serde_json::to_string_pretty(profile) {
+        Ok(json) => json,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to serialize profile.json");
+            return;
+        }
+    };
+    if let Err(err) = std::fs::write(&tmp_path, json) {
+        tracing::warn!(error = %err, path = %tmp_path.display(), "failed to write temp profile.json");
+        return;
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, &path) {
+        tracing::warn!(error = %err, path = %path.display(), "failed to replace profile.json");
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }
 
