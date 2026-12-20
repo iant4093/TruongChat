@@ -209,6 +209,7 @@ export const App: React.FC = () => {
   // - Cmd/Ctrl + Shift + L : Lock App (when passcode lock is enabled)
   // - Cmd/Ctrl + Shift + M : Toggle Mute
   // - Cmd/Ctrl + Shift + D : Toggle Deafen
+  // - Shift + Escape (when no modal/input focused): mark all channels in active group as read
   // - Escape (when no modal/popover owns it): clear unread / NEW divider on active channel
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -250,6 +251,28 @@ export const App: React.FC = () => {
       if (mod && e.shiftKey && !e.altKey && key === 'd') {
         e.preventDefault();
         void st.toggleDeafen();
+        return;
+      }
+
+      if (e.key === 'Escape' && e.shiftKey && !mod && !e.altKey && !e.defaultPrevented) {
+        const target = e.target;
+        const isInput =
+          target instanceof HTMLElement &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable);
+        const hasModal =
+          st.activeModal !== null ||
+          st.quickSwitcherOpen ||
+          st.screenShareModalOpen ||
+          st.safetyNumberPeerId !== null ||
+          useAppStore.getState().page === 'settings' ||
+          Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'));
+        if (!isInput && !hasModal && st.activeGroupId) {
+          e.preventDefault();
+          st.markGroupRead(st.activeGroupId);
+        }
         return;
       }
 

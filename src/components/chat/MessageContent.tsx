@@ -10,6 +10,29 @@ import {
 import { openExternalUrl } from '../../lib/daemonClient';
 import { toast } from '../../store/feedback';
 
+const SpoilerSpan: React.FC<{
+  children: React.ReactNode;
+}> = ({ children }) => {
+  const [revealed, setRevealed] = React.useState(false);
+  return (
+    <button
+      type="button"
+      className={`chat-spoiler${revealed ? ' is-revealed' : ''}`}
+      aria-pressed={revealed}
+      aria-label={revealed ? 'Hide spoiler' : 'Reveal spoiler'}
+      data-revealed={revealed ? 'true' : 'false'}
+      onClick={(e) => {
+        e.stopPropagation();
+        setRevealed((v) => !v);
+      }}
+    >
+      <span className="chat-spoiler-inner" aria-hidden={!revealed}>
+        {children}
+      </span>
+    </button>
+  );
+};
+
 function renderInline(
   tokens: InlineToken[],
   customEmotes: CustomEmote[],
@@ -25,7 +48,13 @@ function renderInline(
       case 'italic':
         return <em key={key}>{renderInline(tok.children, customEmotes, key)}</em>;
       case 'strike':
-        return <s key={key}>{renderInline(tok.children, customEmotes, key)}</s>;
+        return <del key={key}>{renderInline(tok.children, customEmotes, key)}</del>;
+      case 'spoiler':
+        return (
+          <SpoilerSpan key={key}>
+            {renderInline(tok.children, customEmotes, key)}
+          </SpoilerSpan>
+        );
       case 'code':
         return (
           <code key={key} className="chat-inline-code">

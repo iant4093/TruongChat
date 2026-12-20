@@ -155,6 +155,12 @@ function flushPendingDrafts(): void {
     draftPersistTimerId = null;
   }
   if (pendingDraftsSnapshot !== null) {
+    const { enabled, locked } = useChatStore.getState().lockStatus;
+    if (enabled || locked) {
+      pendingDraftsSnapshot = null;
+      clearPersistedDrafts();
+      return;
+    }
     saveJsonToStorage(DRAFTS_STORAGE_KEY, boundDraftsMap(pendingDraftsSnapshot));
     pendingDraftsSnapshot = null;
   }
@@ -176,6 +182,12 @@ function scheduleDraftPersist(drafts: Record<string, string>): void {
   draftPersistTimerId = setTimeout(() => {
     draftPersistTimerId = null;
     if (pendingDraftsSnapshot !== null) {
+      const { enabled, locked } = useChatStore.getState().lockStatus;
+      if (enabled || locked) {
+        pendingDraftsSnapshot = null;
+        clearPersistedDrafts();
+        return;
+      }
       saveJsonToStorage(DRAFTS_STORAGE_KEY, boundDraftsMap(pendingDraftsSnapshot));
       pendingDraftsSnapshot = null;
     }
@@ -237,6 +249,33 @@ function saveJsonToStorage(key: string, value: unknown): void {
   } catch {
     // Ignore storage quota or privacy-mode errors.
   }
+}
+
+function messageMentionsDisplayName(content: string, displayName: string): boolean {
+  const target = displayName.trim().toLowerCase();
+  if (!target) return false;
+  const lower = content.toLowerCase();
+  const needle = `@${target}`;
+  let idx = lower.indexOf(needle);
+  while (idx !== -1) {
+    const before = idx === 0 ? '' : lower[idx - 1];
+    const after = lower[idx + needle.length] ?? '';
+    const beforeOk = idx === 0 || /[\s(]/.test(before);
+    const afterOk = after === '' || /[\s.,!?;:)\]]/.test(after);
+    if (beforeOk && afterOk) return true;
+    idx = lower.indexOf(needle, idx + 1);
+  }
+  return false;
+}
+
+function findGroupIdForChannel(
+  channelsByGroup: Record<GroupId, ChannelMeta[]>,
+  channelId: ChannelId,
+): GroupId | null {
+  for (const [gid, list] of Object.entries(channelsByGroup)) {
+    if (list.some((c) => c.id === channelId)) return gid;
+  }
+  return null;
 }
 
 export interface SendErrorRecord {
@@ -405,6 +444,7 @@ interface ChatStore {
   loadingOlderByChannel: Record<ChannelId, boolean>;
   channelAccessOrder: ChannelId[];
   unreadByChannel: Record<ChannelId, number>;
+  mentionsByChannel: Record<ChannelId, number>;
   lastReadMessageIdByChannel: Record<ChannelId, MessageId | null>;
   draftByChannel: Record<ChannelId, string>;
   mutedChannelIds: Record<ChannelId, boolean>;
@@ -478,6 +518,7 @@ interface ChatStore {
   selectChannel: (channelId: ChannelId) => Promise<void>;
   selectGroupAndChannel: (groupId: GroupId, channelId: ChannelId) => Promise<void>;
   markChannelRead: (channelId: ChannelId) => void;
+  markGroupRead: (groupId: GroupId) => void;
   setChannelDraft: (channelId: ChannelId, draft: string) => void;
   toggleMuteChannel: (channelId: ChannelId) => void;
   clearSendError: (channelId: ChannelId) => void;
@@ -662,6 +703,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   loadingOlderByChannel: {},
   channelAccessOrder: [],
   unreadByChannel: {},
+  mentionsByChannel: {},
   lastReadMessageIdByChannel: {},
   draftByChannel: loadStringMapFromStorage(DRAFTS_STORAGE_KEY),
   mutedChannelIds: loadBoolMapFromStorage(MUTED_CHANNELS_STORAGE_KEY),
@@ -860,10 +902,18 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       if (msgBatch.size > 0) {
         let nextMessages = s.messagesByChannel;
         let nextUnread = s.unreadByChannel;
+        let nextMentions = s.mentionsByChannel;
         let nextLastRead = s.lastReadMessageIdByChannel;
+        let nextGroups = s.groups;
         let msgChanged = false;
         let unreadChanged = false;
+        let mentionsChanged = false;
         let lastReadChanged = false;
+        let groupsChanged = false;
+        const myPeerId = s.identity?.peer_id ?? '';
+        const myDisplayName = s.identity?.profile.display_name ?? '';
+        const groupUnreadDeltas = new Map<GroupId, { unread: number; mentions: number }>();
+
         for (const [cid, incoming] of msgBatch) {
           const current = nextMessages[cid] ?? [];
           const existingIds = new Set(current.map((m) => m.id));
@@ -888,6 +938,34 @@ export const useChatStore = create<ChatStore>((set, get) => ({
               }
               const prevCount = nextUnread[cid] ?? 0;
               nextUnread[cid] = prevCount + additions.length;
+              let addedMentions = 0;
+              if (myDisplayName) {
+                for (const msg of additions) {
+                  if (
+                    msg.author_id !== myPeerId &&
+                    !msg.deleted &&
+                    messageMentionsDisplayName(msg.content, myDisplayName)
+                  ) {
+                    addedMentions += 1;
+                  }
+                }
+              }
+              if (addedMentions > 0) {
+                if (!mentionsChanged) {
+                  nextMentions = { ...s.mentionsByChannel };
+                  mentionsChanged = true;
+                }
+                nextMentions[cid] = (nextMentions[cid] ?? 0) + addedMentions;
+              }
+              const ownerGroupId =
+                additions[0]?.group_id ?? findGroupIdForChannel(s.channelsByGroup, cid);
+              if (ownerGroupId) {
+                const prevDelta = groupUnreadDeltas.get(ownerGroupId) ?? { unread: 0, mentions: 0 };
+                groupUnreadDeltas.set(ownerGroupId, {
+                  unread: prevDelta.unread + additions.length,
+                  mentions: prevDelta.mentions + addedMentions,
+                });
+              }
               if (prevCount === 0 && !(cid in nextLastRead)) {
                 if (!lastReadChanged) {
                   nextLastRead = { ...s.lastReadMessageIdByChannel };
@@ -897,6 +975,18 @@ export const useChatStore = create<ChatStore>((set, get) => ({
               }
             }
           }
+        }
+        if (groupUnreadDeltas.size > 0) {
+          nextGroups = s.groups.map((g) => {
+            const delta = groupUnreadDeltas.get(g.id);
+            if (!delta) return g;
+            groupsChanged = true;
+            return {
+              ...g,
+              unread_count: g.unread_count + delta.unread,
+              mention_count: g.mention_count + delta.mentions,
+            };
+          });
         }
         if (msgChanged) {
           const trimmed = trimChannelCache(
@@ -913,8 +1003,14 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         if (unreadChanged) {
           patch.unreadByChannel = nextUnread;
         }
+        if (mentionsChanged) {
+          patch.mentionsByChannel = nextMentions;
+        }
         if (lastReadChanged) {
           patch.lastReadMessageIdByChannel = nextLastRead;
+        }
+        if (groupsChanged) {
+          patch.groups = nextGroups;
         }
       }
 
@@ -1363,9 +1459,26 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         channelId,
         nextOrder,
       );
-      const nextUnread = s.unreadByChannel[channelId]
+      const clearedUnread = s.unreadByChannel[channelId] ?? 0;
+      const clearedMentions = s.mentionsByChannel[channelId] ?? 0;
+      const nextUnread = clearedUnread
         ? { ...s.unreadByChannel, [channelId]: 0 }
         : s.unreadByChannel;
+      const nextMentions = clearedMentions
+        ? { ...s.mentionsByChannel, [channelId]: 0 }
+        : s.mentionsByChannel;
+      const nextGroups =
+        clearedUnread > 0 || clearedMentions > 0
+          ? s.groups.map((g) =>
+              g.id === groupId
+                ? {
+                    ...g,
+                    unread_count: Math.max(0, g.unread_count - clearedUnread),
+                    mention_count: Math.max(0, g.mention_count - clearedMentions),
+                  }
+                : g,
+            )
+          : s.groups;
       const nextLastRead =
         s.activeChannelId && s.activeChannelId !== channelId && s.activeChannelId in s.lastReadMessageIdByChannel
           ? { ...s.lastReadMessageIdByChannel, [s.activeChannelId]: null }
@@ -1376,6 +1489,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         messagesByChannel: trimmed.messagesByChannel,
         hasMoreByChannel: trimmed.hasMoreByChannel,
         unreadByChannel: nextUnread,
+        mentionsByChannel: nextMentions,
+        groups: nextGroups,
         lastReadMessageIdByChannel: nextLastRead,
         replyToMessage: null,
         editingMessageId: null,
@@ -1446,12 +1561,68 @@ export const useChatStore = create<ChatStore>((set, get) => ({
 
   markChannelRead: (channelId) =>
     set((s) => {
-      if (!s.unreadByChannel[channelId] && s.lastReadMessageIdByChannel[channelId] == null) {
+      const clearedUnread = s.unreadByChannel[channelId] ?? 0;
+      const clearedMentions = s.mentionsByChannel[channelId] ?? 0;
+      if (
+        clearedUnread === 0 &&
+        clearedMentions === 0 &&
+        s.lastReadMessageIdByChannel[channelId] == null
+      ) {
         return s;
       }
+      const ownerGroupId = findGroupIdForChannel(s.channelsByGroup, channelId);
+      const nextGroups =
+        ownerGroupId && (clearedUnread > 0 || clearedMentions > 0)
+          ? s.groups.map((g) =>
+              g.id === ownerGroupId
+                ? {
+                    ...g,
+                    unread_count: Math.max(0, g.unread_count - clearedUnread),
+                    mention_count: Math.max(0, g.mention_count - clearedMentions),
+                  }
+                : g,
+            )
+          : s.groups;
       return {
         unreadByChannel: { ...s.unreadByChannel, [channelId]: 0 },
+        mentionsByChannel: { ...s.mentionsByChannel, [channelId]: 0 },
         lastReadMessageIdByChannel: { ...s.lastReadMessageIdByChannel, [channelId]: null },
+        groups: nextGroups,
+      };
+    }),
+
+  markGroupRead: (groupId) =>
+    set((s) => {
+      const channels = s.channelsByGroup[groupId] ?? [];
+      const group = s.groups.find((g) => g.id === groupId);
+      const hasChannelDirty = channels.some(
+        (c) =>
+          (s.unreadByChannel[c.id] ?? 0) > 0 ||
+          (s.mentionsByChannel[c.id] ?? 0) > 0 ||
+          s.lastReadMessageIdByChannel[c.id] != null,
+      );
+      const hasGroupDirty = Boolean(
+        group && (group.unread_count > 0 || group.mention_count > 0),
+      );
+      if (!hasChannelDirty && !hasGroupDirty) {
+        return s;
+      }
+      const nextUnread = { ...s.unreadByChannel };
+      const nextMentions = { ...s.mentionsByChannel };
+      const nextLastRead = { ...s.lastReadMessageIdByChannel };
+      for (const ch of channels) {
+        nextUnread[ch.id] = 0;
+        nextMentions[ch.id] = 0;
+        nextLastRead[ch.id] = null;
+      }
+      const nextGroups = s.groups.map((g) =>
+        g.id === groupId ? { ...g, unread_count: 0, mention_count: 0 } : g,
+      );
+      return {
+        unreadByChannel: nextUnread,
+        mentionsByChannel: nextMentions,
+        lastReadMessageIdByChannel: nextLastRead,
+        groups: nextGroups,
       };
     }),
 
@@ -2569,6 +2740,7 @@ function buildClearedSensitiveState(prevPreviews: Record<string, string>): Parti
     loadingOlderByChannel: {},
     channelAccessOrder: [],
     unreadByChannel: {},
+    mentionsByChannel: {},
     lastReadMessageIdByChannel: {},
     draftByChannel: {},
     sendErrorByChannel: {},

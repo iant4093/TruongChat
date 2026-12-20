@@ -16,10 +16,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rand::Rng;
 use thiserror::Error;
 use tokio::sync::{broadcast, oneshot, watch};
-use truongchat_ipc::{IpcEndpoint, IpcError, IpcServer};
-use truongchat_protocol::{DaemonEvent, PROTOCOL_VERSION};
+use truongchat_ipc::{
+    IpcEndpoint, IpcError, IpcServer, ipc_auth_token_path, remove_auth_token,
+    write_auth_token_atomic,
+};
+use truongchat_protocol::{DaemonEvent, PROTOCOL_VERSION, encode_hex};
 
 pub use backend::{BackendFuture, DaemonBackend};
 pub use local_backend::LocalDaemonBackend;
@@ -70,8 +74,23 @@ impl DaemonConfig {
 #[derive(Debug, Clone)]
 pub struct DaemonReadyInfo {
     pub ipc_endpoint: IpcEndpoint,
+    pub ipc_auth_token: Option<String>,
     pub loopback_ws_url: String,
     pub loopback_ws_token: String,
+}
+
+struct TokenFileGuard(PathBuf);
+
+impl Drop for TokenFileGuard {
+    fn drop(&mut self) {
+        remove_auth_token(&self.0);
+    }
+}
+
+fn generate_ipc_auth_token() -> String {
+    let mut raw = [0u8; 32];
+    rand::rng().fill_bytes(&mut raw);
+    encode_hex(&raw)
 }
 
 /// Errors returned while booting or running the daemon.
@@ -122,7 +141,14 @@ pub async fn run_daemon_with_p2p_options(
     ready_tx: Option<oneshot::Sender<DaemonReadyInfo>>,
 ) -> Result<(), DaemonError> {
     std::fs::create_dir_all(&config.data_dir)?;
+    // Bind the socket BEFORE writing ipc.token so a second daemon hitting AddrInUse never
+    // overwrites or deletes the live daemon's auth token file.
     let server = IpcServer::bind(config.ipc_endpoint.clone())?;
+    let ipc_auth_token = generate_ipc_auth_token();
+    let token_path = ipc_auth_token_path(&config.data_dir);
+    write_auth_token_atomic(&token_path, &ipc_auth_token)?;
+    let _token_guard = TokenFileGuard(token_path);
+    let server = server.with_auth_token(ipc_auth_token);
     let events = server.event_sender();
     let backend: Arc<dyn DaemonBackend> =
         Arc::new(P2pDaemonBackend::start(options, events, shutdown_tx.clone()).await?);
@@ -145,6 +171,7 @@ pub async fn run_daemon_with_backend(
 
     let ready = DaemonReadyInfo {
         ipc_endpoint: server.endpoint().clone(),
+        ipc_auth_token: server.auth_token().map(str::to_owned),
         loopback_ws_url: ws_handle.url().to_string(),
         loopback_ws_token: ws_handle.token().to_string(),
     };
@@ -342,8 +369,21 @@ mod tests {
             .expect("daemon ready info");
         assert!(ready.loopback_ws_url.starts_with("ws://127.0.0.1:"));
         assert_eq!(ready.loopback_ws_token.len(), 64);
+        let ipc_token = ready
+            .ipc_auth_token
+            .clone()
+            .expect("daemon must issue per-launch IPC auth token");
+        assert_eq!(ipc_token.len(), 64);
+        assert_eq!(
+            truongchat_ipc::read_auth_token(&ipc_auth_token_path(&dir))
+                .unwrap()
+                .as_deref(),
+            Some(ipc_token.as_str())
+        );
 
-        let client = IpcClient::connect(endpoint).await.expect("connect daemon");
+        let client = IpcClient::with_auth_token(endpoint, ipc_token)
+            .await
+            .expect("connect daemon");
         let mut events = client.subscribe_events();
         tokio::time::sleep(Duration::from_millis(25)).await;
 
@@ -420,7 +460,74 @@ mod tests {
             .expect("daemon shutdown timeout")
             .expect("daemon join")
             .expect("daemon clean exit");
+        assert!(
+            !ipc_auth_token_path(&dir).exists(),
+            "ipc.token must be removed cleanly on shutdown"
+        );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn second_daemon_bind_conflict_preserves_live_ipc_token() {
+        let dir = std::env::temp_dir().join(format!(
+            "truongchat-daemon-conflict-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let endpoint = IpcEndpoint::for_dir(&dir);
+        let config = DaemonConfig {
+            data_dir: dir.clone(),
+            ipc_endpoint: endpoint.clone(),
+        };
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let daemon_task = tokio::spawn(run_daemon_with_p2p_options(
+            config.clone(),
+            P2pBackendOptions::ephemeral(),
+            shutdown_tx,
+            shutdown_rx,
+            Some(ready_tx),
+        ));
+        let ready = tokio::time::timeout(Duration::from_secs(5), ready_rx)
+            .await
+            .expect("daemon ready timeout")
+            .expect("daemon ready");
+        let live_token = ready.ipc_auth_token.expect("live token");
+        let token_path = ipc_auth_token_path(&dir);
+
+        // Attempting to start a second daemon on the same endpoint must fail without
+        // overwriting or deleting the live daemon's ipc.token file.
+        let (tx2, rx2) = watch::channel(false);
+        let err =
+            run_daemon_with_p2p_options(config, P2pBackendOptions::ephemeral(), tx2, rx2, None)
+                .await
+                .expect_err("second daemon must fail with AddrInUse");
+        assert!(matches!(err, DaemonError::Ipc(IpcError::Io(_))));
+        assert_eq!(
+            truongchat_ipc::read_auth_token(&token_path)
+                .unwrap()
+                .as_deref(),
+            Some(live_token.as_str()),
+            "live ipc.token must remain intact after second daemon bind conflict"
+        );
+
+        let client = IpcClient::with_auth_token(endpoint, live_token)
+            .await
+            .expect("live daemon must still accept original token");
+        assert_eq!(
+            client.request(DaemonRequest::Shutdown).await.unwrap(),
+            DaemonResponse::Ack
+        );
+        client.close();
+        let _ = tokio::time::timeout(Duration::from_secs(5), daemon_task).await;
+        assert!(!token_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1272,6 +1272,8 @@ impl StateStore {
             };
             atomic_write_private(&snap_path, &disk_snap)?;
             let _ = fs::remove_file(&delta_path);
+            let _ = self.db.delete_crdt_snapshot(&key);
+            let _ = self.db.delete_crdt_deltas(&key);
             disk_snap.len() as u64
         } else {
             self.db
@@ -1305,10 +1307,14 @@ impl StateStore {
             atomic_write_private(&archive_path, &disk_archive)?;
             let _ = fs::remove_file(&snap_path);
             let _ = fs::remove_file(&delta_path);
+            // Eliminate duplicate archive storage on disk-backed stores.
+            let _ = self.db.delete_crdt_snapshot(&key);
+            let _ = self.db.delete_crdt_deltas(&key);
+        } else {
+            self.db
+                .save_crdt_snapshot(&key, SNAPSHOT_KIND_ARCHIVE, &archive, now_ms())?;
+            let _ = self.db.delete_crdt_deltas(&key);
         }
-        self.db
-            .save_crdt_snapshot(&key, SNAPSHOT_KIND_ARCHIVE, &archive, now_ms())?;
-        let _ = self.db.delete_crdt_deltas(&key);
 
         self.journal_stats.lock().remove(&key);
         self.counters.shards_frozen.fetch_add(1, Ordering::Relaxed);
@@ -1383,7 +1389,7 @@ fn encode_snapshot_bytes(raw: &[u8]) -> Result<Vec<u8>, StateCrdtError> {
     if raw.is_empty() {
         return Ok(Vec::new());
     }
-    let mut encoder = GzEncoder::new(Vec::with_capacity(raw.len() / 4), Compression::fast());
+    let mut encoder = GzEncoder::new(Vec::with_capacity(raw.len() / 4), Compression::default());
     encoder.write_all(raw)?;
     let gz = encoder.finish()?;
     if SNAP_COMPRESSED_MAGIC.len().saturating_add(gz.len()) < raw.len() {

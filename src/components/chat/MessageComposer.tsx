@@ -115,6 +115,22 @@ export const MessageComposer: React.FC = () => {
     setCaretPos(0);
   }, [activeChannelId]);
 
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const maxHeight = 140;
+    const scrollHeight = el.scrollHeight;
+    if (draft.length === 0) {
+      el.style.height = '';
+      el.style.overflowY = 'hidden';
+      return;
+    }
+    const clamped = Math.min(scrollHeight, maxHeight);
+    el.style.height = clamped > 0 ? `${clamped}px` : '';
+    el.style.overflowY = scrollHeight > maxHeight ? 'auto' : 'hidden';
+  }, [draft, activeChannelId]);
+
   const channel = activeGroupId
     ? (channelsByGroup[activeGroupId] ?? []).find((c) => c.id === activeChannelId)
     : undefined;

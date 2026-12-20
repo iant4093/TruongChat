@@ -31,6 +31,7 @@ async fn spawn_disk_daemon(
     secret_store: Arc<dyn SecretStore>,
 ) -> (
     IpcEndpoint,
+    String,
     watch::Sender<bool>,
     tokio::task::JoinHandle<Result<(), truongchat_daemon::DaemonError>>,
 ) {
@@ -51,11 +52,14 @@ async fn spawn_disk_daemon(
         shutdown_rx,
         Some(ready_tx),
     ));
-    tokio::time::timeout(Duration::from_secs(5), ready_rx)
+    let ready = tokio::time::timeout(Duration::from_secs(5), ready_rx)
         .await
         .expect("daemon ready timeout")
         .expect("daemon ready info");
-    (endpoint, shutdown_tx, task)
+    let token = ready
+        .ipc_auth_token
+        .expect("daemon must issue IPC auth token");
+    (endpoint, token, shutdown_tx, task)
 }
 
 fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -130,8 +134,9 @@ async fn daemon_zero_plaintext_disk_scan_and_restart_lock_flow() {
     let secret_sound = "SecretHorn";
 
     // ── Session 1: Populate sensitive state, enable passcode, lock app, scan every file ──
-    let (endpoint, _shutdown_tx, task1) = spawn_disk_daemon(&dir, Arc::clone(&secret_store)).await;
-    let client = IpcClient::connect(endpoint)
+    let (endpoint, token, _shutdown_tx, task1) =
+        spawn_disk_daemon(&dir, Arc::clone(&secret_store)).await;
+    let client = IpcClient::with_auth_token(endpoint, token)
         .await
         .expect("connect session 1");
     let mut events = client.subscribe_events();
@@ -302,9 +307,9 @@ async fn daemon_zero_plaintext_disk_scan_and_restart_lock_flow() {
     );
 
     // ── Test 2: Restart on SAME data_dir -> starts locked, fail-closed, rate-limited, unlocks ─
-    let (endpoint2, _shutdown_tx2, task2) =
+    let (endpoint2, token2, _shutdown_tx2, task2) =
         spawn_disk_daemon(&dir, Arc::clone(&secret_store)).await;
-    let client2 = IpcClient::connect(endpoint2)
+    let client2 = IpcClient::with_auth_token(endpoint2, token2)
         .await
         .expect("connect session 2");
     let mut events2 = client2.subscribe_events();
@@ -482,8 +487,10 @@ async fn daemon_zero_plaintext_disk_scan_and_restart_lock_flow() {
 async fn safety_number_rpc_persists_and_emits_verification_event() {
     let dir = unique_temp_dir("safety-number-e2e");
     let secret_store: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
-    let (endpoint, _shutdown_tx, task) = spawn_disk_daemon(&dir, secret_store).await;
-    let client = IpcClient::connect(endpoint).await.expect("connect");
+    let (endpoint, token, _shutdown_tx, task) = spawn_disk_daemon(&dir, secret_store).await;
+    let client = IpcClient::with_auth_token(endpoint, token)
+        .await
+        .expect("connect");
     let mut events = client.subscribe_events();
     tokio::time::sleep(Duration::from_millis(25)).await;
 
@@ -554,8 +561,10 @@ async fn safety_number_rpc_persists_and_emits_verification_event() {
 async fn https_only_link_preview_rejects_http_and_blocks_private_ips() {
     let dir = unique_temp_dir("https-preview-e2e");
     let secret_store: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
-    let (endpoint, _shutdown_tx, task) = spawn_disk_daemon(&dir, secret_store).await;
-    let client = IpcClient::connect(endpoint).await.expect("connect");
+    let (endpoint, token, _shutdown_tx, task) = spawn_disk_daemon(&dir, secret_store).await;
+    let client = IpcClient::with_auth_token(endpoint, token)
+        .await
+        .expect("connect");
 
     let http_resp = client
         .request(DaemonRequest::GenerateLinkPreview {

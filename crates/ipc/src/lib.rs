@@ -5,6 +5,8 @@ pub mod client;
 pub mod server;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use interprocess::local_socket::{GenericFilePath, Name, ToFsName};
 use thiserror::Error;
@@ -16,6 +18,15 @@ pub use server::IpcServer;
 
 /// Default per-user IPC endpoint filename (scoped to the current user directory or named pipe).
 pub const DEFAULT_IPC_SOCKET_NAME: &str = "truongchat-daemon.sock";
+
+/// Filename inside the daemon data directory holding the per-launch hex IPC auth token.
+pub const IPC_AUTH_TOKEN_FILENAME: &str = "ipc.token";
+
+const IPC_AUTH_MAGIC: &[u8; 4] = b"TCA1";
+const IPC_AUTH_OK: &[u8; 4] = b"TCOK";
+const MAX_IPC_AUTH_TOKEN_BYTES: usize = 256;
+const IPC_AUTH_TIMEOUT: Duration = Duration::from_secs(2);
+static TOKEN_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Safe upper bound for Unix domain socket path length (macOS `sun_path` is 104 bytes).
 #[cfg(unix)]
@@ -36,6 +47,8 @@ pub enum IpcError {
     Disconnected,
     #[error("IPC request timed out")]
     Timeout,
+    #[error("IPC authentication failed")]
+    Unauthorized,
     #[error("daemon returned unexpected response variant")]
     UnexpectedResponse,
     #[error("daemon error [{code}]: {message}")]
@@ -274,6 +287,199 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     let mut payload = vec![0u8; len];
     reader.read_exact(&mut payload).await?;
     decode_payload(&payload).map(Some)
+}
+
+/// Returns the canonical path of the per-launch IPC auth token file inside `data_dir`.
+pub fn ipc_auth_token_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(IPC_AUTH_TOKEN_FILENAME)
+}
+
+/// Replaces `dest` with `tmp`, handling Windows `AlreadyExists` and transient AV `PermissionDenied`
+/// errors cleanly without weakening atomicity on Unix.
+pub fn replace_file_atomic(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp, dest)
+    }
+    #[cfg(windows)]
+    {
+        let mut last_err = None;
+        for attempt in 0..5 {
+            match std::fs::rename(tmp, dest) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = std::fs::remove_file(dest);
+                    match std::fs::rename(tmp, dest) {
+                        Ok(()) => return Ok(()),
+                        Err(retry_err) => last_err = Some(retry_err),
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
+                    last_err = Some(err);
+                    std::thread::sleep(Duration::from_millis(20 * (attempt as u64 + 1)));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::other("failed to replace file atomically on Windows")
+        }))
+    }
+}
+
+/// Atomically writes `token` to `path` with owner-only `0600` permissions on Unix.
+pub fn write_auth_token_atomic(path: &Path, token: &str) -> Result<(), IpcError> {
+    use std::io::Write;
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+
+    let seq = TOKEN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(IPC_AUTH_TOKEN_FILENAME);
+    let tmp_path = path.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    file.write_all(token.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    drop(file);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+
+    if let Err(err) = replace_file_atomic(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(IpcError::Io(err));
+    }
+    Ok(())
+}
+
+/// Reads a trimmed IPC auth token from `path`, returning `Ok(None)` if missing or empty.
+pub fn read_auth_token(path: &Path) -> Result<Option<String>, IpcError> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_owned()))
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(IpcError::Io(err)),
+    }
+}
+
+/// Removes the IPC auth token file at `path` (best effort).
+pub fn remove_auth_token(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let av = a.get(i).copied().unwrap_or(0);
+        let bv = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(av ^ bv);
+    }
+    diff == 0
+}
+
+pub(crate) async fn client_auth_handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+    token: &str,
+) -> Result<(), IpcError> {
+    let token_bytes = token.as_bytes();
+    if token_bytes.is_empty() || token_bytes.len() > MAX_IPC_AUTH_TOKEN_BYTES {
+        return Err(IpcError::Unauthorized);
+    }
+    let mut frame = Vec::with_capacity(8 + token_bytes.len());
+    frame.extend_from_slice(IPC_AUTH_MAGIC);
+    frame.extend_from_slice(&(token_bytes.len() as u32).to_le_bytes());
+    frame.extend_from_slice(token_bytes);
+
+    let res = tokio::time::timeout(IPC_AUTH_TIMEOUT, async {
+        writer.write_all(&frame).await?;
+        writer.flush().await?;
+        let mut ack = [0u8; 4];
+        reader.read_exact(&mut ack).await?;
+        Ok::<[u8; 4], std::io::Error>(ack)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(ack)) if constant_time_eq(&ack, IPC_AUTH_OK) => Ok(()),
+        Ok(Ok(_)) => Err(IpcError::Unauthorized),
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+            Err(IpcError::Unauthorized)
+        }
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::BrokenPipe => Err(IpcError::Unauthorized),
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionReset => {
+            Err(IpcError::Unauthorized)
+        }
+        Ok(Err(err)) => Err(IpcError::Io(err)),
+        Err(_) => Err(IpcError::Unauthorized),
+    }
+}
+
+pub(crate) async fn server_auth_handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+    expected_token: &str,
+) -> Result<bool, IpcError> {
+    let res = tokio::time::timeout(IPC_AUTH_TIMEOUT, async {
+        let mut header = [0u8; 8];
+        if reader.read_exact(&mut header).await.is_err() {
+            return Ok::<bool, IpcError>(false);
+        }
+        if &header[0..4] != IPC_AUTH_MAGIC {
+            return Ok(false);
+        }
+        let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        if len == 0 || len > MAX_IPC_AUTH_TOKEN_BYTES {
+            return Ok(false);
+        }
+        let mut got = vec![0u8; len];
+        if reader.read_exact(&mut got).await.is_err() {
+            return Ok(false);
+        }
+        if !constant_time_eq(&got, expected_token.as_bytes()) {
+            return Ok(false);
+        }
+        writer.write_all(IPC_AUTH_OK).await?;
+        writer.flush().await?;
+        Ok(true)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(valid)) => Ok(valid),
+        Ok(Err(err)) => Err(err),
+        Err(_) => Ok(false),
+    }
 }
 
 #[cfg(test)]

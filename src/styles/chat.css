@@ -1376,6 +1376,7 @@
   flex: 1;
   min-height: 28px;
   max-height: 140px;
+  overflow-y: hidden;
   resize: none;
   border: 0;
   background: transparent;
@@ -1383,6 +1384,13 @@
   font-size: 13px;
   line-height: 1.45;
   padding: 4px 2px;
+  transition: height 100ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-composer-input {
+    transition: none;
+  }
 }
 
 .chat-composer-input:focus {
@@ -2487,6 +2495,206 @@
   gap: 8px;
   min-width: 0;
   flex: 1;
+  padding: 3px 5px;
+  margin: -3px 0 -3px -3px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.chat-user-bar-profile:hover,
+.chat-user-bar-profile.is-open {
+  background: var(--surface-hover, rgba(255, 255, 255, 0.06));
+}
+
+.chat-user-bar-wrap {
+  position: relative;
+}
+
+.chat-status-popover {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 40;
+  padding: 10px;
+  border-radius: 10px;
+  background: var(--surface-elevated, var(--n-1c, #1c1c1c));
+  border: 1px solid var(--border);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.chat-status-popover-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.chat-status-popover-identity {
+  min-width: 0;
+  flex: 1;
+}
+
+.chat-status-popover-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-status-popover-sub {
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-status-popover-divider {
+  height: 1px;
+  background: var(--border-subtle);
+}
+
+.chat-status-popover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.chat-status-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.chat-status-option:hover,
+.chat-status-option.is-active {
+  background: var(--surface-hover, rgba(255, 255, 255, 0.06));
+  color: var(--text-primary);
+}
+
+.chat-status-option-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.chat-status-option-dot.is-online {
+  background: #3ba55c;
+}
+
+.chat-status-option-dot.is-idle {
+  background: #faa61a;
+}
+
+.chat-status-option-dot.is-dnd {
+  background: #ed4245;
+}
+
+.chat-status-option-dot.is-offline {
+  background: #747f8d;
+}
+
+.chat-status-option-label {
+  flex: 1;
+}
+
+.chat-status-option-check {
+  color: var(--text-primary);
+  flex-shrink: 0;
+}
+
+.chat-status-custom-form {
+  margin: 0;
+}
+
+.chat-status-custom-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.chat-status-custom-input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  font-size: 12px;
+  padding: 0 8px;
+}
+
+.chat-status-clear-btn {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+}
+
+.chat-spoiler {
+  display: inline;
+  padding: 0 4px;
+  margin: 0 1px;
+  border: 0;
+  border-radius: 4px;
+  background: var(--n-14, #141414);
+  color: transparent;
+  font: inherit;
+  line-height: inherit;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.chat-spoiler:hover {
+  background: var(--n-22, #222222);
+}
+
+.chat-spoiler .chat-spoiler-inner {
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+
+.chat-spoiler.is-revealed {
+  background: rgba(255, 255, 255, 0.08);
+  color: inherit;
+}
+
+.chat-spoiler.is-revealed .chat-spoiler-inner {
+  opacity: 1;
+}
+
+.chat-channel-mention-badge {
+  margin-left: auto;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #c25b5b;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 17px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
 }
 
 .chat-user-bar-info {

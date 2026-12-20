@@ -64,9 +64,14 @@ async fn p2p_daemon_ipc_full_lifecycle_e2e() {
         .expect("daemon ready info");
     assert!(ready.loopback_ws_url.starts_with("ws://127.0.0.1:"));
 
-    let client = IpcClient::connect(endpoint)
-        .await
-        .expect("connect to P2P daemon over IPC");
+    let client = IpcClient::with_auth_token(
+        endpoint,
+        ready
+            .ipc_auth_token
+            .expect("daemon must issue IPC auth token"),
+    )
+    .await
+    .expect("connect to P2P daemon over IPC");
     let mut events = client.subscribe_events();
     tokio::time::sleep(Duration::from_millis(25)).await;
 

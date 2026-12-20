@@ -11,6 +11,7 @@ export type InlineToken =
   | { type: 'bold'; children: InlineToken[] }
   | { type: 'italic'; children: InlineToken[] }
   | { type: 'strike'; children: InlineToken[] }
+  | { type: 'spoiler'; children: InlineToken[] }
   | { type: 'code'; value: string }
   | { type: 'emote'; name: string }
   | { type: 'mention'; label: string }
@@ -105,6 +106,19 @@ export function parseInline(
       if (end > 2) {
         tokens.push({
           type: 'strike',
+          children: parseInline(rest.slice(2, end), depth + 1, mentionNames),
+        });
+        cursor += end + 2;
+        continue;
+      }
+    }
+
+    // Spoiler: ||...||
+    if (rest.startsWith('||')) {
+      const end = rest.indexOf('||', 2);
+      if (end > 2) {
+        tokens.push({
+          type: 'spoiler',
           children: parseInline(rest.slice(2, end), depth + 1, mentionNames),
         });
         cursor += end + 2;

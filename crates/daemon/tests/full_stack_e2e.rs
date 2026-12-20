@@ -1,0 +1,1057 @@
+//! Full 2-peer real-stack end-to-end daemon test suite.
+//!
+//! Spawns TWO real `P2pDaemonBackend` daemons (Alice & Bob) over TWO real authenticated
+//! `IpcServer` + `IpcClient` sockets talking over real `iroh 1.7` loopback QUIC:
+//! 1. Transparent at-rest encryption, profiles, group & channel creation, signed invite ticket.
+//! 2. Real `/truongchat/sync/1` join over loopback QUIC, member count (`2/10`) and channels synced.
+//! 3. Live messaging (`MessageReceived`), edit, reaction toggle, pin, and FTS5 search on both peers.
+//! 4. `TCEB`-encrypted blob upload by Alice & download/decrypt by Bob over real `iroh-blobs`.
+//! 5. Mutual Safety Number fingerprint match & persistent verification + event.
+//! 6. Voice channel join, peer volume/mute/deafen/PTT, soundboard clip, 4K60 screen share + `TCV1`
+//!    keyframe over authenticated loopback WebSocket.
+//! 7. `KickMember` epoch rotation (`epoch_id + 1`) & post-kick secret isolation.
+//! 8. Passcode Lock, lock + full `data_dir` plaintext scan (0 hits), restart locked & fail-closed
+//!    `app_locked` rejection, unlock + restored history/search, `LeaveGroup` + zero orphaned files.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot, watch};
+use truongchat_daemon::{
+    DaemonConfig, DaemonReadyInfo, P2pBackendOptions, run_daemon_with_p2p_options,
+};
+use truongchat_ipc::{IpcClient, IpcEndpoint, IpcError, ipc_auth_token_path, read_auth_token};
+use truongchat_protocol::{
+    ChannelKind, DaemonEvent, DaemonRequest, DaemonResponse, LoopbackVideoPacket,
+    ScreenShareConfig, UserProfile, UserStatus, VideoCodec, ViewerCodecCapabilities,
+};
+use truongchat_state_crdt::{MemorySecretStore, SecretStore, VaultKdfParams};
+
+struct PeerHarness {
+    data_dir: PathBuf,
+    endpoint: IpcEndpoint,
+    ready: DaemonReadyInfo,
+    client: IpcClient,
+    events: mpsc::Receiver<DaemonEvent>,
+    task: tokio::task::JoinHandle<Result<(), truongchat_daemon::DaemonError>>,
+}
+
+impl PeerHarness {
+    async fn start(data_dir: PathBuf, secret_store: Arc<dyn SecretStore>, label: &str) -> Self {
+        std::fs::create_dir_all(&data_dir).expect("create peer data dir");
+        let endpoint = IpcEndpoint::for_dir(&data_dir);
+        let config = DaemonConfig {
+            data_dir: data_dir.clone(),
+            ipc_endpoint: endpoint.clone(),
+        };
+        let options = P2pBackendOptions::disk_without_keyring(data_dir.clone())
+            .with_secret_store(secret_store)
+            .with_vault_kdf(VaultKdfParams::for_tests());
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let task = tokio::spawn(run_daemon_with_p2p_options(
+            config,
+            options,
+            shutdown_tx,
+            shutdown_rx,
+            Some(ready_tx),
+        ));
+
+        let ready = tokio::time::timeout(Duration::from_secs(10), ready_rx)
+            .await
+            .unwrap_or_else(|_| panic!("{label} daemon ready timeout"))
+            .unwrap_or_else(|_| panic!("{label} daemon exited before ready"));
+
+        let token = ready
+            .ipc_auth_token
+            .clone()
+            .expect("daemon must issue per-launch IPC auth token");
+        assert_eq!(token.len(), 64, "IPC auth token must be 32-byte hex");
+        assert_eq!(
+            read_auth_token(&ipc_auth_token_path(&data_dir))
+                .expect("read ipc.token")
+                .as_deref(),
+            Some(token.as_str()),
+            "ipc.token file must match daemon ready token"
+        );
+
+        // Verify unauthenticated / wrong-token connection is rejected on the real daemon socket!
+        let wrong_res = IpcClient::with_auth_token(endpoint.clone(), "00".repeat(32)).await;
+        assert!(
+            matches!(wrong_res, Err(IpcError::Unauthorized)),
+            "{label} daemon must reject wrong IPC auth token"
+        );
+
+        let client = IpcClient::with_auth_token(endpoint.clone(), token)
+            .await
+            .unwrap_or_else(|e| panic!("{label} authenticated IPC connect failed: {e}"));
+        let events = client.subscribe_events();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        Self {
+            data_dir,
+            endpoint,
+            ready,
+            client,
+            events,
+            task,
+        }
+    }
+
+    async fn req(&self, request: DaemonRequest) -> DaemonResponse {
+        self.client
+            .request(request)
+            .await
+            .expect("authenticated IPC RPC failed")
+    }
+
+    async fn shutdown(self) {
+        let _ = self.client.request(DaemonRequest::Shutdown).await;
+        self.client.close();
+        tokio::time::timeout(Duration::from_secs(8), self.task)
+            .await
+            .expect("daemon shutdown timeout")
+            .expect("daemon task join")
+            .expect("daemon clean exit");
+        assert!(
+            !ipc_auth_token_path(&self.data_dir).exists(),
+            "ipc.token must be removed cleanly on shutdown"
+        );
+        let _ = &self.endpoint;
+    }
+}
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "tc-fullstack-e2e-{label}-{}-{}",
+        std::process::id(),
+        uuid::Uuid::now_v7()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files_recursive(&path, out);
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+async fn recv_matching_event<F>(
+    events: &mut mpsc::Receiver<DaemonEvent>,
+    timeout: Duration,
+    label: &str,
+    mut predicate: F,
+) -> DaemonEvent
+where
+    F: FnMut(&DaemonEvent) -> bool,
+{
+    tokio::time::timeout(timeout, async {
+        while let Some(evt) = events.recv().await {
+            if predicate(&evt) {
+                return evt;
+            }
+        }
+        panic!("IPC event stream closed while waiting for {label}");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
+}
+
+async fn wait_for<F, Fut>(timeout: Duration, label: &str, mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if f().await {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("timed out waiting for condition: {label}");
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+}
+
+async fn connect_loopback_ws(ws_url: &str, token: &str) -> TcpStream {
+    let addr_str = ws_url
+        .strip_prefix("ws://")
+        .expect("loopback WS URL must use ws://");
+    let addr: SocketAddr = addr_str.parse().expect("valid loopback socket addr");
+    let mut stream = TcpStream::connect(addr)
+        .await
+        .expect("connect to loopback WS");
+    let req = format!(
+        "GET / HTTP/1.1\r\n\
+         Host: {addr_str}\r\n\
+         Origin: tauri://localhost\r\n\
+         Authorization: Bearer {token}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .expect("write WS upgrade");
+
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        let n = stream.read(&mut byte).await.expect("read WS response");
+        assert!(n > 0, "EOF during WS upgrade handshake");
+        head.push(byte[0]);
+    }
+    let head_str = String::from_utf8_lossy(&head);
+    assert!(
+        head_str.starts_with("HTTP/1.1 101"),
+        "expected 101 Switching Protocols, got: {head_str}"
+    );
+    stream
+}
+
+async fn read_server_ws_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+    let mut head = [0u8; 2];
+    stream
+        .read_exact(&mut head)
+        .await
+        .expect("read WS frame header");
+    let opcode = head[0] & 0x0f;
+    let masked = (head[1] & 0x80) != 0;
+    assert!(!masked, "server-to-client WS frames must not be masked");
+    let len = match head[1] & 0x7f {
+        126 => {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).await.expect("read 16-bit len");
+            u16::from_be_bytes(ext) as usize
+        }
+        127 => {
+            let mut ext = [0u8; 8];
+            stream.read_exact(&mut ext).await.expect("read 64-bit len");
+            u64::from_be_bytes(ext) as usize
+        }
+        n => n as usize,
+    };
+    let mut payload = vec![0u8; len];
+    stream
+        .read_exact(&mut payload)
+        .await
+        .expect("read WS payload");
+    (opcode, payload)
+}
+
+#[tokio::test]
+async fn full_two_peer_real_stack_e2e_all_eight_stages() {
+    let alice_dir = unique_temp_dir("alice");
+    let bob_dir = unique_temp_dir("bob");
+    let io_dir = unique_temp_dir("io");
+
+    let alice_store: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let bob_store: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // STAGE 1: Startup with transparent at-rest encryption, profile, group, #clips, invite
+    // ═══════════════════════════════════════════════════════════════════════════
+    let mut alice = PeerHarness::start(alice_dir.clone(), Arc::clone(&alice_store), "alice").await;
+    let mut bob = PeerHarness::start(bob_dir.clone(), Arc::clone(&bob_store), "bob").await;
+
+    for (name, peer) in [("alice", &alice), ("bob", &bob)] {
+        let DaemonResponse::LockStatus(lock) = peer.req(DaemonRequest::GetLockStatus).await else {
+            panic!("{name}: expected LockStatus");
+        };
+        assert!(
+            lock.storage_encrypted_at_rest,
+            "{name}: encryption must be enabled"
+        );
+        assert!(
+            !lock.locked,
+            "{name}: should start unlocked in transparent mode"
+        );
+        assert!(!lock.enabled, "{name}: passcode not configured initially");
+    }
+
+    let DaemonResponse::Identity(alice_id) = alice
+        .req(DaemonRequest::UpdateProfile {
+            profile: UserProfile {
+                display_name: "Alice".into(),
+                status: UserStatus::Online,
+                ..Default::default()
+            },
+        })
+        .await
+    else {
+        panic!("expected Alice Identity after UpdateProfile");
+    };
+    assert_eq!(alice_id.profile.display_name, "Alice");
+
+    let DaemonResponse::GroupCreated(group) = alice
+        .req(DaemonRequest::CreateGroup {
+            name: "E2E Squad".into(),
+            description: Some("Full 2-peer real-stack verification".into()),
+        })
+        .await
+    else {
+        panic!("expected GroupCreated");
+    };
+    assert_eq!(group.name, "E2E Squad");
+    let group_id = group.id.clone();
+
+    let DaemonResponse::Channels(initial_channels) = alice
+        .req(DaemonRequest::ListChannels {
+            group_id: group_id.clone(),
+        })
+        .await
+    else {
+        panic!("expected Channels");
+    };
+    let general_ch = initial_channels
+        .iter()
+        .find(|c| c.name == "general" && c.kind == ChannelKind::Text)
+        .expect("default #general text channel")
+        .clone();
+    let lounge_ch = initial_channels
+        .iter()
+        .find(|c| c.name == "Lounge" && c.kind == ChannelKind::Voice)
+        .expect("default Lounge voice channel")
+        .clone();
+
+    let DaemonResponse::ChannelCreated(clips_ch) = alice
+        .req(DaemonRequest::CreateChannel {
+            group_id: group_id.clone(),
+            name: "clips".into(),
+            kind: ChannelKind::Text,
+            topic: Some("Encrypted media clips".into()),
+        })
+        .await
+    else {
+        panic!("expected ChannelCreated(#clips)");
+    };
+    assert_eq!(clips_ch.name, "clips");
+
+    let DaemonResponse::InviteTicket { ticket, .. } = alice
+        .req(DaemonRequest::CreateInviteTicket {
+            group_id: group_id.clone(),
+            ttl_secs: 600,
+        })
+        .await
+    else {
+        panic!("expected InviteTicket");
+    };
+    assert!(ticket.starts_with("truongchat://invite/"));
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // STAGE 2: Bob sets profile & joins via Alice's InviteTicket over /truongchat/sync/1
+    // ═══════════════════════════════════════════════════════════════════════════
+    let DaemonResponse::Identity(bob_id) = bob
+        .req(DaemonRequest::UpdateProfile {
+            profile: UserProfile {
+                display_name: "Bob".into(),
+                status: UserStatus::Online,
+                ..Default::default()
+            },
+        })
+        .await
+    else {
+        panic!("expected Bob Identity after UpdateProfile");
+    };
+    assert_eq!(bob_id.profile.display_name, "Bob");
+
+    let DaemonResponse::GroupCreated(bob_group) =
+        bob.req(DaemonRequest::JoinGroupByTicket { ticket }).await
+    else {
+        panic!("expected Bob GroupCreated on JoinGroupByTicket");
+    };
+    assert_eq!(bob_group.id, group_id);
+    assert_eq!(bob_group.name, "E2E Squad");
+
+    // Verify Bob sees #general, #clips, Lounge, and both members (2/10).
+    let DaemonResponse::Channels(bob_channels) = bob
+        .req(DaemonRequest::ListChannels {
+            group_id: group_id.clone(),
+        })
+        .await
+    else {
+        panic!("expected Bob Channels");
+    };
+    assert!(
+        bob_channels
+            .iter()
+            .any(|c| c.id == general_ch.id && c.name == "general")
+    );
+    assert!(
+        bob_channels
+            .iter()
+            .any(|c| c.id == clips_ch.id && c.name == "clips")
+    );
+    assert!(
+        bob_channels
+            .iter()
+            .any(|c| c.id == lounge_ch.id && c.name == "Lounge")
+    );
+
+    wait_for(
+        Duration::from_secs(10),
+        "both peers see 2 members",
+        || async {
+            let alice_ok = matches!(
+                alice.req(DaemonRequest::ListMembers { group_id: group_id.clone() }).await,
+                DaemonResponse::Members(m) if m.len() == 2
+            );
+            let bob_ok = matches!(
+                bob.req(DaemonRequest::ListMembers { group_id: group_id.clone() }).await,
+                DaemonResponse::Members(m) if m.len() == 2
+            );
+            alice_ok && bob_ok
+        },
+    )
+    .await;
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // STAGE 3: Live message, edit, reaction, pin & FTS5 search on both peers
+    // ═══════════════════════════════════════════════════════════════════════════
+    let orig_text = "Hello encrypted P2P world!";
+    let edited_text = "Hello encrypted P2P world — edited live with obsidiankey!";
+
+    let DaemonResponse::MessageSent(sent_msg) = alice
+        .req(DaemonRequest::SendMessage {
+            group_id: group_id.clone(),
+            channel_id: general_ch.id.clone(),
+            content: orig_text.into(),
+            reply_to: None,
+            attachments: Vec::new(),
+            link_preview: None,
+        })
+        .await
+    else {
+        panic!("expected Alice MessageSent");
+    };
+
+    recv_matching_event(
+        &mut bob.events,
+        Duration::from_secs(10),
+        "Bob live MessageReceived",
+        |e| matches!(e, DaemonEvent::MessageReceived(m) if m.id == sent_msg.id && m.content == orig_text),
+    )
+    .await;
+
+    let DaemonResponse::MessageSent(edited_msg) = alice
+        .req(DaemonRequest::EditMessage {
+            group_id: group_id.clone(),
+            channel_id: general_ch.id.clone(),
+            message_id: sent_msg.id.clone(),
+            new_content: edited_text.into(),
+        })
+        .await
+    else {
+        panic!("expected MessageSent after EditMessage");
+    };
+    assert_eq!(edited_msg.content, edited_text);
+
+    assert_eq!(
+        bob.req(DaemonRequest::ToggleReaction {
+            group_id: group_id.clone(),
+            channel_id: general_ch.id.clone(),
+            message_id: sent_msg.id.clone(),
+            emoji: "🔥".into(),
+            emote_id: None,
+        })
+        .await,
+        DaemonResponse::Ack
+    );
+
+    assert_eq!(
+        alice
+            .req(DaemonRequest::SetPinnedMessage {
+                group_id: group_id.clone(),
+                channel_id: general_ch.id.clone(),
+                message_id: sent_msg.id.clone(),
+                pinned: true,
+            })
+            .await,
+        DaemonResponse::Ack
+    );
+
+    // Wait for edit, reaction, and pin to converge on both peers.
+    wait_for(
+        Duration::from_secs(10),
+        "message edit/reaction/pin converged",
+        || async {
+            let a_ok = match alice
+                .req(DaemonRequest::GetMessages {
+                    group_id: group_id.clone(),
+                    channel_id: general_ch.id.clone(),
+                    before_timestamp_ms: None,
+                    limit: 10,
+                })
+                .await
+            {
+                DaemonResponse::Messages { messages, .. } => messages.iter().any(|m| {
+                    m.id == sent_msg.id
+                        && m.content == edited_text
+                        && m.pinned
+                        && m.reactions
+                            .iter()
+                            .any(|r| r.emoji == "🔥" && !r.reactors.is_empty())
+                }),
+                _ => false,
+            };
+            let b_ok = match bob
+                .req(DaemonRequest::GetMessages {
+                    group_id: group_id.clone(),
+                    channel_id: general_ch.id.clone(),
+                    before_timestamp_ms: None,
+                    limit: 10,
+                })
+                .await
+            {
+                DaemonResponse::Messages { messages, .. } => messages.iter().any(|m| {
+                    m.id == sent_msg.id
+                        && m.content == edited_text
+                        && m.pinned
+                        && m.reactions
+                            .iter()
+                            .any(|r| r.emoji == "🔥" && !r.reactors.is_empty())
+                }),
+                _ => false,
+            };
+            a_ok && b_ok
+        },
+    )
+    .await;
+
+    // Both Alice and Bob find the edited message via :memory: FTS5 search!
+    for (name, peer) in [("alice", &alice), ("bob", &bob)] {
+        let DaemonResponse::SearchResults(hits) = peer
+            .req(DaemonRequest::SearchMessages {
+                group_id: group_id.clone(),
+                channel_id: Some(general_ch.id.clone()),
+                query: "obsidiankey".into(),
+                limit: 10,
+            })
+            .await
+        else {
+            panic!("{name}: expected SearchResults");
+        };
+        assert!(
+            hits.iter()
+                .any(|h| h.message.id == sent_msg.id && h.message.content == edited_text),
+            "{name}: FTS5 search must find edited message"
+        );
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // STAGE 4: TCEB-encrypted blob upload (Alice) & download/decrypt (Bob) over iroh-blobs
+    // ═══════════════════════════════════════════════════════════════════════════
+    let secret_payload = b"E2E_TOP_SECRET_ATTACHMENT_5512";
+    let upload_path = io_dir.join("secret_attachment_5512.txt");
+    let download_path = io_dir.join("bob_downloaded_5512.txt");
+    std::fs::write(&upload_path, secret_payload).expect("write secret attachment");
+
+    let DaemonResponse::BlobUploaded(att_meta) = alice
+        .req(DaemonRequest::UploadBlob {
+            file_path: upload_path.to_string_lossy().into_owned(),
+            mime_type: "text/plain".into(),
+            group_id: Some(group_id.clone()),
+        })
+        .await
+    else {
+        panic!("expected BlobUploaded");
+    };
+
+    // Share the attachment in #clips so Bob registers its group_id/blob_cache entry via CRDT sync.
+    let DaemonResponse::MessageSent(att_msg) = alice
+        .req(DaemonRequest::SendMessage {
+            group_id: group_id.clone(),
+            channel_id: clips_ch.id.clone(),
+            content: "Sharing encrypted attachment".into(),
+            reply_to: None,
+            attachments: vec![att_meta.clone()],
+            link_preview: None,
+        })
+        .await
+    else {
+        panic!("expected attachment MessageSent");
+    };
+    recv_matching_event(
+        &mut bob.events,
+        Duration::from_secs(10),
+        "Bob receives attachment message",
+        |e| matches!(e, DaemonEvent::MessageReceived(m) if m.id == att_msg.id),
+    )
+    .await;
+
+    let DaemonResponse::BlobDownloadStarted { blob_hash } = bob
+        .req(DaemonRequest::DownloadBlob {
+            blob_hash: att_meta.blob_hash.clone(),
+            destination_path: download_path.to_string_lossy().into_owned(),
+        })
+        .await
+    else {
+        panic!("expected BlobDownloadStarted");
+    };
+    assert_eq!(blob_hash, att_meta.blob_hash);
+    let downloaded_bytes = std::fs::read(&download_path).expect("read Bob downloaded attachment");
+    assert_eq!(
+        downloaded_bytes.as_slice(),
+        secret_payload.as_slice(),
+        "Bob must decrypt exact TCEB attachment bytes over real iroh-blobs"
+    );
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // STAGE 5: Safety Numbers mutual match & persistent verification + event
+    // ═══════════════════════════════════════════════════════════════════════════
+    let DaemonResponse::PeerSafetyNumber(alice_sn) = alice
+        .req(DaemonRequest::GetPeerSafetyNumber {
+            peer_id: bob_id.peer_id.clone(),
+        })
+        .await
+    else {
+        panic!("expected Alice PeerSafetyNumber");
+    };
+    let DaemonResponse::PeerSafetyNumber(bob_sn) = bob
+        .req(DaemonRequest::GetPeerSafetyNumber {
+            peer_id: alice_id.peer_id.clone(),
+        })
+        .await
+    else {
+        panic!("expected Bob PeerSafetyNumber");
+    };
+    assert_eq!(
+        alice_sn.fingerprint, bob_sn.fingerprint,
+        "mutual safety number fingerprints must match"
+    );
+    assert!(!alice_sn.verified);
+
+    let DaemonResponse::PeerSafetyNumber(alice_verified_sn) = alice
+        .req(DaemonRequest::SetPeerVerified {
+            peer_id: bob_id.peer_id.clone(),
+            verified: true,
+        })
+        .await
+    else {
+        panic!("expected PeerSafetyNumber after SetPeerVerified");
+    };
+    assert!(alice_verified_sn.verified);
+    recv_matching_event(
+        &mut alice.events,
+        Duration::from_secs(5),
+        "Alice PeerVerificationChanged",
+        |e| {
+            matches!(
+                e,
+                DaemonEvent::PeerVerificationChanged { peer_id, verified: true, .. }
+                    if *peer_id == bob_id.peer_id
+            )
+        },
+    )
+    .await;
+    let DaemonResponse::PeerSafetyNumber(alice_sn_after) = alice
+        .req(DaemonRequest::GetPeerSafetyNumber {
+            peer_id: bob_id.peer_id.clone(),
+        })
+        .await
+    else {
+        panic!("expected verified PeerSafetyNumber");
+    };
+    assert!(alice_sn_after.verified);
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // STAGE 6: Voice Lounge, Volume/Mute/Deafen/PTT, Soundboard, 4K60 Screen Share + TCV1 WS
+    // ═══════════════════════════════════════════════════════════════════════════
+    let DaemonResponse::VoiceJoined(_) = alice
+        .req(DaemonRequest::JoinVoiceChannel {
+            group_id: group_id.clone(),
+            channel_id: lounge_ch.id.clone(),
+        })
+        .await
+    else {
+        panic!("Alice failed to join Lounge");
+    };
+    let DaemonResponse::VoiceJoined(_) = bob
+        .req(DaemonRequest::JoinVoiceChannel {
+            group_id: group_id.clone(),
+            channel_id: lounge_ch.id.clone(),
+        })
+        .await
+    else {
+        panic!("Bob failed to join Lounge");
+    };
+
+    assert_eq!(
+        bob.req(DaemonRequest::SetPeerVolume {
+            peer_id: alice_id.peer_id.clone(),
+            volume: 1.5,
+        })
+        .await,
+        DaemonResponse::Ack
+    );
+    assert_eq!(
+        bob.req(DaemonRequest::SetVoiceState {
+            muted: true,
+            deafened: true,
+        })
+        .await,
+        DaemonResponse::Ack
+    );
+    assert_eq!(
+        bob.req(DaemonRequest::SetPttActive(true)).await,
+        DaemonResponse::Ack
+    );
+    assert_eq!(
+        bob.req(DaemonRequest::SetPttActive(false)).await,
+        DaemonResponse::Ack
+    );
+
+    let sound_path = io_dir.join("horn.wav");
+    std::fs::write(&sound_path, b"RIFFfakewavdata0000").expect("write sound clip");
+    let DaemonResponse::SoundboardClips(clips) = alice
+        .req(DaemonRequest::AddSoundboardClip {
+            group_id: group_id.clone(),
+            name: "E2E Horn".into(),
+            file_path: sound_path.to_string_lossy().into_owned(),
+            is_join_sound: false,
+        })
+        .await
+    else {
+        panic!("expected SoundboardClips");
+    };
+    let clip_id = clips[0].id.clone();
+    assert_eq!(
+        alice
+            .req(DaemonRequest::PlaySoundboardClip {
+                group_id: group_id.clone(),
+                clip_id: clip_id.clone(),
+            })
+            .await,
+        DaemonResponse::Ack
+    );
+    recv_matching_event(
+        &mut alice.events,
+        Duration::from_secs(5),
+        "Alice SoundboardPlayed",
+        |e| {
+            matches!(
+                e,
+                DaemonEvent::SoundboardPlayed { group_id: gid, clip_id: cid, .. }
+                    if *gid == group_id && *cid == clip_id
+            )
+        },
+    )
+    .await;
+
+    let mut ws =
+        connect_loopback_ws(&alice.ready.loopback_ws_url, &alice.ready.loopback_ws_token).await;
+    assert_eq!(
+        alice
+            .req(DaemonRequest::StartScreenShareWithConfig {
+                group_id: group_id.clone(),
+                channel_id: lounge_ch.id.clone(),
+                config: ScreenShareConfig {
+                    source_id: "display:0".into(),
+                    include_app_audio: true,
+                    target_fps: 60,
+                    max_bitrate_kbps: 20_000,
+                    preferred_codec: VideoCodec::Av1,
+                    hdr_to_sdr: true,
+                },
+            })
+            .await,
+        DaemonResponse::Ack
+    );
+    assert_eq!(
+        alice
+            .req(DaemonRequest::WatchStream {
+                group_id: group_id.clone(),
+                channel_id: lounge_ch.id.clone(),
+                streamer_peer_id: alice_id.peer_id.clone(),
+                capabilities: ViewerCodecCapabilities {
+                    supports_av1_hw: true,
+                    supports_hevc_hw: true,
+                    supports_h264_hw: true,
+                    max_width: 3840,
+                    max_height: 2160,
+                },
+            })
+            .await,
+        DaemonResponse::Ack
+    );
+
+    let (opcode, payload) =
+        tokio::time::timeout(Duration::from_secs(5), read_server_ws_frame(&mut ws))
+            .await
+            .expect("timed out waiting for TCV1 loopback WS frame");
+    assert_eq!(opcode, 0x02, "expected binary WebSocket frame");
+    let pkt =
+        LoopbackVideoPacket::decode_ws_binary(&payload).expect("decode TCV1 loopback video packet");
+    assert!(
+        pkt.is_keyframe,
+        "first streamed TCV1 frame must be a keyframe"
+    );
+
+    assert_eq!(
+        alice.req(DaemonRequest::StopScreenShare).await,
+        DaemonResponse::Ack
+    );
+    assert_eq!(
+        bob.req(DaemonRequest::LeaveVoiceChannel).await,
+        DaemonResponse::Ack
+    );
+    assert_eq!(
+        alice.req(DaemonRequest::LeaveVoiceChannel).await,
+        DaemonResponse::Ack
+    );
+    drop(ws);
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // STAGE 7: KickMember rotates epoch & blocks Bob from post-kick secret
+    // ═══════════════════════════════════════════════════════════════════════════
+    let pre_kick_epoch = group.current_epoch.0;
+    assert_eq!(
+        alice
+            .req(DaemonRequest::KickMember {
+                group_id: group_id.clone(),
+                target_peer: bob_id.peer_id.clone(),
+                reason: Some("E2E revocation test".into()),
+            })
+            .await,
+        DaemonResponse::Ack
+    );
+
+    let DaemonResponse::Groups(alice_groups_after_kick) =
+        alice.req(DaemonRequest::ListGroups).await
+    else {
+        panic!("expected Alice ListGroups");
+    };
+    let kicked_group = alice_groups_after_kick
+        .iter()
+        .find(|g| g.id == group_id)
+        .expect("Alice still in group");
+    assert!(
+        kicked_group.current_epoch.0 > pre_kick_epoch,
+        "KickMember must rotate group epoch"
+    );
+
+    let post_kick_secret = "POST_KICK_SECRET_9911";
+    let DaemonResponse::MessageSent(_) = alice
+        .req(DaemonRequest::SendMessage {
+            group_id: group_id.clone(),
+            channel_id: general_ch.id.clone(),
+            content: post_kick_secret.into(),
+            reply_to: None,
+            attachments: Vec::new(),
+            link_preview: None,
+        })
+        .await
+    else {
+        panic!("expected post-kick MessageSent");
+    };
+
+    // Give gossip/sync time to propagate any attempted traffic, then prove Bob never sees the secret.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let bob_has_secret = match bob
+        .req(DaemonRequest::SearchMessages {
+            group_id: group_id.clone(),
+            channel_id: None,
+            query: post_kick_secret.into(),
+            limit: 10,
+        })
+        .await
+    {
+        DaemonResponse::SearchResults(hits) => !hits.is_empty(),
+        _ => false,
+    };
+    assert!(
+        !bob_has_secret,
+        "kicked peer Bob must NEVER receive or decrypt post-kick secret"
+    );
+    if let DaemonResponse::Messages { messages, .. } = bob
+        .req(DaemonRequest::GetMessages {
+            group_id: group_id.clone(),
+            channel_id: general_ch.id.clone(),
+            before_timestamp_ms: None,
+            limit: 50,
+        })
+        .await
+    {
+        assert!(
+            messages
+                .iter()
+                .all(|m| !m.content.contains(post_kick_secret)),
+            "kicked peer Bob message list must not contain post-kick secret"
+        );
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // STAGE 8: Passcode Lock, 0 plaintext hits on disk, restart locked, unlock, LeaveGroup cleanup
+    // ═══════════════════════════════════════════════════════════════════════════
+    let passcode = "vault-pass-99";
+    let DaemonResponse::LockStatus(lock_enabled) = alice
+        .req(DaemonRequest::EnablePasscode {
+            passcode: passcode.into(),
+            auto_lock_minutes: 15,
+        })
+        .await
+    else {
+        panic!("expected LockStatus after EnablePasscode");
+    };
+    assert!(lock_enabled.enabled);
+
+    let DaemonResponse::LockStatus(locked_status) = alice.req(DaemonRequest::LockApp).await else {
+        panic!("expected LockStatus after LockApp");
+    };
+    assert!(locked_status.locked);
+    recv_matching_event(
+        &mut alice.events,
+        Duration::from_secs(5),
+        "Alice AppLocked",
+        |e| matches!(e, DaemonEvent::AppLocked),
+    )
+    .await;
+
+    // Scan EVERY file in Alice's data_dir asserting 0 plaintext hits!
+    let mut files = Vec::new();
+    collect_files_recursive(&alice_dir, &mut files);
+    assert!(
+        !files.is_empty(),
+        "Alice data_dir must contain vault/state files"
+    );
+    let needles = [
+        orig_text,
+        edited_text,
+        post_kick_secret,
+        "E2E_TOP_SECRET_ATTACHMENT_5512",
+        "secret_attachment_5512.txt",
+        "E2E Squad",
+        "Alice",
+        "Bob",
+        passcode,
+    ];
+    let mut leaks = Vec::new();
+    for path in &files {
+        let bytes = std::fs::read(path).expect("read file for plaintext scan");
+        for needle in needles {
+            if bytes.windows(needle.len()).any(|w| w == needle.as_bytes()) {
+                leaks.push(format!("{} leaked `{needle}`", path.display()));
+            }
+        }
+    }
+    assert!(
+        leaks.is_empty(),
+        "plaintext leak(s) found in locked data_dir:\n{}",
+        leaks.join("\n")
+    );
+
+    // Restart Alice's daemon on the SAME data_dir -> starts locked & rejects protected RPCs!
+    alice.shutdown().await;
+    let alice = PeerHarness::start(alice_dir.clone(), Arc::clone(&alice_store), "alice-2").await;
+
+    let DaemonResponse::LockStatus(restarted_lock) = alice.req(DaemonRequest::GetLockStatus).await
+    else {
+        panic!("expected LockStatus on restart");
+    };
+    assert!(restarted_lock.locked, "restarted daemon must start locked");
+
+    match alice.req(DaemonRequest::ListGroups).await {
+        DaemonResponse::Error { code, .. } => assert_eq!(code, "app_locked"),
+        other => panic!("expected app_locked for ListGroups, got {other:?}"),
+    }
+    match alice
+        .req(DaemonRequest::SearchMessages {
+            group_id: group_id.clone(),
+            channel_id: None,
+            query: "obsidiankey".into(),
+            limit: 10,
+        })
+        .await
+    {
+        DaemonResponse::Error { code, .. } => assert_eq!(code, "app_locked"),
+        other => panic!("expected app_locked for SearchMessages, got {other:?}"),
+    }
+
+    // Unlock -> verify history, search, and safety-number verification persisted!
+    let DaemonResponse::LockStatus(unlocked) = alice
+        .req(DaemonRequest::UnlockApp {
+            passcode: passcode.into(),
+        })
+        .await
+    else {
+        panic!("expected LockStatus after UnlockApp");
+    };
+    assert!(!unlocked.locked);
+
+    let DaemonResponse::SearchResults(restored_hits) = alice
+        .req(DaemonRequest::SearchMessages {
+            group_id: group_id.clone(),
+            channel_id: Some(general_ch.id.clone()),
+            query: "obsidiankey".into(),
+            limit: 10,
+        })
+        .await
+    else {
+        panic!("expected restored SearchResults");
+    };
+    assert!(
+        restored_hits.iter().any(|h| h.message.id == sent_msg.id),
+        "FTS5 search must be restored after unlock"
+    );
+    let DaemonResponse::PeerSafetyNumber(restored_sn) = alice
+        .req(DaemonRequest::GetPeerSafetyNumber {
+            peer_id: bob_id.peer_id.clone(),
+        })
+        .await
+    else {
+        panic!("expected restored PeerSafetyNumber");
+    };
+    assert!(
+        restored_sn.verified,
+        "peer verification must persist across passcode lock restart"
+    );
+
+    // LeaveGroup -> zero orphaned group shard files on disk!
+    assert_eq!(
+        alice
+            .req(DaemonRequest::LeaveGroup {
+                group_id: group_id.clone(),
+            })
+            .await,
+        DaemonResponse::Ack
+    );
+    let mut after_leave_files = Vec::new();
+    collect_files_recursive(&alice_dir, &mut after_leave_files);
+    let prefix = format!("{group_id}_");
+    let orphaned: Vec<_> = after_leave_files
+        .iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&prefix) || n.contains(group_id.as_str()))
+        })
+        .collect();
+    assert!(
+        orphaned.is_empty(),
+        "found orphaned group files after LeaveGroup: {orphaned:?}"
+    );
+
+    alice.shutdown().await;
+    bob.shutdown().await;
+    let _ = std::fs::remove_dir_all(&alice_dir);
+    let _ = std::fs::remove_dir_all(&bob_dir);
+    let _ = std::fs::remove_dir_all(&io_dir);
+}

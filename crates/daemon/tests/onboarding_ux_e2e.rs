@@ -22,6 +22,7 @@ async fn spawn_disk_daemon(
     secret_store: Arc<dyn SecretStore>,
 ) -> (
     IpcEndpoint,
+    String,
     tokio::task::JoinHandle<Result<(), truongchat_daemon::DaemonError>>,
 ) {
     let endpoint = IpcEndpoint::for_dir(dir);
@@ -48,11 +49,14 @@ async fn spawn_disk_daemon(
     let ready_res = tokio::time::timeout(Duration::from_secs(5), ready_rx)
         .await
         .expect("daemon ready timeout");
-    if ready_res.is_err() {
+    let Ok(ready) = ready_res else {
         let task_res = task.await.expect("join failed daemon task");
         panic!("daemon exited before signaling ready: {task_res:?}");
-    }
-    (endpoint, task)
+    };
+    let token = ready
+        .ipc_auth_token
+        .expect("daemon must issue IPC auth token");
+    (endpoint, token, task)
 }
 
 fn assert_no_technical_jargon(msg: &str) {
@@ -87,8 +91,8 @@ async fn fresh_install_onboarding_flow_and_persistence() {
     let secret_store: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
 
     // ── Session 1: Brand-new install with empty data dir ──────────────────────────────
-    let (endpoint, daemon_task) = spawn_disk_daemon(&dir, Arc::clone(&secret_store)).await;
-    let client = IpcClient::connect(endpoint)
+    let (endpoint, token, daemon_task) = spawn_disk_daemon(&dir, Arc::clone(&secret_store)).await;
+    let client = IpcClient::with_auth_token(endpoint, token)
         .await
         .expect("connect session 1");
 
@@ -170,8 +174,9 @@ async fn fresh_install_onboarding_flow_and_persistence() {
         .expect("clean exit session 1");
 
     // ── Session 2: Instant restart on same data dir ───────────────────────────────────
-    let (endpoint2, daemon_task2) = spawn_disk_daemon(&dir, Arc::clone(&secret_store)).await;
-    let client2 = IpcClient::connect(endpoint2)
+    let (endpoint2, token2, daemon_task2) =
+        spawn_disk_daemon(&dir, Arc::clone(&secret_store)).await;
+    let client2 = IpcClient::with_auth_token(endpoint2, token2)
         .await
         .expect("connect session 2");
 

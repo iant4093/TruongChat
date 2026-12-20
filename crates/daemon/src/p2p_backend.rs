@@ -2482,7 +2482,7 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
     }
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
+    if let Err(err) = truongchat_ipc::replace_file_atomic(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }

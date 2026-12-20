@@ -149,7 +149,14 @@ async fn phase4_voice_soundboard_screenshare_tcv1_quota_pairing_and_ssrf_e2e() {
     assert!(ready.loopback_ws_url.starts_with("ws://127.0.0.1:"));
     assert_eq!(ready.loopback_ws_token.len(), 64);
 
-    let client = IpcClient::connect(endpoint).await.expect("connect daemon");
+    let client = IpcClient::with_auth_token(
+        endpoint,
+        ready
+            .ipc_auth_token
+            .expect("daemon must issue IPC auth token"),
+    )
+    .await
+    .expect("connect daemon");
     let mut events = client.subscribe_events();
     tokio::time::sleep(Duration::from_millis(25)).await;
 

@@ -1,6 +1,7 @@
 //! Auto-reconnecting async IPC client with request correlation and push-event subscription.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -12,7 +13,9 @@ use truongchat_protocol::{
     DaemonEvent, DaemonRequest, DaemonResponse, IpcRequestFrame, IpcWireMessage,
 };
 
-use crate::{IpcEndpoint, IpcError, read_frame, write_frame};
+use crate::{
+    IpcEndpoint, IpcError, client_auth_handshake, read_auth_token, read_frame, write_frame,
+};
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const CLIENT_OUTBOUND_CAPACITY: usize = 256;
@@ -22,6 +25,8 @@ const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
 
 struct ClientInner {
     endpoint: IpcEndpoint,
+    auth_token: Mutex<Option<Arc<String>>>,
+    auth_token_path: Option<PathBuf>,
     pending: Mutex<HashMap<u64, oneshot::Sender<DaemonResponse>>>,
     next_id: AtomicU64,
     outbound: Mutex<Option<mpsc::Sender<IpcWireMessage>>>,
@@ -42,9 +47,42 @@ impl IpcClient {
     ///
     /// Once connected, a background task automatically reconnects if the daemon restarts.
     pub async fn connect(endpoint: IpcEndpoint) -> Result<Self, IpcError> {
+        Self::connect_inner(endpoint, None, None).await
+    }
+
+    /// Connects to `endpoint` and authenticates immediately with a per-launch hex bearer token.
+    ///
+    /// Returns [`IpcError::Unauthorized`] immediately if the server rejects the token.
+    pub async fn with_auth_token(
+        endpoint: IpcEndpoint,
+        token: impl Into<String>,
+    ) -> Result<Self, IpcError> {
+        Self::connect_inner(endpoint, Some(Arc::new(token.into())), None).await
+    }
+
+    /// Connects to `endpoint` using `token`, and re-reads `token_path` on subsequent reconnects
+    /// so a restarted daemon that rotates `ipc.token` is picked up automatically.
+    pub async fn with_auth_token_and_path(
+        endpoint: IpcEndpoint,
+        token: impl Into<String>,
+        token_path: PathBuf,
+    ) -> Result<Self, IpcError> {
+        Self::connect_inner(endpoint, Some(Arc::new(token.into())), Some(token_path)).await
+    }
+
+    async fn connect_inner(
+        endpoint: IpcEndpoint,
+        auth_token: Option<Arc<String>>,
+        auth_token_path: Option<PathBuf>,
+    ) -> Result<Self, IpcError> {
         let name = endpoint.to_fs_name()?;
         let stream = Stream::connect(name).await?;
-        let client = Self::create(endpoint);
+        if let Some(ref token) = auth_token {
+            let mut reader = &stream;
+            let mut writer = &stream;
+            client_auth_handshake(&mut reader, &mut writer, token.as_str()).await?;
+        }
+        let client = Self::create(endpoint, auth_token, auth_token_path);
         let inner = Arc::clone(&client.inner);
         let shutdown_rx = inner.shutdown_tx.subscribe();
         let ready = Arc::new(Notify::new());
@@ -58,7 +96,7 @@ impl IpcClient {
 
     /// Creates a client that connects and auto-reconnects in the background with bounded backoff.
     pub fn new_reconnecting(endpoint: IpcEndpoint) -> Self {
-        let client = Self::create(endpoint);
+        let client = Self::create(endpoint, None, None);
         let inner = Arc::clone(&client.inner);
         let shutdown_rx = inner.shutdown_tx.subscribe();
         tokio::spawn(async move {
@@ -67,11 +105,17 @@ impl IpcClient {
         client
     }
 
-    fn create(endpoint: IpcEndpoint) -> Self {
+    fn create(
+        endpoint: IpcEndpoint,
+        auth_token: Option<Arc<String>>,
+        auth_token_path: Option<PathBuf>,
+    ) -> Self {
         let (shutdown_tx, _) = watch::channel(false);
         Self {
             inner: Arc::new(ClientInner {
                 endpoint,
+                auth_token: Mutex::new(auth_token),
+                auth_token_path,
                 pending: Mutex::new(HashMap::new()),
                 next_id: AtomicU64::new(1),
                 outbound: Mutex::new(None),
@@ -202,8 +246,40 @@ async fn run_connection_loop(
         let stream = if let Some(s) = initial_stream.take() {
             s
         } else {
+            let active_token = if let Some(ref token_path) = inner.auth_token_path {
+                match read_auth_token(token_path) {
+                    Ok(Some(fresh)) => {
+                        let fresh = Arc::new(fresh);
+                        *inner.auth_token.lock().await = Some(Arc::clone(&fresh));
+                        Some(fresh)
+                    }
+                    Ok(None) => inner.auth_token.lock().await.clone(),
+                    Err(err) => {
+                        tracing::debug!(error = %err, "failed to refresh IPC auth token; using cached token");
+                        inner.auth_token.lock().await.clone()
+                    }
+                }
+            } else {
+                inner.auth_token.lock().await.clone()
+            };
             let connect_res = match inner.endpoint.to_fs_name() {
-                Ok(name) => Stream::connect(name).await.map_err(IpcError::Io),
+                Ok(name) => match Stream::connect(name).await {
+                    Ok(s) => {
+                        if let Some(ref token) = active_token {
+                            let mut reader = &s;
+                            let mut writer = &s;
+                            match client_auth_handshake(&mut reader, &mut writer, token.as_str())
+                                .await
+                            {
+                                Ok(()) => Ok(s),
+                                Err(err) => Err(err),
+                            }
+                        } else {
+                            Ok(s)
+                        }
+                    }
+                    Err(e) => Err(IpcError::Io(e)),
+                },
                 Err(e) => Err(e),
             };
             match connect_res {

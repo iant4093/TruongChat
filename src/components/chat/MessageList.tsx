@@ -277,6 +277,7 @@ const MessageRow: React.FC<MessageRowProps> = React.memo(
               >
                 <textarea
                   className="text-input chat-inline-edit-input"
+                  aria-label="Edit message"
                   rows={2}
                   spellCheck={true}
                   value={editDraft}

@@ -36,11 +36,13 @@ import { Avatar } from './Avatar';
 import { ChatContextMenu, type ChatContextMenuEntry } from './ChatContextMenu';
 import { ConfirmDialog } from './ConfirmDialog';
 import { SoundboardPopover } from './SoundboardPopover';
+import { UserStatusPopover } from './UserStatusPopover';
 
 export const ChannelSidebar: React.FC = () => {
   const [textCollapsed, setTextCollapsed] = useState(false);
   const [voiceCollapsed, setVoiceCollapsed] = useState(false);
   const [soundboardOpen, setSoundboardOpen] = useState(false);
+  const [statusMenuOpen, setStatusMenuOpen] = useState(false);
   const [groupMenuOpen, setGroupMenuOpen] = useState(false);
   const [channelMenu, setChannelMenu] = useState<{
     x: number;
@@ -53,6 +55,8 @@ export const ChannelSidebar: React.FC = () => {
     | { kind: 'delete-channel'; groupId: string; channelId: string; name: string }
   >(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const userBarRef = useRef<HTMLDivElement>(null);
+  const profileButtonRef = useRef<HTMLButtonElement>(null);
 
   const setPage = useAppStore((s) => s.setPage);
 
@@ -64,6 +68,7 @@ export const ChannelSidebar: React.FC = () => {
   const activeChannelId = useChatStore((s) => s.activeChannelId);
   const channelsByGroup = useChatStore((s) => s.channelsByGroup);
   const unreadByChannel = useChatStore((s) => s.unreadByChannel);
+  const mentionsByChannel = useChatStore((s) => s.mentionsByChannel);
   const mutedChannelIds = useChatStore((s) => s.mutedChannelIds);
   const membersByGroup = useChatStore((s) => s.membersByGroup);
   const voiceByGroup = useChatStore((s) => s.voiceByGroup);
@@ -145,7 +150,9 @@ export const ChannelSidebar: React.FC = () => {
           {
             label: 'Mark as Read',
             icon: <CheckCheck size={14} />,
-            disabled: (unreadByChannel[channelMenu.channel.id] ?? 0) === 0,
+            disabled:
+              (unreadByChannel[channelMenu.channel.id] ?? 0) === 0 &&
+              (mentionsByChannel[channelMenu.channel.id] ?? 0) === 0,
             onSelect: () => {
               markChannelRead(channelMenu.channel.id);
               toast.success(`Marked #${channelMenu.channel.name} as read`);
@@ -254,7 +261,11 @@ export const ChannelSidebar: React.FC = () => {
   const myStatus = identity?.profile.status ?? 'Online';
   const myStatusLabel =
     identity?.profile.status_text ||
-    (myStatus === 'DoNotDisturb' ? 'Do Not Disturb' : myStatus);
+    (myStatus === 'DoNotDisturb'
+      ? 'Do Not Disturb'
+      : myStatus === 'Offline'
+        ? 'Invisible'
+        : myStatus);
 
   return (
     <aside className="chat-channel-sidebar" aria-label="Channels">
@@ -402,10 +413,13 @@ export const ChannelSidebar: React.FC = () => {
               {textChannels.map((channel) => {
                 const active = channel.id === activeChannelId;
                 const isChannelMuted = Boolean(mutedChannelIds[channel.id]);
-                const unread = !active && !isChannelMuted && (unreadByChannel[channel.id] ?? 0) > 0;
+                const mentionCount =
+                  !active && !isChannelMuted ? (mentionsByChannel[channel.id] ?? 0) : 0;
+                const unread =
+                  !active && !isChannelMuted && (unreadByChannel[channel.id] ?? 0) > 0;
                 return (
                   <div key={channel.id} className="chat-channel-row-wrap">
-                    {unread && (
+                    {unread && mentionCount === 0 && (
                       <span
                         className="chat-channel-unread-dot"
                         aria-label="Unread messages"
@@ -413,13 +427,21 @@ export const ChannelSidebar: React.FC = () => {
                     )}
                     <button
                       type="button"
-                      className={`chat-channel-item${active ? ' is-active' : ''}${unread ? ' is-unread' : ''}${isChannelMuted ? ' is-muted' : ''}`}
+                      className={`chat-channel-item${active ? ' is-active' : ''}${unread || mentionCount > 0 ? ' is-unread' : ''}${isChannelMuted ? ' is-muted' : ''}`}
                       aria-current={active ? 'page' : undefined}
                       onClick={() => void selectChannel(channel.id)}
                       onContextMenu={(e) => openChannelMenu(e, channel)}
                     >
                       <Hash size={15} className="chat-channel-icon" />
                       <span className="chat-channel-name">{channel.name}</span>
+                      {mentionCount > 0 && (
+                        <span
+                          className="chat-channel-mention-badge"
+                          aria-label={`${mentionCount} mention${mentionCount === 1 ? '' : 's'}`}
+                        >
+                          {mentionCount > 99 ? '99+' : mentionCount}
+                        </span>
+                      )}
                       {isChannelMuted && (
                         <BellOff
                           size={12}
@@ -617,20 +639,41 @@ export const ChannelSidebar: React.FC = () => {
         )}
 
         {/* Classic Discord User Profile Bar */}
-        <div className="chat-user-bar" aria-label="User controls">
-          <div className="chat-user-bar-profile">
-            <Avatar
-              name={myName}
-              size="sm"
-              status={myStatus}
-              avatarBlob={identity?.profile.avatar_blob}
-              avatarUrl={localAvatarUrl}
+        <div className="chat-user-bar-wrap" ref={userBarRef}>
+          {statusMenuOpen && (
+            <UserStatusPopover
+              containerRef={userBarRef}
+              onClose={(restoreFocus) => {
+                setStatusMenuOpen(false);
+                if (restoreFocus) {
+                  profileButtonRef.current?.focus();
+                }
+              }}
             />
-            <div className="chat-user-bar-info">
-              <div className="chat-user-bar-name">{myName}</div>
-              <div className="chat-user-bar-status">{myStatusLabel}</div>
-            </div>
-          </div>
+          )}
+          <div className="chat-user-bar" aria-label="User controls">
+            <button
+              ref={profileButtonRef}
+              type="button"
+              className={`chat-user-bar-profile${statusMenuOpen ? ' is-open' : ''}`}
+              aria-haspopup="dialog"
+              aria-expanded={statusMenuOpen}
+              aria-label={`Set status for ${myName}`}
+              title="Set status"
+              onClick={() => setStatusMenuOpen((v) => !v)}
+            >
+              <Avatar
+                name={myName}
+                size="sm"
+                status={myStatus}
+                avatarBlob={identity?.profile.avatar_blob}
+                avatarUrl={localAvatarUrl}
+              />
+              <div className="chat-user-bar-info">
+                <div className="chat-user-bar-name">{myName}</div>
+                <div className="chat-user-bar-status">{myStatusLabel}</div>
+              </div>
+            </button>
 
           <div className="chat-user-bar-actions">
             <button
@@ -673,6 +716,7 @@ export const ChannelSidebar: React.FC = () => {
             >
               <Settings size={15} />
             </button>
+          </div>
           </div>
         </div>
       </div>

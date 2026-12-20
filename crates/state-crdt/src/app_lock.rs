@@ -716,8 +716,42 @@ pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), Stat
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
     }
-    fs::rename(&tmp_path, path)?;
+    if let Err(err) = replace_file_atomic(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(())
+}
+
+fn replace_file_atomic(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp, dest)
+    }
+    #[cfg(windows)]
+    {
+        let mut last_err = None;
+        for attempt in 0..5 {
+            match fs::rename(tmp, dest) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = fs::remove_file(dest);
+                    match fs::rename(tmp, dest) {
+                        Ok(()) => return Ok(()),
+                        Err(retry_err) => last_err = Some(retry_err),
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
+                    last_err = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(20 * (attempt as u64 + 1)));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::other("failed to replace file atomically on Windows")
+        }))
+    }
 }
 
 /// Sets owner-only (`0600`) permissions on an existing file on Unix (best-effort).

@@ -14,7 +14,7 @@ use truongchat_protocol::{
     DaemonEvent, DaemonRequest, DaemonResponse, IpcResponseFrame, IpcWireMessage,
 };
 
-use crate::{IpcEndpoint, IpcError, read_frame, write_frame};
+use crate::{IpcEndpoint, IpcError, read_frame, server_auth_handshake, write_frame};
 
 const EVENT_BROADCAST_CAPACITY: usize = 512;
 const CLIENT_OUTBOUND_CAPACITY: usize = 256;
@@ -28,6 +28,7 @@ pub struct IpcServer {
     listener: Listener,
     events: broadcast::Sender<DaemonEvent>,
     cleanup_path: Option<PathBuf>,
+    auth_token: Option<Arc<String>>,
 }
 
 impl IpcServer {
@@ -77,7 +78,20 @@ impl IpcServer {
             listener,
             events,
             cleanup_path,
+            auth_token: None,
         })
+    }
+
+    /// Requires every connecting client to present `token` in the initial auth handshake
+    /// before any [`DaemonRequest`] is dispatched or any [`DaemonEvent`] is streamed.
+    pub fn with_auth_token(mut self, token: impl Into<String>) -> Self {
+        self.auth_token = Some(Arc::new(token.into()));
+        self
+    }
+
+    /// Returns the configured IPC bearer token, if token auth is enabled.
+    pub fn auth_token(&self) -> Option<&str> {
+        self.auth_token.as_deref().map(String::as_str)
     }
 
     /// Returns the endpoint this server is bound to.
@@ -111,6 +125,7 @@ impl IpcServer {
         let events = self.events.clone();
         let listener = self.listener;
         let cleanup_path = self.cleanup_path.clone();
+        let auth_token = self.auth_token.clone();
         let client_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CLIENTS));
         let mut client_tasks: JoinSet<()> = JoinSet::new();
 
@@ -139,9 +154,11 @@ impl IpcServer {
                             let h = Arc::clone(&handler);
                             let event_rx = events.subscribe();
                             let client_shutdown = shutdown.clone();
+                            let client_auth = auth_token.clone();
                             client_tasks.spawn(async move {
                                 let _permit = permit;
-                                handle_client(stream, h, event_rx, client_shutdown).await;
+                                handle_client(stream, h, event_rx, client_shutdown, client_auth)
+                                    .await;
                             });
                         }
                         Err(err) => {
@@ -174,11 +191,27 @@ async fn handle_client<F, Fut>(
     handler: Arc<F>,
     mut event_rx: broadcast::Receiver<DaemonEvent>,
     mut shutdown: watch::Receiver<bool>,
+    auth_token: Option<Arc<String>>,
 ) where
     F: Fn(DaemonRequest) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = DaemonResponse> + Send + 'static,
 {
     let stream = Arc::new(stream);
+    if let Some(expected) = auth_token.as_deref() {
+        let mut reader = stream.as_ref();
+        let mut writer = stream.as_ref();
+        match server_auth_handshake(&mut reader, &mut writer, expected.as_str()).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!("rejected unauthenticated IPC client");
+                return;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "IPC auth handshake failed; closing connection");
+                return;
+            }
+        }
+    }
     let writer_stream = Arc::clone(&stream);
     let (out_tx, mut out_rx) = mpsc::channel::<IpcWireMessage>(CLIENT_OUTBOUND_CAPACITY);
 
@@ -424,6 +457,199 @@ mod tests {
             .expect("ipc clean shutdown timeout")
             .expect("server join")
             .expect("server ok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ipc_auth_token_rejects_missing_and_wrong_tokens_and_accepts_valid() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tc-ipc-auth-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let token_path = crate::ipc_auth_token_path(&dir);
+        let valid_token = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        crate::write_auth_token_atomic(&token_path, valid_token).expect("write token file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "ipc.token must be owner-only 0600");
+        }
+        assert_eq!(
+            crate::read_auth_token(&token_path).unwrap().as_deref(),
+            Some(valid_token)
+        );
+
+        let endpoint = IpcEndpoint::for_dir(&dir);
+        let server = IpcServer::bind(endpoint.clone())
+            .expect("bind ipc server")
+            .with_auth_token(valid_token);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let dispatched = Arc::new(AtomicUsize::new(0));
+        let dispatched_srv = Arc::clone(&dispatched);
+
+        let server_task = tokio::spawn(server.serve(
+            move |req| {
+                let dispatched = Arc::clone(&dispatched_srv);
+                async move {
+                    dispatched.fetch_add(1, Ordering::SeqCst);
+                    match req {
+                        DaemonRequest::Ping => DaemonResponse::Pong {
+                            protocol_version: 1,
+                            timestamp_ms: 42,
+                        },
+                        _ => DaemonResponse::Ack,
+                    }
+                }
+            },
+            shutdown_rx,
+        ));
+
+        // 1. Missing token: unauthenticated client must be rejected and handler NEVER invoked.
+        let unauth = IpcClient::connect(endpoint.clone())
+            .await
+            .expect("socket connect");
+        let missing_res = tokio::time::timeout(
+            Duration::from_millis(500),
+            unauth.request(DaemonRequest::Ping),
+        )
+        .await;
+        assert!(
+            !matches!(missing_res, Ok(Ok(DaemonResponse::Pong { .. }))),
+            "missing token must be rejected"
+        );
+        unauth.close();
+        assert_eq!(dispatched.load(Ordering::SeqCst), 0);
+
+        // 2. Wrong token: rejected immediately with Unauthorized.
+        let wrong_res = IpcClient::with_auth_token(endpoint.clone(), "deadbeef".repeat(8)).await;
+        assert!(matches!(wrong_res, Err(IpcError::Unauthorized)));
+        assert_eq!(dispatched.load(Ordering::SeqCst), 0);
+
+        // 3. Valid token: connects and dispatches RPC normally.
+        let client = IpcClient::with_auth_token(endpoint, valid_token)
+            .await
+            .expect("valid token must succeed");
+        let resp = client
+            .request(DaemonRequest::Ping)
+            .await
+            .expect("authenticated ping");
+        assert!(matches!(
+            resp,
+            DaemonResponse::Pong {
+                timestamp_ms: 42,
+                ..
+            }
+        ));
+        assert_eq!(dispatched.load(Ordering::SeqCst), 1);
+
+        client.close();
+        let _ = shutdown_tx.send(true);
+        let _ = server_task.await;
+        crate::remove_auth_token(&token_path);
+        assert!(!token_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ipc_client_reloads_rotated_auth_token_on_reconnect() {
+        let dir = std::env::temp_dir().join(format!(
+            "tc-ipc-rotate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let token_path = crate::ipc_auth_token_path(&dir);
+        let token_a = "11".repeat(32);
+        let token_b = "22".repeat(32);
+        crate::write_auth_token_atomic(&token_path, &token_a).expect("write token A");
+
+        let endpoint = IpcEndpoint::for_dir(&dir);
+        let server_a = IpcServer::bind(endpoint.clone())
+            .expect("bind server A")
+            .with_auth_token(token_a.clone());
+        let (tx_a, rx_a) = watch::channel(false);
+        let task_a = tokio::spawn(server_a.serve(
+            |req| async move {
+                match req {
+                    DaemonRequest::Ping => DaemonResponse::Pong {
+                        protocol_version: 1,
+                        timestamp_ms: 1,
+                    },
+                    _ => DaemonResponse::Ack,
+                }
+            },
+            rx_a,
+        ));
+
+        let client =
+            IpcClient::with_auth_token_and_path(endpoint.clone(), token_a, token_path.clone())
+                .await
+                .expect("connect with token A");
+        assert!(matches!(
+            client.request(DaemonRequest::Ping).await.unwrap(),
+            DaemonResponse::Pong {
+                timestamp_ms: 1,
+                ..
+            }
+        ));
+
+        // Simulate daemon restart rotating ipc.token to token B.
+        let _ = tx_a.send(true);
+        let _ = task_a.await;
+        crate::write_auth_token_atomic(&token_path, &token_b).expect("write token B");
+
+        let server_b = IpcServer::bind(endpoint)
+            .expect("bind server B")
+            .with_auth_token(token_b);
+        let (tx_b, rx_b) = watch::channel(false);
+        let task_b = tokio::spawn(server_b.serve(
+            |req| async move {
+                match req {
+                    DaemonRequest::Ping => DaemonResponse::Pong {
+                        protocol_version: 1,
+                        timestamp_ms: 2,
+                    },
+                    _ => DaemonResponse::Ack,
+                }
+            },
+            rx_b,
+        ));
+
+        // Wait until the client observes server A closing, then reconnects to server B
+        // using the rotated token B read from disk.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let got_server_b = loop {
+            if let Ok(DaemonResponse::Pong {
+                timestamp_ms: 2, ..
+            }) = client.request(DaemonRequest::Ping).await
+            {
+                break true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break false;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert!(
+            got_server_b,
+            "client must reconnect to server B using rotated token B"
+        );
+
+        client.close();
+        let _ = tx_b.send(true);
+        let _ = task_b.await;
+        crate::remove_auth_token(&token_path);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

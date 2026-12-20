@@ -461,3 +461,143 @@ fn store_archive_path(data_dir: &std::path::Path, shard_key: &ShardKey) -> PathB
         .join("shards")
         .join(format!("{}.archive.gz", shard_key.storage_key()))
 }
+
+#[test]
+fn storage_audit_1000_messages_disk_footprint() {
+    let tmp = TempDirGuard::new("audit1k");
+    let owner = LocalIdentity::generate(DeviceId::generate());
+    let cfg = StateStoreConfig {
+        max_cached_shards: 4,
+        compact_delta_count: 200,
+        compact_delta_bytes: 256 * 1024,
+        auto_freeze_prior_months: false,
+    };
+    let store = StateStore::open_with_config(&tmp.0, owner.peer_id(), cfg).expect("open store");
+    let (group, ch0, _) = store
+        .create_group(
+            &owner,
+            "Storage Audit".into(),
+            None,
+            UserProfile {
+                display_name: "Alice".into(),
+                ..Default::default()
+            },
+        )
+        .expect("create group");
+
+    let base_ts = 1_767_225_600_000u64; // 2026-01
+    let shard_key = ShardKey::new(group.id.clone(), ch0.id.clone(), "2026-01").unwrap();
+    for i in 0..1_000usize {
+        let msg = ChatMessage {
+            id: MessageId::generate(),
+            group_id: group.id.clone(),
+            channel_id: ch0.id.clone(),
+            author_id: owner.peer_id(),
+            timestamp_ms: base_ts + (i as u64) * 1_000,
+            content: format!(
+                "Message #{i}: Hey everyone, checking out our P2P encrypted sync speed and storage efficiency across devices!"
+            ),
+            edited_at_ms: None,
+            deleted: false,
+            reply_to: None,
+            attachments: Vec::new(),
+            link_preview: None,
+            reactions: Vec::new(),
+            pinned: false,
+        };
+        store.record_message(&msg).expect("record message");
+    }
+    store.flush_all_shards().expect("flush");
+    store
+        .maintenance_checkpoint_with_truncate(true)
+        .expect("checkpoint");
+
+    let snap_path = tmp
+        .0
+        .join("shards")
+        .join(format!("{}.snap", shard_key.storage_key()));
+    let snap_bytes = fs::metadata(&snap_path).unwrap().len();
+    let db_bytes_active = dir_sqlite_bytes(&tmp.0);
+    println!(
+        "AUDIT active_1000: snap={snap_bytes} B, sqlite={db_bytes_active} B, total={} B",
+        snap_bytes + db_bytes_active
+    );
+
+    let archive = store.archive_shard(&shard_key).expect("archive shard");
+    store
+        .maintenance_checkpoint_with_truncate(true)
+        .expect("checkpoint after archive");
+    let archive_path = store_archive_path(&tmp.0, &shard_key);
+    let archive_bytes = fs::metadata(&archive_path).unwrap().len();
+    let db_bytes_archived = dir_sqlite_bytes(&tmp.0);
+    let sqlite_snap_row = store
+        .db()
+        .load_crdt_snapshot(&shard_key.storage_key())
+        .expect("query crdt_snapshots");
+    println!(
+        "AUDIT archived_1000: archive_file={archive_bytes} B, archive_ret={} B, sqlite={db_bytes_archived} B, total={} B, sqlite_dup_present={}",
+        archive.len(),
+        archive_bytes + db_bytes_archived,
+        sqlite_snap_row.is_some()
+    );
+    assert!(
+        sqlite_snap_row.is_none(),
+        "disk-backed store must not duplicate archived shard in SQLite crdt_snapshots"
+    );
+
+    // Verify expired issued_invites are pruned by maintenance_checkpoint_with_truncate.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let expired_digest = [0x11u8; 32];
+    let live_digest = [0x22u8; 32];
+    store
+        .db()
+        .store_invite_secret_digest(
+            &group.id,
+            &expired_digest,
+            now_ms.saturating_sub(1_000),
+            now_ms.saturating_sub(5_000),
+        )
+        .expect("insert expired invite");
+    store
+        .db()
+        .store_invite_secret_digest(&group.id, &live_digest, now_ms + 60_000, now_ms)
+        .expect("insert live invite");
+    // Re-insert expired row bypassing store_invite_secret_digest's own cleanup so we test maintenance pruning directly.
+    store
+        .db()
+        .store_invite_secret_digest(&group.id, &expired_digest, now_ms.saturating_sub(1_000), 0)
+        .expect("seed expired invite");
+    store
+        .maintenance_checkpoint_with_truncate(true)
+        .expect("maintenance checkpoint");
+    assert!(
+        store
+            .db()
+            .verify_invite_secret_digest(&group.id, &live_digest, now_ms)
+            .expect("verify live invite"),
+        "live invite must survive maintenance pruning"
+    );
+    assert!(
+        !store
+            .db()
+            .verify_invite_secret_digest(&group.id, &expired_digest, 0)
+            .expect("verify expired invite gone"),
+        "expired invite must be pruned by maintenance_checkpoint_with_truncate"
+    );
+}
+
+fn dir_sqlite_bytes(dir: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".db") || name.ends_with(".db-wal") || name.ends_with(".db-shm") {
+                total += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+    }
+    total
+}

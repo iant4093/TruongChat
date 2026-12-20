@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 use truongchat_daemon::{run_daemon_with_ready, DaemonConfig};
-use truongchat_ipc::{IpcClient, IpcEndpoint};
+use truongchat_ipc::{ipc_auth_token_path, read_auth_token, IpcClient, IpcEndpoint};
 use truongchat_protocol::{
     BlobHash, BlobTransferState, DaemonEvent, DaemonRequest, DaemonResponse, DaemonStatus, PeerId,
     VoicePresenceSnapshot,
@@ -266,10 +266,14 @@ impl DaemonBridge {
             if existing.is_connected() {
                 return Ok(existing.clone());
             }
+            // Close the stale client so its background reconnect loop and event forwarder exit
+            // instead of producing duplicate events after we replace it.
+            existing.close();
+            *guard = None;
         }
 
         // 1. Try connecting to an already-running daemon first.
-        if let Ok(client) = IpcClient::connect(self.endpoint.clone()).await {
+        if let Ok(client) = self.connect_authenticated().await {
             self.spawn_event_forwarder(app.clone(), &client);
             *guard = Some(client.clone());
             return Ok(client);
@@ -290,17 +294,39 @@ impl DaemonBridge {
         }
 
         // 3. Fallback: start the daemon in-process (useful in tests or restricted environments).
-        self.start_in_process_fallback().await?;
-        let client = IpcClient::connect(self.endpoint.clone())
-            .await
-            .map_err(|err| {
-                tracing::error!(error = %err, "failed to connect to in-process daemon");
-                "TruongChat couldn't start its background service. Please restart the app."
-                    .to_owned()
-            })?;
+        let ready = self.start_in_process_fallback().await?;
+        let token_path = ipc_auth_token_path(&self.data_dir);
+        let client = match ready.ipc_auth_token {
+            Some(token) => {
+                IpcClient::with_auth_token_and_path(self.endpoint.clone(), token, token_path).await
+            }
+            None => self.connect_authenticated().await,
+        }
+        .map_err(|err| {
+            tracing::error!(error = %err, "failed to connect to in-process daemon");
+            "TruongChat couldn't start its background service. Please restart the app.".to_owned()
+        })?;
         self.spawn_event_forwarder(app.clone(), &client);
         *guard = Some(client.clone());
         Ok(client)
+    }
+
+    async fn connect_authenticated(&self) -> Result<IpcClient, truongchat_ipc::IpcError> {
+        let token_path = ipc_auth_token_path(&self.data_dir);
+        let token = read_auth_token(&token_path)?.ok_or(truongchat_ipc::IpcError::Unauthorized)?;
+        match IpcClient::with_auth_token_and_path(self.endpoint.clone(), token, token_path.clone())
+            .await
+        {
+            Ok(client) => Ok(client),
+            Err(truongchat_ipc::IpcError::Unauthorized) => {
+                // Retry once after a brief pause in case the daemon just rotated ipc.token.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let fresh =
+                    read_auth_token(&token_path)?.ok_or(truongchat_ipc::IpcError::Unauthorized)?;
+                IpcClient::with_auth_token_and_path(self.endpoint.clone(), fresh, token_path).await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn spawn_detached_daemon(&self) -> std::io::Result<std::process::Child> {
@@ -330,7 +356,7 @@ impl DaemonBridge {
         let mut delay_ms = INITIAL_RETRY_MS;
         for _ in 0..CONNECT_ATTEMPTS {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            if let Ok(client) = IpcClient::connect(self.endpoint.clone()).await {
+            if let Ok(client) = self.connect_authenticated().await {
                 return Some(client);
             }
             if let Ok(Some(status)) = child.try_wait() {
@@ -342,7 +368,9 @@ impl DaemonBridge {
         None
     }
 
-    async fn start_in_process_fallback(&self) -> Result<(), String> {
+    async fn start_in_process_fallback(
+        &self,
+    ) -> Result<truongchat_daemon::DaemonReadyInfo, String> {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel();
         let config = DaemonConfig {
@@ -365,8 +393,7 @@ impl DaemonBridge {
             .map_err(|_| {
                 "TruongChat couldn't start its background service. Please restart the app."
                     .to_string()
-            })?;
-        Ok(())
+            })
     }
 
     fn spawn_event_forwarder(self: &DaemonBridge, app: AppHandle, client: &IpcClient) {

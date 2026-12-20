@@ -1575,7 +1575,15 @@ impl StateDb {
         &self,
         truncate: bool,
     ) -> Result<(), StateCrdtError> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
         let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM issued_invites WHERE expires_at_ms <= ?1",
+            params![now_ms as i64],
+        )?;
         fts_optimize(&conn, self.storage_key.is_some())?;
         conn.execute_batch("PRAGMA optimize;")?;
         if truncate {
