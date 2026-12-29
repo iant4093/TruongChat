@@ -12,7 +12,8 @@ pub mod sync;
 
 pub use blobs::{AuthorizedBlobsHandler, BlobManager, BlobStoreConfig, BlobTransferCallback};
 pub use gossip::{
-    EphemeralCache, GroupGossipHandle, group_topic_id, process_incoming_gossip_frame,
+    EphemeralCache, GroupGossipHandle, VOICE_ROSTER_REFRESH, group_topic_id,
+    process_incoming_gossip_frame,
 };
 pub use node::{
     P2pConfig, P2pNode, endpoint_addr_to_known_peer, endpoint_id_to_peer_id,

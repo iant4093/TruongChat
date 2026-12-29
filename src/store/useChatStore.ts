@@ -1417,12 +1417,19 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       set((s) => {
         const list = s.voiceByGroup[snap.group_id] ?? [];
         const exists = list.some((v) => v.channel_id === snap.channel_id);
+        // Someone who switched channels is only in the new one.
+        const here = new Set(snap.participants.map((p) => p.peer_id));
+        const others = list.map((v) =>
+          v.channel_id === snap.channel_id
+            ? snap
+            : v.participants.some((p) => here.has(p.peer_id))
+              ? { ...v, participants: v.participants.filter((p) => !here.has(p.peer_id)) }
+              : v,
+        );
         return {
           voiceByGroup: {
             ...s.voiceByGroup,
-            [snap.group_id]: exists
-              ? list.map((v) => (v.channel_id === snap.channel_id ? snap : v))
-              : [...list, snap],
+            [snap.group_id]: exists ? others : [...others, snap],
           },
         };
       });

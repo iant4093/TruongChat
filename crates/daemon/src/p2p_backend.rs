@@ -12,7 +12,9 @@ use tokio::task::JoinHandle;
 use truongchat_media_transport::{
     IrohMediaConfig, IrohMediaTransport, MediaControlMessage, MediaTransport, ReceivedMediaEvent,
 };
-use truongchat_net_p2p::{BlobStoreConfig, NetP2pError, P2pConfig, TruongP2pService};
+use truongchat_net_p2p::{
+    BlobStoreConfig, NetP2pError, P2pConfig, TruongP2pService, VOICE_ROSTER_REFRESH,
+};
 use truongchat_protocol::{
     AppLockStatus, AudioDeviceInfo, BlobHash, BlobTransferDirection, BlobTransferProgress,
     BlobTransferState, ChannelId, ChannelKind, ConnectionHealth, DaemonEvent, DaemonRequest,
@@ -161,6 +163,22 @@ struct ActiveVoiceState {
     screen_fps: Option<u8>,
     screen_resolution: Option<String>,
     joined_at_ms: u64,
+}
+
+impl ActiveVoiceState {
+    fn roster_entry(&self, my_peer: PeerId) -> VoiceRosterEntry {
+        VoiceRosterEntry {
+            peer_id: my_peer,
+            channel_id: self.channel_id.clone(),
+            muted: self.muted,
+            deafened: self.deafened,
+            speaking: false,
+            screen_sharing: self.screen_sharing,
+            screen_fps: self.screen_fps,
+            screen_resolution: self.screen_resolution.clone(),
+            joined_at_ms: self.joined_at_ms,
+        }
+    }
 }
 
 struct PendingPairingChallenge {
@@ -449,9 +467,37 @@ impl P2pDaemonBackend {
         let fwd_runtime = Arc::clone(&self.runtime);
         let my_peer_id = identity.peer_id();
         let forwarder = tokio::spawn(async move {
+            let mut roster_refresh = tokio::time::interval(VOICE_ROSTER_REFRESH);
+            roster_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                match svc_rx.recv().await {
-                    Ok(evt) => {
+                let received = tokio::select! {
+                    received = svc_rx.recv() => received,
+                    _ = roster_refresh.tick() => {
+                        // Other peers forget a voice entry that isn't repeated, and with it stop
+                        // sending and playing this peer's audio.
+                        let local = {
+                            let rt = fwd_runtime.lock();
+                            rt.voice.as_ref().map(|v| {
+                                (v.group_id.clone(), v.roster_entry(my_peer_id.clone()))
+                            })
+                        };
+                        if let Some((group_id, entry)) = local {
+                            let _ = fwd_service.send_voice_roster(&group_id, vec![entry]).await;
+                        }
+                        continue;
+                    }
+                };
+                match received {
+                    Ok(mut evt) => {
+                        if let DaemonEvent::VoicePresenceChanged(snap) = &mut evt {
+                            let rt = fwd_runtime.lock();
+                            *snap = voice_channel_snapshot(
+                                &rt,
+                                &fwd_service,
+                                &snap.group_id,
+                                &snap.channel_id,
+                            );
+                        }
                         match &evt {
                             DaemonEvent::EpochRotated { group_id, epoch_id }
                                 if fwd_video.security_group().as_ref() == Some(group_id) =>
@@ -975,20 +1021,21 @@ impl P2pDaemonBackend {
         });
     }
 
+    /// Tells the group this peer left voice, and the UI who is still in the channel.
+    async fn announce_voice_leave(&self, service: &TruongP2pService, left: &ActiveVoiceState) {
+        let _ = service.send_voice_roster(&left.group_id, Vec::new()).await;
+        let snap = voice_channel_snapshot(
+            &self.runtime.lock(),
+            service,
+            &left.group_id,
+            &left.channel_id,
+        );
+        self.emit(DaemonEvent::VoicePresenceChanged(snap));
+    }
+
     fn local_voice_roster_entry(&self, my_peer: PeerId) -> Option<VoiceRosterEntry> {
         let rt = self.runtime.lock();
-        let v = rt.voice.as_ref()?;
-        Some(VoiceRosterEntry {
-            peer_id: my_peer,
-            channel_id: v.channel_id.clone(),
-            muted: v.muted,
-            deafened: v.deafened,
-            speaking: false,
-            screen_sharing: v.screen_sharing,
-            screen_fps: v.screen_fps,
-            screen_resolution: v.screen_resolution.clone(),
-            joined_at_ms: v.joined_at_ms,
-        })
+        rt.voice.as_ref().map(|v| v.roster_entry(my_peer))
     }
 
     fn build_local_voice_snapshot(
@@ -1001,36 +1048,12 @@ impl P2pDaemonBackend {
         if &v.group_id != group_id {
             return None;
         }
-        let my_peer = service.identity_summary().peer_id;
-        let local_entry = VoiceRosterEntry {
-            peer_id: my_peer.clone(),
-            channel_id: v.channel_id.clone(),
-            muted: v.muted,
-            deafened: v.deafened,
-            speaking: false,
-            screen_sharing: v.screen_sharing,
-            screen_fps: v.screen_fps,
-            screen_resolution: v.screen_resolution.clone(),
-            joined_at_ms: v.joined_at_ms,
-        };
-        let mut participants = vec![local_entry];
-        for remote in service.ephemeral().active_voice_roster(group_id) {
-            if remote.channel_id == v.channel_id && remote.peer_id != my_peer {
-                participants.push(remote);
-            }
-        }
-        let active_screen_sharer = participants
-            .iter()
-            .find(|p| p.screen_sharing)
-            .map(|p| p.peer_id.clone());
-        Some(VoicePresenceSnapshot {
-            group_id: v.group_id.clone(),
-            channel_id: v.channel_id.clone(),
-            participants,
-            active_screen_sharer,
-            loopback_ws_url: rt.loopback_ws_url.clone(),
-            loopback_ws_token: rt.loopback_ws_token.clone(),
-        })
+        Some(voice_channel_snapshot(
+            &rt,
+            service,
+            group_id,
+            &v.channel_id,
+        ))
     }
 
     async fn dispatch(&self, request: DaemonRequest) -> DaemonResponse {
@@ -1947,9 +1970,9 @@ impl P2pDaemonBackend {
                     .unwrap_or(1);
                 voice.start_voice_session_with_mode(epoch_id, self.live_audio);
                 sync_media_security_for_group(service, &self.video, &group_id);
-                let join_clips: Vec<SoundboardClip> = {
+                let (left, join_clips) = {
                     let mut rt = self.runtime.lock();
-                    rt.voice = Some(ActiveVoiceState {
+                    let left = rt.voice.replace(ActiveVoiceState {
                         group_id: group_id.clone(),
                         channel_id: channel_id.clone(),
                         muted: false,
@@ -1959,11 +1982,16 @@ impl P2pDaemonBackend {
                         screen_resolution: None,
                         joined_at_ms: now_ms(),
                     });
-                    rt.soundboard_clips
+                    let join_clips: Vec<SoundboardClip> = rt
+                        .soundboard_clips
                         .get(&group_id)
                         .map(|clips| clips.iter().filter(|c| c.is_join_sound).cloned().collect())
-                        .unwrap_or_default()
+                        .unwrap_or_default();
+                    (left, join_clips)
                 };
+                if let Some(left) = left.filter(|v| v.group_id != group_id) {
+                    self.announce_voice_leave(service, &left).await;
+                }
                 let my_peer = identity.peer_id();
                 let transport = self.video.media_transport();
                 for remote in service.ephemeral().active_voice_roster(&group_id) {
@@ -2012,15 +2040,7 @@ impl P2pDaemonBackend {
                 voice.stop_voice_session();
                 let prev = self.runtime.lock().voice.take();
                 if let Some(v) = prev {
-                    let _ = service.send_voice_roster(&v.group_id, Vec::new()).await;
-                    self.emit(DaemonEvent::VoicePresenceChanged(VoicePresenceSnapshot {
-                        group_id: v.group_id,
-                        channel_id: v.channel_id,
-                        participants: Vec::new(),
-                        active_screen_sharer: None,
-                        loopback_ws_url: None,
-                        loopback_ws_token: None,
-                    }));
+                    self.announce_voice_leave(service, &v).await;
                 }
                 DaemonResponse::Ack
             }
@@ -2791,6 +2811,45 @@ fn sync_media_security_for_group(
 fn zeroize_string(secret: String) {
     let mut bytes = secret.into_bytes();
     zeroize_bytes(&mut bytes);
+}
+
+/// Everyone in a voice channel: this peer when it is there, plus the peers heard over gossip
+/// (which never carries this peer's own entry back).
+fn voice_channel_snapshot(
+    rt: &RuntimeState,
+    service: &TruongP2pService,
+    group_id: &GroupId,
+    channel_id: &ChannelId,
+) -> VoicePresenceSnapshot {
+    let my_peer = service.identity_summary().peer_id;
+    let local = rt
+        .voice
+        .as_ref()
+        .filter(|v| &v.group_id == group_id && &v.channel_id == channel_id)
+        .map(|v| v.roster_entry(my_peer.clone()));
+    let joined = local.is_some();
+    let participants: Vec<VoiceRosterEntry> = local
+        .into_iter()
+        .chain(
+            service
+                .ephemeral()
+                .active_voice_roster(group_id)
+                .into_iter()
+                .filter(|e| &e.channel_id == channel_id && e.peer_id != my_peer),
+        )
+        .collect();
+    let active_screen_sharer = participants
+        .iter()
+        .find(|p| p.screen_sharing)
+        .map(|p| p.peer_id.clone());
+    VoicePresenceSnapshot {
+        group_id: group_id.clone(),
+        channel_id: channel_id.clone(),
+        participants,
+        active_screen_sharer,
+        loopback_ws_url: rt.loopback_ws_url.clone().filter(|_| joined),
+        loopback_ws_token: rt.loopback_ws_token.clone().filter(|_| joined),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

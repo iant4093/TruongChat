@@ -125,6 +125,42 @@ describe('r7 polish: empty-call invite CTA, Alt+Arrow channel nav, and shortcuts
     vi.restoreAllMocks();
   });
 
+  it('lists someone who switches voice channels only in the new one', () => {
+    const entry = (peer_id: string, channel_id: string) => ({
+      peer_id,
+      channel_id,
+      muted: false,
+      deafened: false,
+      speaking: false,
+      screen_sharing: false,
+      screen_fps: null,
+      screen_resolution: null,
+      joined_at_ms: 1,
+    });
+    const snap = (channel_id: string, peers: string[]) => ({
+      VoicePresenceChanged: {
+        group_id: GROUP_ID,
+        channel_id,
+        participants: peers.map((p) => entry(p, channel_id)),
+        active_screen_sharer: null,
+        loopback_ws_url: null,
+        loopback_ws_token: null,
+      },
+    });
+    act(() => {
+      useChatStore.setState({ voiceByGroup: {} });
+      useChatStore.getState().handleDaemonEvent(snap('ch-voice', [LOCAL_PEER, 'maya']));
+      useChatStore.getState().handleDaemonEvent(snap('ch-music', ['maya']));
+    });
+    const lists = useChatStore
+      .getState()
+      .voiceByGroup[GROUP_ID]!.map((v) => [v.channel_id, v.participants.map((p) => p.peer_id)]);
+    expect(lists).toEqual([
+      ['ch-voice', [LOCAL_PEER]],
+      ['ch-music', ['maya']],
+    ]);
+  });
+
   it('shows "You\'re the only one here" and Invite Friends button when alone in voice', () => {
     seedStore({
       activeChannelId: 'ch-voice',
