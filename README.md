@@ -4,7 +4,7 @@
 
 # TruongChat
 
-Serverless P2P voice, text, and 4K60 screen sharing for tight-knit groups
+Private voice, text and screen sharing for small groups, with no server.
 
 [![Download for macOS](https://img.shields.io/badge/Download_for_macOS-0A84FF?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/iant4093/TruongChat/releases/latest/download/TruongChat-macOS.dmg)
 [![Download for Windows](https://img.shields.io/badge/Download_for_Windows-0A84FF?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/iant4093/TruongChat/releases/latest/download/TruongChat-Windows-Setup.exe)
@@ -14,17 +14,33 @@ Serverless P2P voice, text, and 4K60 screen sharing for tight-knit groups
 
 </div>
 
-TruongChat is a desktop chat, voice, and screen-sharing app for small groups of up to 10 people with no central application server. Peers connect directly over QUIC (`iroh`), sync chat history offline-first with Loro CRDTs and SQLite FTS5, and encrypt every message, gossip frame, file blob, and media stream end-to-end.
+TruongChat is a desktop app for groups of up to 10 people. Everyone's computer connects directly to the others, so there is no central server, and messages, files and calls are encrypted end to end.
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/1-chat.webp" alt="Group chat with two members and a packing list"><p align="center"><sub><b>Chat</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/2-voice.webp" alt="Voice channel with two people connected"><p align="center"><sub><b>Voice Channels</b></sub></p></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/3-screen-share.webp" alt="Voice channel while a member shares their screen"><p align="center"><sub><b>Screen Sharing</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/4-share-picker.webp" alt="Choosing a screen or window, quality and sound"><p align="center"><sub><b>Share Picker</b></sub></p></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/5-get-started.webp" alt="Welcome screen to create or join a group"><p align="center"><sub><b>Get Started</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/6-themes.webp" alt="Appearance settings with ten color themes"><p align="center"><sub><b>Themes</b></sub></p></td>
+  </tr>
+</table>
 
 ## Features
 
-- **Serverless P2P groups (10-member cap):** direct QUIC mesh with offline-first CRDT message sync and SQLite FTS5 full-text search (`iroh`, `loro`, `rusqlite`).
-- **Defense-in-depth open-internet E2EE:** mutual TLS 1.3 transport auth plus domain-separated ChaCha20-Poly1305 AEAD and Ed25519 signatures across CRDT deltas, gossip envelopes (`TCGE`), encrypted file blobs (`TCEB`), sync RPC access control, and voice/video media.
-- **Instant revocation & forward secrecy:** kicking a member rotates the group to a fresh 256-bit epoch key wrapped exclusively for remaining active peers over X25519, immediately locking out revoked nodes.
-- **48 kHz Opus voice engine:** real-time lock-free capture/playback pipeline with AEC3 echo cancellation, RNNoise / Sonora noise suppression, studio mode, push-to-talk, and soundboard (`cpal`, `wasapi`, `opus-pure`, `sonora-aec3`, `nnnoiseless`).
-- **4K60 screen sharing:** hardware-accelerated capture and MoQ-style prioritized GoP streaming over a `k=2` relay fan-out tree with WebCodecs playback and keyframe-resync backpressure (ScreenCaptureKit/`cidre`, WGC/NVENC).
-- **Scaled storage & UI:** incremental CRDT delta journaling with gzip cold-shard archiving, LRU shard caching, virtualized message lists, and burst event coalescing.
-- **Signed auto-updates:** signed updates from GitHub Releases verified against the app's bundled public key (`latest.json`, `SHA256SUMS`).
+- **No server:** members connect directly over QUIC. Messages sync when people are back online, and the full history is searchable on your own computer.
+- **End-to-end encryption:** messages, files, voice and video are encrypted and signed. Removing a member gives the group a new key, so they can't read anything sent afterward.
+- **Voice channels:** Opus audio with echo cancellation, noise suppression, push-to-talk and a soundboard.
+- **Screen sharing:** share a screen or a window at up to 4K 60 fps, with sound.
+- **Groups:** invite links, text and voice channels, pinned messages, replies and file sharing.
+- **Signed updates:** the app checks each update against its own key before installing it.
 
 ## Install
 
