@@ -16,6 +16,7 @@ use truongchat_protocol::AppLockStatus;
 
 use crate::StateCrdtError;
 use crate::crypto::zeroize_bytes;
+use crate::db::{DB_FILENAME, SavedData, inspect_saved_data};
 use crate::identity::{
     DEFAULT_ARGON2_M_COST_KIB, DEFAULT_ARGON2_P_COST, DEFAULT_ARGON2_T_COST, SecretStore,
     derive_recovery_key,
@@ -467,6 +468,14 @@ impl AppVault {
                 self.persist()?;
             }
             return Ok(StorageKey::from_bytes(bytes));
+        }
+
+        // A new key can't open chats saved with another one, and storing it would hide the loss.
+        let db = self.path.with_file_name(DB_FILENAME);
+        if inspect_saved_data(&db, None)? == SavedData::NeedsOtherKey {
+            return Err(StateCrdtError::NotFound(
+                "the key that opens the saved chats".into(),
+            ));
         }
 
         let key = StorageKey::generate();

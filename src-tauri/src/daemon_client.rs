@@ -104,6 +104,10 @@ pub struct DaemonBridge {
     client: AsyncMutex<Option<IpcClient>>,
     activity: Mutex<ActivityState>,
     in_process_shutdown: Mutex<Option<watch::Sender<bool>>>,
+    /// Why the saved chats' keys couldn't be read, so macOS asks once per start and not on every
+    /// reconnect.
+    #[cfg(target_os = "macos")]
+    keys_unavailable: Mutex<Option<&'static str>>,
 }
 
 impl DaemonBridge {
@@ -116,6 +120,8 @@ impl DaemonBridge {
             client: AsyncMutex::new(None),
             activity: Mutex::new(ActivityState::new()),
             in_process_shutdown: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            keys_unavailable: Mutex::new(None),
         })
     }
 
@@ -279,6 +285,9 @@ impl DaemonBridge {
             return Ok(client);
         }
 
+        #[cfg(target_os = "macos")]
+        self.recover_saved_keys().await?;
+
         // 2. Spawn our own binary with `--daemon` detached and retry connecting with bounded backoff.
         match self.spawn_detached_daemon() {
             Err(err) => {
@@ -327,6 +336,44 @@ impl DaemonBridge {
         self.spawn_event_forwarder(app.clone(), &client);
         *guard = Some(client.clone());
         Ok(client)
+    }
+
+    /// Copies the keys of chats saved by 1.0.28 and older out of the Mac's keychain before the
+    /// service starts. macOS asks the user for permission, for as long as they need.
+    #[cfg(target_os = "macos")]
+    async fn recover_saved_keys(&self) -> Result<(), String> {
+        use truongchat_daemon::{
+            keychain_recovery_needed, recover_from_keychain, uses_local_secret_file,
+            KeyringSecretStore, StateCrdtError,
+        };
+        if let Some(reason) = *self.keys_unavailable.lock() {
+            return Err(reason.to_owned());
+        }
+        let data_dir = self.data_dir.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            if uses_local_secret_file() && keychain_recovery_needed(&data_dir)? {
+                recover_from_keychain(&data_dir, &KeyringSecretStore::new())?;
+                tracing::info!("copied the saved chats' keys from the keychain");
+            }
+            Ok::<(), StateCrdtError>(())
+        })
+        .await
+        .map_err(|err| err.to_string())?;
+        let Err(err) = result else {
+            return Ok(());
+        };
+        tracing::error!(error = %err, "couldn't get the saved chats' keys from the keychain");
+        let reason = match err {
+            StateCrdtError::SecretStore(_) => {
+                "TruongChat needs your permission to open the chats saved on this Mac. Quit TruongChat, open it again, then enter your Mac password and choose Allow."
+            }
+            StateCrdtError::NotFound(_) => {
+                "TruongChat can't find the key for the chats saved on this Mac, so it left them as they are."
+            }
+            _ => return Err("TruongChat couldn't read the chats saved on this Mac. Please restart the app.".into()),
+        };
+        *self.keys_unavailable.lock() = Some(reason);
+        Err(reason.to_owned())
     }
 
     async fn connect_authenticated(&self) -> Result<IpcClient, truongchat_ipc::IpcError> {

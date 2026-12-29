@@ -256,6 +256,8 @@ pub struct KeyringWithFallbackStore {
     fallback: FileSecretStore,
     timeout: Duration,
     use_fallback: Arc<AtomicBool>,
+    /// `false` on builds that must never ask the OS keychain.
+    primary_allowed: bool,
 }
 
 impl std::fmt::Debug for KeyringWithFallbackStore {
@@ -289,6 +291,7 @@ impl KeyringWithFallbackStore {
             fallback,
             timeout: DEFAULT_KEYRING_TIMEOUT,
             use_fallback: Arc::new(AtomicBool::new(skip_keyring)),
+            primary_allowed: !is_adhoc_signed_macos(),
         }
     }
 
@@ -305,6 +308,7 @@ impl KeyringWithFallbackStore {
             fallback,
             timeout,
             use_fallback: Arc::new(AtomicBool::new(pre_latched)),
+            primary_allowed: true,
         }
     }
 
@@ -339,12 +343,14 @@ impl KeyringWithFallbackStore {
 
 impl SecretStore for KeyringWithFallbackStore {
     fn get(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, StateCrdtError> {
-        if self.use_fallback.load(Ordering::Acquire) {
-            return self.fallback.get(service, account);
-        }
         if let Some(bytes) = self.fallback.get(service, account)? {
             self.use_fallback.store(true, Ordering::Release);
             return Ok(Some(bytes));
+        }
+        // One slow keychain answer can leave a single secret in the file while the others are still
+        // in the keychain, so an entry missing from the file is looked up there too.
+        if !self.primary_allowed {
+            return Ok(None);
         }
 
         let svc = service.to_owned();
@@ -404,6 +410,11 @@ impl SecretStore for KeyringWithFallbackStore {
         }
         fallback_res
     }
+}
+
+/// Whether this build keeps its keys in `local_secrets.json` and never asks the OS keychain.
+pub fn uses_local_secret_file() -> bool {
+    is_adhoc_signed_macos()
 }
 
 /// Detects whether the current macOS executable is ad-hoc signed (`Signature=adhoc`).
@@ -951,6 +962,27 @@ mod tests {
         assert_eq!(
             restarted.get(DEFAULT_KEYRING_SERVICE, "default").unwrap(),
             None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_missing_from_the_file_is_still_found_in_the_keychain() {
+        let dir = temp_dir("split");
+        let keychain = Arc::new(MemorySecretStore::new());
+        keychain.set("storage", "default", &[7u8; 32]).unwrap();
+        // An earlier slow answer put only the identity in the file.
+        FileSecretStore::new(&dir)
+            .set("identity", "default", b"id")
+            .unwrap();
+        let store = KeyringWithFallbackStore::with_primary_and_timeout(
+            keychain,
+            &dir,
+            Duration::from_millis(200),
+        );
+        assert_eq!(
+            store.get("storage", "default").unwrap(),
+            Some(vec![7u8; 32])
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

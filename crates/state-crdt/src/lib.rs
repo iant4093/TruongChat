@@ -10,6 +10,7 @@ pub mod crdt;
 pub mod crypto;
 pub mod db;
 pub mod identity;
+pub mod key_recovery;
 pub mod media_guard;
 pub mod store;
 
@@ -35,8 +36,10 @@ pub use db::{BlobCacheEntry, KnownPeerRecord, StateDb};
 pub use identity::{
     DEFAULT_KEYRING_SERVICE, FileSecretStore, KeyringSecretStore, KeyringWithFallbackStore,
     LOCAL_SECRETS_FILENAME, LocalIdentity, MemorySecretStore, SecretStore,
-    derive_x25519_secret_bytes, verify_device_record, verify_peer_signature,
+    derive_x25519_secret_bytes, uses_local_secret_file, verify_device_record,
+    verify_peer_signature,
 };
+pub use key_recovery::{keychain_recovery_needed, recover_from_keychain};
 pub use media_guard::{
     ImageDimensions, ImageFormat, MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS,
     validate_media_mime_and_bytes,
