@@ -56,6 +56,12 @@
   padding-right: 0;
 }
 
+/* The shared -24px margin reaches past .workspace-header's padding. This bar has none on
+   the right, so the margin would push half of the close button out of the window. */
+.chat-titlebar .caption-buttons {
+  margin-right: 0;
+}
+
 .chat-titlebar-left {
   display: flex;
   align-items: center;
