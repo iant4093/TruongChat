@@ -503,7 +503,8 @@ fn sqlite_fts5_search_edit_delete_and_lru_eviction() {
         .unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].message.id, m1.id);
-    assert!(hits[0].snippet.contains("<b>"));
+    // Plain text: the search panel highlights the match itself.
+    assert_eq!(hits[0].snippet, m1.content);
 
     // Edit removes old token and indexes new token.
     store

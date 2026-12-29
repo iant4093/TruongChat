@@ -723,7 +723,7 @@ impl StateDb {
             (true, Some(ch)) => {
                 let mut stmt = conn.prepare(
                     "SELECT m.id, m.group_id, m.channel_id, m.author_id, m.timestamp_ms, m.content, m.edited_at_ms, m.deleted, m.reply_to, m.attachments_json, m.link_preview_json, m.pinned,
-                            snippet(messages_fts, 0, '<b>', '</b>', '…', 16),
+                            snippet(messages_fts, 0, '', '', '…', 16),
                             bm25(messages_fts)
                      FROM mem_fts.messages_fts
                      JOIN main.messages m ON m.rowid = mem_fts.messages_fts.rowid
@@ -746,7 +746,7 @@ impl StateDb {
             (true, None) => {
                 let mut stmt = conn.prepare(
                     "SELECT m.id, m.group_id, m.channel_id, m.author_id, m.timestamp_ms, m.content, m.edited_at_ms, m.deleted, m.reply_to, m.attachments_json, m.link_preview_json, m.pinned,
-                            snippet(messages_fts, 0, '<b>', '</b>', '…', 16),
+                            snippet(messages_fts, 0, '', '', '…', 16),
                             bm25(messages_fts)
                      FROM mem_fts.messages_fts
                      JOIN main.messages m ON m.rowid = mem_fts.messages_fts.rowid
@@ -766,7 +766,7 @@ impl StateDb {
             (false, Some(ch)) => {
                 let mut stmt = conn.prepare(
                     "SELECT m.id, m.group_id, m.channel_id, m.author_id, m.timestamp_ms, m.content, m.edited_at_ms, m.deleted, m.reply_to, m.attachments_json, m.link_preview_json, m.pinned,
-                            snippet(messages_fts, 0, '<b>', '</b>', '…', 16),
+                            snippet(messages_fts, 0, '', '', '…', 16),
                             bm25(messages_fts)
                      FROM messages_fts
                      JOIN messages m ON m.rowid = messages_fts.rowid
@@ -789,7 +789,7 @@ impl StateDb {
             (false, None) => {
                 let mut stmt = conn.prepare(
                     "SELECT m.id, m.group_id, m.channel_id, m.author_id, m.timestamp_ms, m.content, m.edited_at_ms, m.deleted, m.reply_to, m.attachments_json, m.link_preview_json, m.pinned,
-                            snippet(messages_fts, 0, '<b>', '</b>', '…', 16),
+                            snippet(messages_fts, 0, '', '', '…', 16),
                             bm25(messages_fts)
                      FROM messages_fts
                      JOIN messages m ON m.rowid = messages_fts.rowid
@@ -3053,7 +3053,7 @@ mod tests {
         // Diacritics removed by unicode61 remove_diacritics 2.
         let hits = db.search_messages(&gid, Some(&cid), "cafe", 10).unwrap();
         assert_eq!(hits.len(), 1);
-        assert!(hits[0].snippet.contains("<b>"));
+        assert_eq!(hits[0].snippet, msg.content);
 
         // Edit message: old token removed, new token searchable.
         msg.content = "meeting moved to the bakery downtown".into();
