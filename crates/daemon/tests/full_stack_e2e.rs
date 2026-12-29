@@ -1191,7 +1191,7 @@ async fn live_two_peer_voice_and_remote_video_e2e() {
     .await;
 
     // 4. Bob joins Lounge -> Alice sees BOTH Alice and Bob (no roster clobbering!).
-    let DaemonResponse::VoiceJoined(_) = bob
+    let DaemonResponse::VoiceJoined(bob_view) = bob
         .req(DaemonRequest::JoinVoiceChannel {
             group_id: group_id.clone(),
             channel_id: voice_ch.id.clone(),
@@ -1200,6 +1200,7 @@ async fn live_two_peer_voice_and_remote_video_e2e() {
     else {
         panic!("expected bob VoiceJoined");
     };
+    assert_eq!(bob_view.participants.len(), 2);
     let _alice_saw_bob = recv_matching_event(
         &mut alice.events,
         Duration::from_secs(15),
@@ -1211,10 +1212,26 @@ async fn live_two_peer_voice_and_remote_video_e2e() {
                     if snap.group_id == group_id
                         && snap.channel_id == voice_ch.id
                         && snap.participants.iter().any(|p| p.peer_id == bob_id.peer_id)
+                        && snap.participants.iter().any(|p| p.peer_id == alice_id.peer_id)
             )
         },
     )
     .await;
+
+    // Both stay in the call, and audible to each other, past the voice roster's expiry.
+    tokio::time::sleep(truongchat_net_p2p::gossip::VOICE_ROSTER_TTL + Duration::from_secs(2)).await;
+    for node in [&mut alice, &mut bob] {
+        let DaemonResponse::VoicePresence(snaps) = node
+            .req(DaemonRequest::GetVoicePresence {
+                group_id: group_id.clone(),
+            })
+            .await
+        else {
+            panic!("expected VoicePresence");
+        };
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].participants.len(), 2, "{snaps:?}");
+    }
 
     // 5. Alice mutes -> Bob sees Alice muted: true in real time!
     assert_eq!(
@@ -1239,6 +1256,8 @@ async fn live_two_peer_voice_and_remote_video_e2e() {
                             .participants
                             .iter()
                             .any(|p| p.peer_id == alice_id.peer_id && p.muted)
+                        && snap.participants.iter().any(|p| p.peer_id == bob_id.peer_id)
+                        && snap.loopback_ws_url.is_some()
             )
         },
     )
@@ -1384,6 +1403,7 @@ async fn live_two_peer_voice_and_remote_video_e2e() {
                     if snap.group_id == group_id
                         && snap.channel_id == voice_ch.id
                         && !snap.participants.iter().any(|p| p.peer_id == alice_id.peer_id)
+                        && snap.participants.iter().any(|p| p.peer_id == bob_id.peer_id)
             )
         },
     )

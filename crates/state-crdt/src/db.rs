@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use parking_lot::Mutex;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use truongchat_protocol::{
     AttachmentMeta, BlobHash, ChannelId, ChannelKind, ChannelMeta, ChatMessage, CustomEmote,
     DeviceRecord, EpochId, EpochKeyBundle, GroupId, GroupSummary, LinkPreview, MemberRecord,
@@ -55,6 +55,51 @@ impl Drop for StateDb {
         let _ = run_incremental_vacuum(conn, Some(200));
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
+}
+
+/// File name of the message database inside the daemon's data folder.
+pub const DB_FILENAME: &str = "truongchat.db";
+
+/// What a key can do with the chats already saved in a database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SavedData {
+    /// Nothing there needs a key (a new or empty database, or one from before encryption).
+    NotEncrypted,
+    Opens,
+    NeedsOtherKey,
+}
+
+/// Checks `key` against the database at `path` without creating or changing anything in it.
+pub(crate) fn inspect_saved_data(
+    path: &Path,
+    key: Option<&StorageKey>,
+) -> Result<SavedData, StateCrdtError> {
+    if !path.is_file() {
+        return Ok(SavedData::NotEncrypted);
+    }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+    let has_tables = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'groups'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    // A key nobody has can only "open" a database that holds nothing encrypted.
+    let fits = |key: &StorageKey| match verify_encryption_key_against_sample(&conn, key) {
+        Ok(()) => Ok(true),
+        Err(StateCrdtError::Crypto(_)) => Ok(false),
+        Err(err) => Err(err),
+    };
+    if !has_tables || has_unencrypted_legacy_rows(&conn)? || fits(&StorageKey::generate())? {
+        return Ok(SavedData::NotEncrypted);
+    }
+    Ok(match key {
+        Some(key) if fits(key)? => SavedData::Opens,
+        _ => SavedData::NeedsOtherKey,
+    })
 }
 
 impl StateDb {

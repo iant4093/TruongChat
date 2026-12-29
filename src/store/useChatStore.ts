@@ -1417,12 +1417,19 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       set((s) => {
         const list = s.voiceByGroup[snap.group_id] ?? [];
         const exists = list.some((v) => v.channel_id === snap.channel_id);
+        // Someone who switched channels is only in the new one.
+        const here = new Set(snap.participants.map((p) => p.peer_id));
+        const others = list.map((v) =>
+          v.channel_id === snap.channel_id
+            ? snap
+            : v.participants.some((p) => here.has(p.peer_id))
+              ? { ...v, participants: v.participants.filter((p) => !here.has(p.peer_id)) }
+              : v,
+        );
         return {
           voiceByGroup: {
             ...s.voiceByGroup,
-            [snap.group_id]: exists
-              ? list.map((v) => (v.channel_id === snap.channel_id ? snap : v))
-              : [...list, snap],
+            [snap.group_id]: exists ? others : [...others, snap],
           },
         };
       });
@@ -2924,6 +2931,7 @@ async function loadInitialWorkspace(
 ): Promise<void> {
   let lockRes: Awaited<ReturnType<typeof daemonRequest>> | null = null;
   let lockFailed = false;
+  let lockError: string | null = null;
   for (let attempt = 0; attempt < retryDelaysMs.length; attempt += 1) {
     const delay = retryDelaysMs[attempt];
     if (attempt > 0 && delay > 0) {
@@ -2935,9 +2943,11 @@ async function loadInitialWorkspace(
       if (hasVariant(lockRes, 'LockStatus') || !hasVariant(lockRes, 'Error')) {
         break;
       }
-    } catch {
+    } catch (err) {
       lockRes = null;
       lockFailed = true;
+      // The desktop shell rejects with a message written for the user.
+      lockError = typeof err === 'string' && err ? err : null;
     }
   }
 
@@ -2946,7 +2956,7 @@ async function loadInitialWorkspace(
       lockStatus: DEFAULT_LOCK_STATUS,
       ready: true,
       daemonConnected: false,
-      bootstrapError: BOOTSTRAP_UNAVAILABLE_MESSAGE,
+      bootstrapError: lockError ?? BOOTSTRAP_UNAVAILABLE_MESSAGE,
     });
     return;
   }

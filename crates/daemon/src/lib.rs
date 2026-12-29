@@ -30,6 +30,11 @@ pub use local_backend::LocalDaemonBackend;
 pub use loopback_ws::{LoopbackWsHandle, LoopbackWsServer};
 pub use p2p_backend::{P2pBackendOptions, P2pDaemonBackend};
 pub use power::DaemonWakeLock;
+#[cfg(target_os = "macos")]
+pub use truongchat_state_crdt::{
+    KeyringSecretStore, StateCrdtError, keychain_recovery_needed, recover_from_keychain,
+    uses_local_secret_file,
+};
 
 /// Validates a user- or IPC-supplied `DownloadBlob` destination path, rejecting empty strings,
 /// embedded NUL bytes, path traversal (`..`), and paths lacking a file name.

@@ -66,6 +66,17 @@ describe('R13 startup & profile loading recovery', () => {
     expect(st.bootstrapError).toContain("Couldn't connect");
   });
 
+  it('bootstrap shows the reason the desktop shell gives', async () => {
+    const reason = 'TruongChat needs your permission to open the chats saved on this Mac.';
+    vi.spyOn(daemonClient, 'subscribeDaemonEvents').mockResolvedValue(() => {});
+    vi.spyOn(daemonClient, 'daemonRequest').mockRejectedValue(reason);
+    vi.spyOn(daemonClient, 'getDaemonStatus').mockRejectedValue(reason);
+
+    await useChatStore.getState().bootstrap();
+
+    expect(useChatStore.getState().bootstrapError).toBe(reason);
+  });
+
   it('WelcomeView renders a Retry banner when profile failed to load and retries on click', async () => {
     const retrySpy = vi.fn().mockResolvedValue(undefined);
     useChatStore.setState({

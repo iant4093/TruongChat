@@ -24,7 +24,7 @@ use crate::StateCrdtError;
 use crate::app_lock::{StorageKey, atomic_write_private};
 use crate::crdt::{ChannelShardDoc, GroupCrdtDoc, year_month_from_timestamp_ms};
 use crate::crypto::{EpochKey, create_epoch_key_bundle, sign_capability, unwrap_epoch_key};
-use crate::db::StateDb;
+use crate::db::{DB_FILENAME, StateDb};
 use crate::identity::LocalIdentity;
 use crate::now_ms;
 
@@ -274,11 +274,8 @@ impl StateStore {
             );
         }
         let db = match storage_key.clone() {
-            Some(key) => Arc::new(StateDb::open_encrypted(
-                &data_dir.join("truongchat.db"),
-                key,
-            )?),
-            None => Arc::new(StateDb::open(&data_dir.join("truongchat.db"))?),
+            Some(key) => Arc::new(StateDb::open_encrypted(&data_dir.join(DB_FILENAME), key)?),
+            None => Arc::new(StateDb::open(&data_dir.join(DB_FILENAME))?),
         };
         if let Some(ref key) = storage_key {
             migrate_legacy_shard_files(&shards_dir, key)?;
