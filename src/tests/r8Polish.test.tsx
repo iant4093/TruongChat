@@ -9,6 +9,8 @@ import type {
   DaemonStatus,
   GroupSummary,
   MemberRecord,
+  VoicePresenceSnapshot,
+  VoiceRosterEntry,
 } from '../types/ipc';
 import { App } from '../App';
 import { LockScreen } from '../components/chat/LockScreen';
@@ -130,6 +132,30 @@ const SAMPLE_GROUPS: GroupSummary[] = [
   },
 ];
 
+/** The Lounge with this computer in it, or with `me` null after it left. */
+function voiceRoom(me: Partial<VoiceRosterEntry> | null = {}): VoicePresenceSnapshot {
+  const entry = (peer_id: string, over: Partial<VoiceRosterEntry> = {}): VoiceRosterEntry => ({
+    peer_id,
+    channel_id: 'ch-voice',
+    muted: false,
+    deafened: false,
+    speaking: false,
+    screen_sharing: false,
+    screen_fps: null,
+    screen_resolution: null,
+    joined_at_ms: 1,
+    ...over,
+  });
+  return {
+    group_id: GROUP_ID,
+    channel_id: 'ch-voice',
+    participants: [...(me ? [entry(LOCAL_PEER, me)] : []), entry('b'.repeat(64))],
+    active_screen_sharer: me?.screen_sharing ? LOCAL_PEER : null,
+    loopback_ws_url: null,
+    loopback_ws_token: null,
+  };
+}
+
 function seedStore(overrides?: Partial<ReturnType<typeof useChatStore.getState>>) {
   useAppStore.setState({ page: 'home' });
   useChatStore.setState({
@@ -207,19 +233,12 @@ describe('r8 deep UX, tray lock security & edge-case polish', () => {
           return 'Ack';
         });
       const statusSpy = vi.spyOn(daemonClient, 'getDaemonStatus').mockResolvedValue(ONLINE_STATUS);
-      vi.spyOn(daemonClient, 'getMockVoiceState').mockReturnValue({
-        groupId: GROUP_ID,
-        channelId: 'ch-voice',
-        muted: false,
-        deafened: false,
-        sharing: true,
-      });
       vi.spyOn(daemonClient, 'subscribeDaemonEvents').mockResolvedValue(() => {});
 
       render(<TrayApp />);
 
       await waitFor(() => {
-        expect(screen.getByText('TruongChat is locked — open to unlock')).toBeTruthy();
+        expect(screen.getByText('Open TruongChat to unlock')).toBeTruthy();
       });
 
       expect(screen.getAllByText('Locked').length).toBeGreaterThanOrEqual(1);
@@ -255,17 +274,13 @@ describe('r8 deep UX, tray lock security & edge-case polish', () => {
           if (typeof req === 'object' && 'ListChannels' in req) {
             return { Channels: CHANNELS };
           }
+          if (typeof req === 'object' && 'GetVoicePresence' in req) {
+            return { VoicePresence: [voiceRoom({ muted: true })] };
+          }
           return 'Ack';
         },
       );
       vi.spyOn(daemonClient, 'getDaemonStatus').mockResolvedValue(ONLINE_STATUS);
-      vi.spyOn(daemonClient, 'getMockVoiceState').mockReturnValue({
-        groupId: GROUP_ID,
-        channelId: 'ch-voice',
-        muted: true,
-        deafened: false,
-        sharing: false,
-      });
       vi.spyOn(daemonClient, 'subscribeDaemonEvents').mockImplementation(async (cb) => {
         eventHandler = cb;
         return () => {
@@ -288,7 +303,7 @@ describe('r8 deep UX, tray lock security & edge-case polish', () => {
       });
 
       await waitFor(() => {
-        expect(screen.getByText('TruongChat is locked — open to unlock')).toBeTruthy();
+        expect(screen.getByText('Open TruongChat to unlock')).toBeTruthy();
       });
       expect(screen.queryByText('Unread')).toBeNull();
       expect(screen.queryByText('7')).toBeNull();
@@ -336,7 +351,6 @@ describe('r8 deep UX, tray lock security & edge-case polish', () => {
         },
       );
       vi.spyOn(daemonClient, 'getDaemonStatus').mockResolvedValue(ONLINE_STATUS);
-      vi.spyOn(daemonClient, 'getMockVoiceState').mockReturnValue(null);
       vi.spyOn(daemonClient, 'subscribeDaemonEvents').mockImplementation(async (cb) => {
         eventHandler = cb;
         return () => {
@@ -357,7 +371,7 @@ describe('r8 deep UX, tray lock security & edge-case polish', () => {
         resolveGroups({ Groups: SAMPLE_GROUPS });
       });
 
-      expect(screen.getByText('TruongChat is locked — open to unlock')).toBeTruthy();
+      expect(screen.getByText('Open TruongChat to unlock')).toBeTruthy();
       expect(screen.queryByText('7')).toBeNull();
       expect(screen.queryByText('Unread')).toBeNull();
     });
@@ -371,13 +385,6 @@ describe('r8 deep UX, tray lock security & edge-case polish', () => {
           return 'Ack';
         });
       const statusSpy = vi.spyOn(daemonClient, 'getDaemonStatus').mockResolvedValue(ONLINE_STATUS);
-      vi.spyOn(daemonClient, 'getMockVoiceState').mockReturnValue({
-        groupId: GROUP_ID,
-        channelId: 'ch-voice',
-        muted: false,
-        deafened: false,
-        sharing: true,
-      });
       vi.spyOn(daemonClient, 'subscribeDaemonEvents').mockResolvedValue(() => {});
 
       render(<TrayApp />);
@@ -392,6 +399,61 @@ describe('r8 deep UX, tray lock security & edge-case polish', () => {
       expect(screen.queryByRole('button', { name: /Mute|Unmute/i })).toBeNull();
       expect(reqSpy).not.toHaveBeenCalledWith('ListGroups');
       expect(statusSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('one call shared by the main window and the mini view', () => {
+    it('mini view shows the call it was opened during and follows every change', async () => {
+      let emit: ((ev: DaemonEvent) => void) | null = null;
+      vi.spyOn(daemonClient, 'daemonRequest').mockImplementation(
+        async (req: DaemonRequest): Promise<DaemonResponse> => {
+          if (req === 'GetLockStatus') return { LockStatus: DEFAULT_LOCK_STATUS };
+          if (req === 'ListGroups') return { Groups: SAMPLE_GROUPS };
+          if (typeof req === 'object' && 'ListChannels' in req) return { Channels: CHANNELS };
+          if (typeof req === 'object' && 'GetVoicePresence' in req)
+            return { VoicePresence: [voiceRoom()] };
+          return 'Ack';
+        },
+      );
+      vi.spyOn(daemonClient, 'getDaemonStatus').mockResolvedValue(ONLINE_STATUS);
+      vi.spyOn(daemonClient, 'subscribeDaemonEvents').mockImplementation(async (cb) => {
+        emit = cb;
+        return () => {};
+      });
+      const button = (name: string) => screen.getByRole('button', { name }) as HTMLButtonElement;
+
+      render(<TrayApp />);
+      await waitFor(() => expect(screen.getByText('Lounge')).toBeTruthy());
+      expect(screen.getByText('In a call')).toBeTruthy();
+      for (const name of ['Mute', 'Deafen', 'Share Screen', 'Leave Call'])
+        expect(button(name).disabled).toBe(false);
+
+      act(() =>
+        emit?.({
+          VoicePresenceChanged: voiceRoom({ muted: true, deafened: true, screen_sharing: true }),
+        }),
+      );
+      for (const name of ['Unmute', 'Undeafen', 'Stop Sharing']) expect(button(name)).toBeTruthy();
+
+      act(() => emit?.({ VoicePresenceChanged: voiceRoom(null) }));
+      expect(screen.getByText('Not in a call')).toBeTruthy();
+      for (const name of ['Mute', 'Deafen', 'Share Screen', 'Leave Call'])
+        expect(button(name).disabled).toBe(true);
+    });
+
+    it('main window follows mute, sharing and leaving done from the mini view', () => {
+      const store = useChatStore.getState;
+      store().handleDaemonEvent({ VoicePresenceChanged: voiceRoom({ muted: true }) });
+      expect(store().joinedVoiceChannelId).toBe('ch-voice');
+      expect(store().muted).toBe(true);
+
+      store().handleDaemonEvent({ VoicePresenceChanged: voiceRoom({ screen_sharing: true }) });
+      expect(store().muted).toBe(false);
+      expect(store().screenSharing).toBe(true);
+
+      store().handleDaemonEvent({ VoicePresenceChanged: voiceRoom(null) });
+      expect(store().joinedVoiceChannelId).toBeNull();
+      expect(store().screenSharing).toBe(false);
     });
   });
 

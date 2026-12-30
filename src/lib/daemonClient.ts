@@ -1023,7 +1023,3 @@ export function hasVariant<
 >(value: T | null | undefined, key: K): value is Extract<T, Record<K, unknown>> {
   return value != null && typeof value === 'object' && key in value;
 }
-
-export function getMockVoiceState() {
-  return mockDaemon.joinedVoice ? { ...mockDaemon.joinedVoice } : null;
-}
