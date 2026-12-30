@@ -18,7 +18,7 @@ for (const set of readdirSync(root).sort()) { // e.g. TruongChat-before
   const dir = join(root, set);
   const server = createServer((q, r) => { const f = join(dir, new URL(q.url, 'http://x').pathname); if (!existsSync(f) || f.endsWith('/')) { r.writeHead(404); return r.end(); } r.writeHead(200, { 'Content-Type': types[extname(f)] ?? 'application/octet-stream' }); r.end(readFileSync(f)); });
   await new Promise((d) => server.listen(0, '127.0.0.1', d));
-  const height = heights[app]?.[when] ?? heights[app]?.after ?? 440;
+  const height = heights[app]?.before ?? 440;
   for (const name of Object.keys(window.__SC[app] ?? {})) {
     const ctx = await browser.newContext({ viewport: { width: 360, height }, deviceScaleFactor: 2 });
     const page = await ctx.newPage(); const errs = [];
