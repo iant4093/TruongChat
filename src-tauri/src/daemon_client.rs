@@ -200,14 +200,15 @@ impl DaemonBridge {
                 }
             }
             "toggle_deafen" => {
-                let (in_voice, _muted, deafened) = self.activity.lock().local_voice_flags();
+                let (in_voice, muted, deafened) = self.activity.lock().local_voice_flags();
                 if in_voice {
                     let next_deafened = !deafened;
                     Some(
                         self.request(
                             app,
                             DaemonRequest::SetVoiceState {
-                                muted: next_deafened,
+                                // Like the main window: the microphone stays off until unmuted.
+                                muted: next_deafened || muted,
                                 deafened: next_deafened,
                             },
                         )
@@ -244,13 +245,31 @@ impl DaemonBridge {
                 return Err("That quick action isn't available right now.".into());
             }
         };
-        if let Some(DaemonResponse::Error { code, .. }) = req_res {
-            if code == "app_locked" {
-                tracing::debug!(action = %action, "ignoring tray quick action while app is locked");
-                return self.get_status(app).await;
+        if let Some(DaemonResponse::Error { code, message }) = req_res {
+            if code != "app_locked" {
+                return Err(message);
             }
+            tracing::debug!(action = %action, "ignoring tray quick action while app is locked");
         }
         self.get_status(app).await
+    }
+
+    /// Ends the current call before the app quits, with its microphone and screen sharing. The
+    /// service stays running for messages.
+    pub async fn leave_call(&self) {
+        if !self.activity.lock().local_voice_flags().0 {
+            return;
+        }
+        let client = self.client.lock().await.clone();
+        if let Some(client) = client {
+            let leave = client.request(DaemonRequest::LeaveVoiceChannel);
+            if tokio::time::timeout(Duration::from_secs(2), leave)
+                .await
+                .is_err()
+            {
+                tracing::warn!("the call didn't end in time; the service ends it on its own");
+            }
+        }
     }
 
     /// Closes the local IPC client and releases any active sleep guard.
@@ -494,6 +513,18 @@ impl DaemonBridge {
             DaemonResponse::VoiceJoined(snap) => {
                 activity.voice = Some(snap.clone());
                 activity.refresh_sleep_guard();
+            }
+            // A call the daemon was already in when this app started.
+            DaemonResponse::VoicePresence(rooms) => {
+                let own = activity.local_peer_id.as_ref().and_then(|me| {
+                    rooms
+                        .iter()
+                        .find(|room| room.participants.iter().any(|p| &p.peer_id == me))
+                });
+                if let Some(room) = own {
+                    activity.voice = Some(room.clone());
+                    activity.refresh_sleep_guard();
+                }
             }
             _ => {}
         }

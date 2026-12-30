@@ -88,16 +88,24 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     // Quit asks first while the app is busy or installing its own update.
     app.manage(Arc::new(
-        quit::QuitGuard::new(|app| app.exit(0))
-            .busy_when(|app| async move {
-                app.try_state::<commands::AppState>()
-                    .and_then(|state| state.busy_reason())
-            })
-            .busy_when(|app| async move {
-                app.try_state::<commands::AppState>()
-                    .is_some_and(|state| state.self_updating())
-                    .then(|| format!("{APP_NAME} is installing its update"))
-            }),
+        quit::QuitGuard::new(|app| {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Some(bridge) = app.try_state::<Arc<daemon_client::DaemonBridge>>() {
+                    bridge.leave_call().await;
+                }
+                app.exit(0);
+            });
+        })
+        .busy_when(|app| async move {
+            app.try_state::<commands::AppState>()
+                .and_then(|state| state.busy_reason())
+        })
+        .busy_when(|app| async move {
+            app.try_state::<commands::AppState>()
+                .is_some_and(|state| state.self_updating())
+                .then(|| format!("{APP_NAME} is installing its update"))
+        }),
     ));
     #[cfg(target_os = "macos")]
     quit::install_mac_menu(app.handle())?;

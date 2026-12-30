@@ -1426,7 +1426,11 @@ export const useChatStore = create<ChatStore>((set, get) => ({
               ? { ...v, participants: v.participants.filter((p) => !here.has(p.peer_id)) }
               : v,
         );
+        const own =
+          ownCall(s, [snap]) ??
+          (s.identity && s.joinedVoiceChannelId === snap.channel_id ? leftVoice(s) : {});
         return {
+          ...own,
           voiceByGroup: {
             ...s.voiceByGroup,
             [snap.group_id]: exists ? others : [...others, snap],
@@ -1541,6 +1545,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       membersByGroup: { ...s.membersByGroup, [groupId]: members },
       emotesByGroup: { ...s.emotesByGroup, [groupId]: emotes },
       voiceByGroup: { ...s.voiceByGroup, [groupId]: voice },
+      ...ownCall(s, voice),
     }));
 
     const firstText = channels.find((c) => c.kind === 'Text') ?? channels[0];
@@ -2553,6 +2558,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   closeSearch: () => set({ searchOpen: false }),
 
   joinVoice: async (groupId, channelId) => {
+    // A call starts with the microphone on; muting before joining has to carry over.
+    const { muted, deafened } = get();
     const res = await daemonRequest({
       JoinVoiceChannel: { group_id: groupId, channel_id: channelId },
     }).catch(() => null);
@@ -2576,32 +2583,25 @@ export const useChatStore = create<ChatStore>((set, get) => ({
           ],
         },
       }));
+      if (muted || deafened) {
+        await daemonRequest({ SetVoiceState: { muted, deafened } }).catch(() => null);
+      }
     }
   },
 
   leaveVoice: async () => {
-    const prevGroupId = get().activeGroupId;
-    const prevChannelId = get().activeChannelId;
     await daemonRequest('LeaveVoiceChannel').catch(() => null);
     playVoiceSound('leave', get().audioPrefs.voiceSounds);
-    const channels = prevGroupId ? (get().channelsByGroup[prevGroupId] ?? []) : [];
-    const onVoiceChannel = channels.some((c) => c.id === prevChannelId && c.kind === 'Voice');
-    const firstText = channels.find((c) => c.kind === 'Text');
-    set({
-      joinedVoiceGroupId: null,
-      joinedVoiceChannelId: null,
-      screenSharing: false,
-      watchingStreamPeerId: null,
-      stageMode: 'text',
-      activeChannelId: onVoiceChannel && firstText ? firstText.id : prevChannelId,
-    });
+    set(leftVoice);
   },
 
   toggleMute: async () => {
     const nextMuted = !get().muted;
-    set({ muted: nextMuted });
+    // Being deafened keeps the microphone off, so unmuting ends both.
+    const nextDeafened = nextMuted && get().deafened;
+    set({ muted: nextMuted, deafened: nextDeafened });
     playVoiceSound(nextMuted ? 'mute' : 'unmute', get().audioPrefs.voiceSounds);
-    await daemonRequest({ SetVoiceState: { muted: nextMuted, deafened: get().deafened } }).catch(
+    await daemonRequest({ SetVoiceState: { muted: nextMuted, deafened: nextDeafened } }).catch(
       () => null,
     );
   },
@@ -2850,6 +2850,41 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       },
     })),
 }));
+
+/**
+ * This computer's side of a call it is in. The mini view acts on the same call, so this window
+ * follows what the call says instead of only its own buttons.
+ */
+function ownCall(s: ChatStore, rooms: VoicePresenceSnapshot[]): Partial<ChatStore> | null {
+  const me = s.identity?.peer_id;
+  for (const room of rooms) {
+    const mine = room.participants.find((p) => p.peer_id === me);
+    if (mine)
+      return {
+        joinedVoiceGroupId: room.group_id,
+        joinedVoiceChannelId: room.channel_id,
+        muted: mine.muted,
+        deafened: mine.deafened,
+        screenSharing: mine.screen_sharing,
+      };
+  }
+  return null;
+}
+
+/** What changes in this window when the call ends, from here or from the mini view. */
+function leftVoice(s: ChatStore): Partial<ChatStore> {
+  const channels = s.activeGroupId ? (s.channelsByGroup[s.activeGroupId] ?? []) : [];
+  const onVoiceChannel = channels.some((c) => c.id === s.activeChannelId && c.kind === 'Voice');
+  const firstText = channels.find((c) => c.kind === 'Text');
+  return {
+    joinedVoiceGroupId: null,
+    joinedVoiceChannelId: null,
+    screenSharing: false,
+    watchingStreamPeerId: null,
+    stageMode: 'text',
+    activeChannelId: onVoiceChannel && firstText ? firstText.id : s.activeChannelId,
+  };
+}
 
 function buildClearedSensitiveState(prevPreviews: Record<string, string>): Partial<ChatStore> {
   clearPersistedDrafts();
