@@ -11,7 +11,14 @@ import {
   PhoneOff,
 } from 'lucide-react';
 import type { ChannelId, DaemonStatus, VoicePresenceSnapshot } from '../types/ipc';
-import { MiniActions, MiniRow, MiniView, useMiniViewVisibility, type MiniTone } from './MiniView';
+import {
+  MiniActions,
+  MiniNote,
+  MiniRow,
+  MiniView,
+  useMiniViewVisibility,
+  type MiniTone,
+} from './MiniView';
 import {
   daemonRequest,
   getDaemonStatus,
@@ -199,12 +206,12 @@ export const TrayApp: React.FC = () => {
         onQuit={() => invoke('request_quit')}
       >
         {isLocked && (
-          <div className="mini-view-row">
+          <MiniNote>
             <span className="row" style={{ gap: 6 }}>
               <Lock size={13} aria-hidden="true" />
               Open TruongChat to unlock
             </span>
-          </div>
+          </MiniNote>
         )}
       </MiniView>
     );
