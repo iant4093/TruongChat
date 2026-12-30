@@ -1426,21 +1426,9 @@ export const useChatStore = create<ChatStore>((set, get) => ({
               ? { ...v, participants: v.participants.filter((p) => !here.has(p.peer_id)) }
               : v,
         );
-        // The mini view and the tray act on the same call, so this window follows what the
-        // call says about this computer instead of only its own buttons.
-        const me = s.identity?.peer_id;
-        const mine = snap.participants.find((p) => p.peer_id === me);
-        const own = mine
-          ? {
-              joinedVoiceGroupId: snap.group_id,
-              joinedVoiceChannelId: snap.channel_id,
-              muted: mine.muted,
-              deafened: mine.deafened,
-              screenSharing: mine.screen_sharing,
-            }
-          : me && s.joinedVoiceChannelId === snap.channel_id
-            ? leftVoice(s)
-            : {};
+        const own =
+          ownCall(s, [snap]) ??
+          (s.identity && s.joinedVoiceChannelId === snap.channel_id ? leftVoice(s) : {});
         return {
           ...own,
           voiceByGroup: {
@@ -1557,6 +1545,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       membersByGroup: { ...s.membersByGroup, [groupId]: members },
       emotesByGroup: { ...s.emotesByGroup, [groupId]: emotes },
       voiceByGroup: { ...s.voiceByGroup, [groupId]: voice },
+      ...ownCall(s, voice),
     }));
 
     const firstText = channels.find((c) => c.kind === 'Text') ?? channels[0];
@@ -2861,6 +2850,26 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       },
     })),
 }));
+
+/**
+ * This computer's side of a call it is in. The mini view acts on the same call, so this window
+ * follows what the call says instead of only its own buttons.
+ */
+function ownCall(s: ChatStore, rooms: VoicePresenceSnapshot[]): Partial<ChatStore> | null {
+  const me = s.identity?.peer_id;
+  for (const room of rooms) {
+    const mine = room.participants.find((p) => p.peer_id === me);
+    if (mine)
+      return {
+        joinedVoiceGroupId: room.group_id,
+        joinedVoiceChannelId: room.channel_id,
+        muted: mine.muted,
+        deafened: mine.deafened,
+        screenSharing: mine.screen_sharing,
+      };
+  }
+  return null;
+}
 
 /** What changes in this window when the call ends, from here or from the mini view. */
 function leftVoice(s: ChatStore): Partial<ChatStore> {
