@@ -27,7 +27,7 @@ await join();
 note('close asked', await invoke(p, 'plugin:window|close', { label: 'main' })); await sleep(9000);
 note('closed to the tray for 9 s', { inCall: await presence().catch(String), dock: await dock().catch(String), procs: procs() });
 // A real Quit, through the same path as the menu, the tray and Ctrl+Q; the question is answered with the Enter key on "Quit".
-await invoke(p, 'request_quit'); await sleep(2500);
+note('quit asked', await Promise.race([invoke(p, 'request_quit'), sleep(3000)])); try { execSync(`pwsh -File real/screen.ps1 ${OUT}/quit-${process.argv[2]}-question.png`); } catch {}
 note('question', sh('pwsh -File real/dialog.ps1 Quit')); await sleep(4000);
 note('after Quit', procs());
 await back('opened after Quit');
