@@ -2,6 +2,7 @@ name: Mini view pictures
 on:
   push:
     branches: [readme-shots]
+    paths: ["mini/**"]
 permissions:
   contents: write
 concurrency:

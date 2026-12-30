@@ -1,0 +1,47 @@
+name: Real app check
+on:
+  push:
+    branches: [readme-shots]
+    paths: ["real/**"]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  chat:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        which: [release, fixed]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ('${{ matrix.which }}' -eq 'release') { gh release download v1.0.37 -p '*Setup.exe' -D dl }
+          else {
+            $id = (Get-Content real/run.txt).Trim()
+            if ($id -eq '0') { exit 0 }
+            gh run download $id -n installers-Windows -D dl
+          }
+          Start-Process (Get-ChildItem dl -Recurse -Filter *Setup.exe)[0].FullName -ArgumentList '/S' -Wait
+          foreach ($h in 'HKLM','HKCU') { reg add "$h\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments" /v "*" /t REG_SZ /d "--remote-debugging-port=9222 --remote-allow-origins=*" /f }
+      - shell: pwsh
+        env:
+          SHOTS_OUT: out
+        run: |
+          if (-not (Test-Path dl)) { exit 0 }
+          node real/quit.mjs ${{ matrix.which }}
+          if ('${{ matrix.which }}' -eq 'fixed') { node real/chat.mjs }
+          exit 0
+      - if: always()
+        shell: bash
+        run: |
+          [ -d out ] || exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mkdir -p _out/real; cp -r out/. _out/real/; git add -f _out/real
+          git commit -qm "Real app check" || exit 0
+          for i in 1 2 3 4 5; do git pull -q --rebase origin readme-shots && git push -q origin HEAD:readme-shots && exit 0; sleep 4; done; exit 1
