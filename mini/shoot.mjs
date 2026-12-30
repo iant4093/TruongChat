@@ -23,7 +23,7 @@ for (const set of readdirSync(root).sort()) { // e.g. TruongChat-before
     const ctx = await browser.newContext({ viewport: { width: 360, height }, deviceScaleFactor: 2 });
     const page = await ctx.newPage(); const errs = [];
     page.on('pageerror', (e) => errs.push(String(e))); page.on('console', (m) => m.type() === 'error' && errs.push(m.text()));
-    await page.addInitScript(`${src};window.__PICK=${JSON.stringify([app, name])};${inject}`);
+    await page.addInitScript(`${src};window.__PICK=${JSON.stringify([app, name, when])};${inject}`);
     await page.goto(`http://127.0.0.1:${server.address().port}/tray.html`);
     await page.waitForTimeout(700);
     await page.evaluate(() => { for (const [e, x] of window.__AFTER) window.__emit(e, x); });

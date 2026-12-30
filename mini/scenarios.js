@@ -41,7 +41,7 @@
   });
   const prog = (job_id, stage, message, d, t) => ({ job_id, stage, message, files_done: d, files_total: t, bytes_done: 0, bytes_total: 0, speed_bps: 0 });
   // ---------- TruongStream
-  const stream = (o) => () => ({ commands: { get_tray_status: () => ({ camera: 'No camera', viewers: 'Nothing is using the camera', viewer_count: 0, connected: false, streaming: false, sleeping: false, fps: 0, lut: 'None', stream_url: 'http://127.0.0.1:49210/stream.mjpeg', stream_error: null, ...o }) } });
+  const stream = (o) => () => ({ commands: { get_tray_status: () => ({ camera: 'No camera', viewers: 'Nothing is using the camera', viewer_count: 0, connected: false, streaming: false, sleeping: false, fps: 0, lut: 'None', stream_url: 'http://127.0.0.1:49210/stream.mjpeg', stream_error: null, ...o, ...(window.__PICK?.[2] === 'after' ? { camera: o.camera_name ?? null, viewers: o.viewer_count ?? 0 } : {}) }) } });
   // ---------- TruongClips
   const clips = (o, conn = {}) => () => ({ commands: { get_daemon_status: () => ({ connected: true, error: null, status: o && { state: 'buffering', replay_enabled: true, active_game: null, clips_saved: 0, buffer: { buffered_secs: 60, target_secs: 60 }, health: {}, saves: [], ...o }, ...conn }), trigger_save_replay: () => 'Saving the last 60 seconds of Baldur’s Gate 3 to your library…' } });
   // ---------- TruongLauncher
@@ -73,7 +73,7 @@
       locked: chat({ locked: true }),
       offline: chat({ groups: G, health: 'Offline' }),
     },
-    TruongFiles: { idle: () => ({ commands: {} }) },
+    TruongFiles: { idle: () => ({ commands: { job_list: () => [] } }), busy: () => ({ commands: { job_list: () => [['Copy · Weekend trip to Yosemite Valley and Mariposa Grove with everyone (4,120 items)', 'running', 45], ['Compress · Client deliverables 2026 final.zip', 'running', null], ['Move · IMG_2041.DNG', 'queued', 0], ['Sync folders · 12 items', 'paused', 80], ['Copy · notes.txt', 'done', 100]].map(([label, status, pct], i) => ({ job_id: i + 1, label, status, pausable: true, bytes_done: pct ?? 5, bytes_total: pct === null ? null : 100, speed_bps: 0, eta_sec: null, detail: '', revision: 1 })) } }) },
     TruongSync: {
       idle: sync({ jobs: [job('1', 'Google Drive', 'succeeded')], profiles: [prof('p', 'Photos')] }),
       empty: sync(),
