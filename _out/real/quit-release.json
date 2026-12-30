@@ -1,0 +1,92 @@
+[
+ [
+  "version",
+  "1.0.37"
+ ],
+ [
+  "in the call",
+  {
+   "inCall": 1,
+   "dock": [
+    "Disconnect voice",
+    "Mute microphone",
+    "Mute microphone",
+    "Leave Call"
+   ],
+   "procs": [
+    "7164 app",
+    "7104 service"
+   ]
+  }
+ ],
+ [
+  "close asked",
+  null
+ ],
+ [
+  "closed to the tray for 9 s",
+  {
+   "inCall": 1,
+   "dock": [
+    "Disconnect voice",
+    "Mute microphone",
+    "Mute microphone",
+    "Leave Call"
+   ],
+   "procs": [
+    "7164 app",
+    "7104 service"
+   ]
+  }
+ ],
+ [
+  "question",
+  "no question"
+ ],
+ [
+  "after Quit",
+  [
+   "7164 app",
+   "7104 service"
+  ]
+ ],
+ [
+  "opened after Quit",
+  {
+   "inCall": 1,
+   "dock": [
+    "Disconnect voice",
+    "Mute microphone",
+    "Mute microphone",
+    "Leave Call"
+   ],
+   "procs": [
+    "7164 app",
+    "7104 service"
+   ]
+  }
+ ],
+ [
+  "force quit",
+  ""
+ ],
+ [
+  "after a force quit",
+  [
+   "7104 service"
+  ]
+ ],
+ [
+  "opened after a force quit",
+  {
+   "inCall": 1,
+   "dock": [
+    "Mute microphone"
+   ],
+   "procs": [
+    "7104 service",
+    "8904 app"
+   ]
+  }
+ ]
+]
