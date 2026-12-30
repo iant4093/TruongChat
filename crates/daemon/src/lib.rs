@@ -23,7 +23,7 @@ use truongchat_ipc::{
     IpcEndpoint, IpcError, IpcServer, ipc_auth_token_path, remove_auth_token,
     write_auth_token_atomic,
 };
-use truongchat_protocol::{DaemonEvent, PROTOCOL_VERSION, encode_hex};
+use truongchat_protocol::{DaemonEvent, DaemonRequest, PROTOCOL_VERSION, encode_hex};
 
 pub use backend::{BackendFuture, DaemonBackend};
 pub use local_backend::LocalDaemonBackend;
@@ -227,6 +227,11 @@ pub async fn run_daemon_with_backend(
         shutdown_rx.clone(),
     ));
 
+    let call_task = tokio::spawn(supervise_abandoned_call(
+        Arc::clone(&backend),
+        server.client_count(),
+    ));
+
     let handler_backend = Arc::clone(&backend);
     let ipc_res = server
         .serve(
@@ -239,6 +244,7 @@ pub async fn run_daemon_with_backend(
         .await;
 
     backend.shutdown().await;
+    call_task.abort();
     auto_lock_task.abort();
     wake_task.abort();
     let _ = ws_task.await;
@@ -294,6 +300,35 @@ async fn supervise_auto_lock(backend: Arc<dyn DaemonBackend>, mut shutdown: watc
             _ = interval.tick() => {
                 backend.check_auto_lock().await;
             }
+        }
+    }
+}
+
+/// How long a call goes on with no app connected. Longer than a client takes to reconnect.
+const ABANDONED_CALL_GRACE: Duration = Duration::from_secs(5);
+
+/// Ends a call, and with it the microphone and screen sharing, once the app is gone. Quitting
+/// ends it at once; this covers a crash and a force quit. The daemon itself keeps running.
+async fn supervise_abandoned_call(
+    backend: Arc<dyn DaemonBackend>,
+    mut clients: watch::Receiver<usize>,
+) {
+    loop {
+        if clients.wait_for(|n| *n == 0).await.is_err() {
+            return;
+        }
+        let back = tokio::time::timeout(ABANDONED_CALL_GRACE, clients.wait_for(|n| *n > 0)).await;
+        if matches!(back, Ok(Err(_))) {
+            return;
+        }
+        if back.is_err() && backend.busy_reason().is_some() {
+            tracing::info!("no app connected; leaving the voice channel");
+            backend
+                .handle_request(DaemonRequest::LeaveVoiceChannel)
+                .await;
+        }
+        if clients.wait_for(|n| *n > 0).await.is_err() {
+            return;
         }
     }
 }
@@ -371,7 +406,7 @@ fn default_daemon_data_dir() -> PathBuf {
 mod tests {
     use super::*;
     use truongchat_ipc::IpcClient;
-    use truongchat_protocol::{ChannelKind, DaemonRequest, DaemonResponse};
+    use truongchat_protocol::{ChannelKind, DaemonResponse, GroupId};
 
     #[tokio::test]
     async fn daemon_ipc_and_loopback_ws_end_to_end() {
@@ -495,6 +530,94 @@ mod tests {
             "ipc.token must be removed cleanly on shutdown"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_call_ends_once_the_app_is_gone_but_survives_a_reconnect() {
+        async fn someone_in_call(client: &IpcClient, group_id: &GroupId) -> bool {
+            let DaemonResponse::VoicePresence(calls) = client
+                .request(DaemonRequest::GetVoicePresence {
+                    group_id: group_id.clone(),
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("expected VoicePresence");
+            };
+            calls.iter().any(|call| !call.participants.is_empty())
+        }
+
+        let dir = std::env::temp_dir().join(format!("tc-daemon-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let endpoint = IpcEndpoint::for_dir(&dir);
+        let config = DaemonConfig {
+            data_dir: dir.clone(),
+            ipc_endpoint: endpoint.clone(),
+        };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let daemon_task = tokio::spawn(run_daemon_with_p2p_options(
+            config,
+            P2pBackendOptions::ephemeral(),
+            shutdown_tx,
+            shutdown_rx,
+            Some(ready_tx),
+        ));
+        let ready = tokio::time::timeout(Duration::from_secs(5), ready_rx)
+            .await
+            .expect("daemon ready timeout")
+            .expect("daemon ready info");
+        let token = ready.ipc_auth_token.expect("token");
+        let connect = || IpcClient::with_auth_token(endpoint.clone(), token.clone());
+
+        let client = connect().await.unwrap();
+        let DaemonResponse::GroupCreated(group) = client
+            .request(DaemonRequest::CreateGroup {
+                name: "Crew".into(),
+                description: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected GroupCreated");
+        };
+        let DaemonResponse::Channels(channels) = client
+            .request(DaemonRequest::ListChannels {
+                group_id: group.id.clone(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Channels");
+        };
+        let voice = channels
+            .iter()
+            .find(|c| c.kind == ChannelKind::Voice)
+            .unwrap();
+        let joined = client
+            .request(DaemonRequest::JoinVoiceChannel {
+                group_id: group.id.clone(),
+                channel_id: voice.id.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(joined, DaemonResponse::VoiceJoined(_)));
+
+        client.close();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let client = connect().await.unwrap();
+        tokio::time::sleep(ABANDONED_CALL_GRACE).await;
+        assert!(someone_in_call(&client, &group.id).await);
+
+        client.close();
+        tokio::time::sleep(ABANDONED_CALL_GRACE + Duration::from_secs(2)).await;
+        let client = connect().await.unwrap();
+        assert!(!someone_in_call(&client, &group.id).await);
+
+        let _ = client.request(DaemonRequest::Shutdown).await;
+        client.close();
+        let _ = tokio::time::timeout(Duration::from_secs(5), daemon_task).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 

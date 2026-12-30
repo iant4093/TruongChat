@@ -29,6 +29,23 @@ pub struct IpcServer {
     events: broadcast::Sender<DaemonEvent>,
     cleanup_path: Option<PathBuf>,
     auth_token: Option<Arc<String>>,
+    clients: watch::Sender<usize>,
+}
+
+/// Counts one accepted client for as long as it is connected.
+struct ClientCount(watch::Sender<usize>);
+
+impl ClientCount {
+    fn add(clients: watch::Sender<usize>) -> Self {
+        clients.send_modify(|n| *n += 1);
+        Self(clients)
+    }
+}
+
+impl Drop for ClientCount {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
 }
 
 impl IpcServer {
@@ -79,6 +96,7 @@ impl IpcServer {
             events,
             cleanup_path,
             auth_token: None,
+            clients: watch::channel(0).0,
         })
     }
 
@@ -97,6 +115,11 @@ impl IpcServer {
     /// Returns the endpoint this server is bound to.
     pub fn endpoint(&self) -> &IpcEndpoint {
         &self.endpoint
+    }
+
+    /// How many clients are connected right now, kept up to date.
+    pub fn client_count(&self) -> watch::Receiver<usize> {
+        self.clients.subscribe()
     }
 
     /// Returns a cloneable broadcast sender for pushing [`DaemonEvent`]s to all connected clients.
@@ -126,6 +149,7 @@ impl IpcServer {
         let listener = self.listener;
         let cleanup_path = self.cleanup_path.clone();
         let auth_token = self.auth_token.clone();
+        let clients = self.clients;
         let client_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CLIENTS));
         let mut client_tasks: JoinSet<()> = JoinSet::new();
 
@@ -155,10 +179,18 @@ impl IpcServer {
                             let event_rx = events.subscribe();
                             let client_shutdown = shutdown.clone();
                             let client_auth = auth_token.clone();
+                            let client_count = clients.clone();
                             client_tasks.spawn(async move {
                                 let _permit = permit;
-                                handle_client(stream, h, event_rx, client_shutdown, client_auth)
-                                    .await;
+                                handle_client(
+                                    stream,
+                                    h,
+                                    event_rx,
+                                    client_shutdown,
+                                    client_auth,
+                                    client_count,
+                                )
+                                .await;
                             });
                         }
                         Err(err) => {
@@ -192,6 +224,7 @@ async fn handle_client<F, Fut>(
     mut event_rx: broadcast::Receiver<DaemonEvent>,
     mut shutdown: watch::Receiver<bool>,
     auth_token: Option<Arc<String>>,
+    clients: watch::Sender<usize>,
 ) where
     F: Fn(DaemonRequest) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = DaemonResponse> + Send + 'static,
@@ -212,6 +245,7 @@ async fn handle_client<F, Fut>(
             }
         }
     }
+    let _count = ClientCount::add(clients);
     let writer_stream = Arc::clone(&stream);
     let (out_tx, mut out_rx) = mpsc::channel::<IpcWireMessage>(CLIENT_OUTBOUND_CAPACITY);
 

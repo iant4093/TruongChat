@@ -254,6 +254,24 @@ impl DaemonBridge {
         self.get_status(app).await
     }
 
+    /// Ends the current call before the app quits, with its microphone and screen sharing. The
+    /// service stays running for messages.
+    pub async fn leave_call(&self) {
+        if !self.activity.lock().local_voice_flags().0 {
+            return;
+        }
+        let client = self.client.lock().await.clone();
+        if let Some(client) = client {
+            let leave = client.request(DaemonRequest::LeaveVoiceChannel);
+            if tokio::time::timeout(Duration::from_secs(2), leave)
+                .await
+                .is_err()
+            {
+                tracing::warn!("the call didn't end in time; the service ends it on its own");
+            }
+        }
+    }
+
     /// Closes the local IPC client and releases any active sleep guard.
     pub fn close(&self) {
         if let Some(tx) = self.in_process_shutdown.lock().take() {
