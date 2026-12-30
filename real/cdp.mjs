@@ -87,3 +87,4 @@ export async function attach(match = (t) => !/tray/i.test(t.url), port = 9222, t
   await send('Page.enable'); await page.size(); await sleep(1500);
   return page;
 }
+// 1798599616
