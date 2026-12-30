@@ -11,11 +11,11 @@ $scope = [System.Windows.Automation.TreeScope]
 function Buttons { $c = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
   foreach ($w in $root.FindAll($scope::Children, [System.Windows.Automation.Condition]::TrueCondition)) { if ($w.Current.ClassName -match 'Shell_TrayWnd|Overflow|NotifyIcon') { $w.FindAll($scope::Descendants, $c) } } }
 function ClickOn($b) { $r = $b.Current.BoundingRectangle; [M]::Click([int]($r.X + $r.Width/2), [int]($r.Y + $r.Height/2)) }
-$icon = Buttons | Where-Object { $_.Current.Name -like "$Name*" } | Select-Object -First 1
+$icon = Buttons | Where-Object { $_.Current.Name -like "$Name*" -and $_.Current.Name -notmatch 'running window|pinned' } | Select-Object -First 1
 if (-not $icon) {
   $more = Buttons | Where-Object { $_.Current.Name -match 'Hidden Icons|chevron' } | Select-Object -First 1
   if ($more) { ClickOn $more; Start-Sleep -Milliseconds 1500 }
-  $icon = Buttons | Where-Object { $_.Current.Name -like "$Name*" } | Select-Object -First 1
+  $icon = Buttons | Where-Object { $_.Current.Name -like "$Name*" -and $_.Current.Name -notmatch 'running window|pinned' } | Select-Object -First 1
 }
 Buttons | ForEach-Object { "button: " + $_.Current.Name + " " + $_.Current.BoundingRectangle }
 if (-not $icon) { "NO ICON"; exit 1 }

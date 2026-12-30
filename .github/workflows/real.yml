@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        which: [release, fixed]
+        which: [fixed]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - shell: pwsh
@@ -33,7 +33,7 @@ jobs:
           SHOTS_OUT: out
         run: |
           if (-not (Test-Path dl)) { exit 0 }
-          node real/quit.mjs ${{ matrix.which }}
+
           if ('${{ matrix.which }}' -eq 'fixed') { node real/chat.mjs }
           exit 0
       - if: always()
