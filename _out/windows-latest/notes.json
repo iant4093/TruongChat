@@ -1,4 +1,163 @@
 {
+ "TruongChat/idle/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Mute 146x32",
+   "Deafen 146x32",
+   "Share Screen 146x32",
+   "Leave Call 146x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    22,
+    "Call | Not in a call"
+   ],
+   [
+    22,
+    "Groups | 1"
+   ],
+   [
+    22,
+    "Unread | 3"
+   ]
+  ],
+  "cut": [],
+  "log": [],
+  "errs": [
+   "Failed to load resource: the server responded with a status of 404 (Not Found)"
+  ]
+ },
+ "TruongChat/call/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Mute 146x32",
+   "Deafen 146x32",
+   "Share Screen 146x32",
+   "Leave Call 146x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    22,
+    "Call | Lounge"
+   ],
+   [
+    22,
+    "Groups | 1"
+   ],
+   [
+    22,
+    "Unread | 12"
+   ]
+  ],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
+ "TruongChat/call-long/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Unmute 146x32",
+   "Undeafen 146x32",
+   "Stop Sharing 146x32",
+   "Leave Call 146x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    22,
+    "Call | late-night-voice-and-screen-sharing-room"
+   ],
+   [
+    22,
+    "Groups | 2"
+   ],
+   [
+    22,
+    "Unread | 1,207"
+   ]
+  ],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
+ "TruongChat/call-error/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Mute 146x32",
+   "Deafen 146x32",
+   "Share Screen 146x32",
+   "Leave Call 146x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    22,
+    "Call | late-night-voice-and-screen-sharing-room"
+   ],
+   [
+    22,
+    "Groups | 2"
+   ],
+   [
+    22,
+    "Unread | 1,207"
+   ]
+  ],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
+ "TruongChat/locked/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
+ "TruongChat/offline/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Mute 146x32",
+   "Deafen 146x32",
+   "Share Screen 146x32",
+   "Leave Call 146x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    22,
+    "Call | Not in a call"
+   ],
+   [
+    22,
+    "Groups | 2"
+   ],
+   [
+    22,
+    "Unread | 1,207"
+   ]
+  ],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
  "TruongChat/idle/before": {
   "scrolls": 0,
   "page": 0,
@@ -161,6 +320,242 @@
    [
     22,
     "Unread | 1207"
+   ]
+  ],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
+ "TruongClips/idle/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Save Replay 146x32",
+   "Replay Off 146x32",
+   "Start Recording 300x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    22,
+    "Recorder | Ready"
+   ],
+   [
+    22,
+    "Replay buffer | 1:00 of 1:00"
+   ],
+   [
+    22,
+    "Game | None"
+   ],
+   [
+    22,
+    "Saved this session | 0"
+   ]
+  ],
+  "cut": [],
+  "log": [],
+  "errs": [
+   "Failed to load resource: the server responded with a status of 404 (Not Found)"
+  ]
+ },
+ "TruongClips/long/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Save Replay 146x32",
+   "Replay Off 146x32",
+   "Start Recording 300x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    22,
+    "Recorder | Filling"
+   ],
+   [
+    22,
+    "Replay buffer | 0:34 of 5:00"
+   ],
+   [
+    22,
+    "Facecam | On"
+   ],
+   [
+    22,
+    "Game | The Elder Scrolls V: Skyrim Special Edition - Anniversary Upgrade"
+   ],
+   [
+    22,
+    "Saved this session | 1,284"
+   ]
+  ],
+  "cut": [
+   "The Elder Scrolls V: Skyrim Special Edition - Anniversary Upgrade  [no tooltip]"
+  ],
+  "log": [],
+  "errs": []
+ },
+ "TruongClips/recording/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Save Replay 146x32",
+   "Replay Off 146x32",
+   "Stop & Save · 2:15:30 300x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    22,
+    "Recorder | Recording"
+   ],
+   [
+    22,
+    "Replay buffer | 1:00 of 1:00"
+   ],
+   [
+    22,
+    "Facecam | Unavailable"
+   ],
+   [
+    22,
+    "Game | Counter-Strike 2"
+   ],
+   [
+    22,
+    "Saved this session | 12"
+   ]
+  ],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
+ "TruongClips/paused/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Save Replay 146x32",
+   "Replay Off 146x32",
+   "Start Recording 300x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    22,
+    "Recorder | Paused (private window)"
+   ],
+   [
+    22,
+    "Replay buffer | 1:00 of 1:00"
+   ],
+   [
+    22,
+    "Game | Rocket League"
+   ],
+   [
+    22,
+    "Saved this session | 0"
+   ]
+  ],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
+ "TruongClips/permission/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Save Replay 146x32",
+   "Replay Off 146x32",
+   "Start Recording 300x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    22,
+    "Recorder | Needs Screen Recording"
+   ],
+   [
+    22,
+    "Replay buffer | —"
+   ],
+   [
+    22,
+    "Game | None"
+   ],
+   [
+    22,
+    "Saved this session | 0"
+   ]
+  ],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
+ "TruongClips/saved/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Save Replay 146x32",
+   "Replay Off 146x32",
+   "Start Recording 300x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    22,
+    "Recorder | Ready"
+   ],
+   [
+    22,
+    "Replay buffer | 1:00 of 1:00"
+   ],
+   [
+    22,
+    "Game | Baldur’s Gate 3"
+   ],
+   [
+    22,
+    "Saved this session | 0"
+   ]
+  ],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
+ "TruongClips/off/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Save Replay 146x32",
+   "Replay Off 146x32",
+   "Start Recording 300x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    22,
+    "Recorder | Not running"
+   ],
+   [
+    22,
+    "Replay buffer | —"
+   ],
+   [
+    22,
+    "Game | None"
+   ],
+   [
+    22,
+    "Saved this session | 0"
    ]
   ],
   "cut": [],
@@ -407,6 +802,51 @@
   "log": [],
   "errs": []
  },
+ "TruongFiles/idle/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [],
+  "cut": [],
+  "log": [],
+  "errs": [
+   "Failed to load resource: the server responded with a status of 404 (Not Found)"
+  ]
+ },
+ "TruongFiles/busy/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    22,
+    "Copy · Weekend trip to Yosemite Valley and Mariposa Grove with everyone (4,120 items) | 45%"
+   ],
+   [
+    22,
+    "Compress · Client deliverables 2026 final.zip | Running"
+   ],
+   [
+    22,
+    "Move · IMG_2041.DNG | Waiting"
+   ],
+   [
+    22,
+    "Sync folders · 12 items | Paused"
+   ]
+  ],
+  "cut": [
+   "Copy · Weekend trip to Yosemite Valley and Mariposa Grove with everyon  [no tooltip]"
+  ],
+  "log": [],
+  "errs": []
+ },
  "TruongFiles/idle/before": {
   "scrolls": 0,
   "page": 0,
@@ -425,6 +865,158 @@
   "errs": [
    "Failed to load resource: the server responded with a status of 404 (Not Found)"
   ]
+ },
+ "TruongFiles/busy/before": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Open TruongFiles 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    22,
+    "Status | Nothing running"
+   ]
+  ],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
+ "TruongLauncher/idle/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Open TruongPhoto 22x22",
+   "Open TruongPaper 22x22",
+   "Open TruongSync 22x22",
+   "Open TruongStream 22x22",
+   "Open TruongClips 22x22",
+   "Open TruongFlix 22x22",
+   "Update All 146x32",
+   "Check Now 146x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    22,
+    "TruongPhoto | v1.0.234"
+   ],
+   [
+    22,
+    "TruongPaper | v1.0.234"
+   ],
+   [
+    22,
+    "TruongSync | v1.0.234"
+   ],
+   [
+    22,
+    "TruongStream | v1.0.234"
+   ],
+   [
+    22,
+    "TruongClips | v1.0.234"
+   ],
+   [
+    22,
+    "TruongFlix | v1.0.234"
+   ]
+  ],
+  "cut": [],
+  "log": [],
+  "errs": [
+   "Failed to load resource: the server responded with a status of 404 (Not Found)"
+  ]
+ },
+ "TruongLauncher/busy/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Open TruongPhoto 22x22",
+   "Open TruongPaper 22x22",
+   "Open TruongSync 22x22",
+   "Open TruongStream 22x22",
+   "Open TruongClips 22x22",
+   "Open TruongFlix 22x22",
+   "Open TruongCode 22x22",
+   "Open TruongChat 22x22",
+   "Open TruongCleaner 22x22",
+   "Update All 146x32",
+   "Check Now 146x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    22,
+    "TruongPhoto | Quit it to update"
+   ],
+   [
+    22,
+    "TruongPaper | Downloading 45%"
+   ],
+   [
+    22,
+    "TruongSync | Closing to update"
+   ],
+   [
+    22,
+    "TruongStream | Didn't finish"
+   ],
+   [
+    22,
+    "TruongClips | Update to 1.0.266"
+   ],
+   [
+    22,
+    "TruongFlix | Running"
+   ],
+   [
+    22,
+    "TruongCode | v1.0.234"
+   ],
+   [
+    22,
+    "TruongChat | Removing"
+   ],
+   [
+    22,
+    "TruongCleaner | Update to 1.0.77"
+   ]
+  ],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
+ "TruongLauncher/empty/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Update All 146x32",
+   "Check Now 146x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
+ "TruongLauncher/error/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Update All 146x32",
+   "Check Now 146x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [],
+  "cut": [],
+  "log": [],
+  "errs": []
  },
  "TruongLauncher/idle/before": {
   "scrolls": 0,
@@ -571,6 +1163,112 @@
   "log": [],
   "errs": []
  },
+ "TruongPaper/photo/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Studio 60x31",
+   "Pause 146x32",
+   "Next photo 146x32",
+   "☆ Favorite 96x32",
+   "Hide 96x32",
+   "Open album 96x32"
+  ],
+  "rows": [],
+  "cut": [],
+  "log": [],
+  "errs": [
+   "Failed to load resource: the server responded with a status of 404 (Not Found)"
+  ]
+ },
+ "TruongPaper/long/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Studio 60x31",
+   "\\\\.\\DISPLAY1 - LG UltraGear 27GP950-B (NVIDIA GeForce RTX 5090) 330x31",
+   "Pause 146x32",
+   "Next photo 146x32",
+   "★ Favorited 96x32",
+   "Hide 96x32",
+   "Open album 96x32",
+   "Retry now 79x32"
+  ],
+  "rows": [],
+  "cut": [
+   "\\\\.\\DISPLAY1 - LG UltraGear 27GP950-B (NVIDIA GeForce RTX 5090)"
+  ],
+  "log": [],
+  "errs": []
+ },
+ "TruongPaper/playlist/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Studio 60x31",
+   "Studio Display 330x31",
+   "Resume 146x32",
+   "Next in playlist 146x32"
+  ],
+  "rows": [],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
+ "TruongPaper/loaderror/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Studio 60x31",
+   "Pause 146x32",
+   "Use photos 146x32",
+   "Try again 73x32",
+   "Dismiss 66x32"
+  ],
+  "rows": [],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
+ "TruongPaper/empty/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Studio 60x31",
+   "Pause 146x32",
+   "Use photos 146x32"
+  ],
+  "rows": [],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
+ "TruongPaper/noalbums/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Studio 60x31",
+   "Pause 146x32",
+   "Next photo 146x32"
+  ],
+  "rows": [],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
+ "TruongPaper/error/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Studio 60x31",
+   "Pause 146x32",
+   "Use photos 146x32"
+  ],
+  "rows": [],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
  "TruongPaper/photo/before": {
   "scrolls": 0,
   "page": 0,
@@ -676,6 +1374,223 @@
   "cut": [],
   "log": [],
   "errs": []
+ },
+ "TruongPhoto/idle/after": {
+  "scrolls": 26,
+  "page": 0,
+  "buttons": [
+   "QR 49x22",
+   "http://truongphoto.local:38420 178x24",
+   "Select QR for http://truongphoto.local:38420 28x28",
+   "Copy http://truongphoto.local:38420 28x28",
+   "http://192.168.1.24:38420 152x24",
+   "Select QR for http://192.168.1.24:38420 28x28",
+   "Copy http://192.168.1.24:38420 28x28",
+   "Gaming 146x32",
+   "Unload AI 146x32",
+   "Pause indexing 300x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    20,
+    "Assets | 48,213"
+   ],
+   [
+    20,
+    "AI Index | 48,213 indexed"
+   ],
+   [
+    20,
+    "RAM | 700 MB"
+   ],
+   [
+    20,
+    "Database | 700 MB"
+   ],
+   [
+    20,
+    "Uptime | 1d 2h"
+   ],
+   [
+    20,
+    "Power | Plugged in"
+   ],
+   [
+    28,
+    "http://truongphoto.local:38420"
+   ],
+   [
+    28,
+    "http://192.168.1.24:38420"
+   ]
+  ],
+  "cut": [],
+  "log": [],
+  "errs": [
+   "Failed to load resource: the server responded with a status of 404 (Not Found)"
+  ]
+ },
+ "TruongPhoto/long/after": {
+  "scrolls": 58,
+  "page": 0,
+  "buttons": [
+   "QR 49x22",
+   "https://studio-workstation-main.tail4c2f91.ts.net 238x24",
+   "Select QR for https://studio-workstation-main.tail4c2f91.ts.net 28x28",
+   "Copy https://studio-workstation-main.tail4c2f91.ts.net 28x28",
+   "http://truongphoto.local:38420 178x24",
+   "Select QR for http://truongphoto.local:38420 28x28",
+   "Copy http://truongphoto.local:38420 28x28",
+   "http://192.168.1.24:38420 152x24",
+   "Select QR for http://192.168.1.24:38420 28x28",
+   "Copy http://192.168.1.24:38420 28x28",
+   "Exit gaming 146x32",
+   "Unload AI 146x32",
+   "Resume indexing 300x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    20,
+    "Assets | 1,284,213"
+   ],
+   [
+    20,
+    "AI Index | 1,104,213 indexed · 180,000 pending"
+   ],
+   [
+    20,
+    "RAM | 700 MB"
+   ],
+   [
+    20,
+    "Database | 700 MB"
+   ],
+   [
+    20,
+    "Uptime | 1d 2h"
+   ],
+   [
+    20,
+    "Power | Paused (Full-screen app)"
+   ],
+   [
+    28,
+    "https://studio-workstation-main.tail4c2f91.ts.net"
+   ],
+   [
+    28,
+    "http://truongphoto.local:38420"
+   ],
+   [
+    28,
+    "http://192.168.1.24:38420"
+   ]
+  ],
+  "cut": [
+   "https://studio-workstation-main.tail4c2f91.ts.net  [no tooltip]"
+  ],
+  "log": [],
+  "errs": []
+ },
+ "TruongPhoto/signedout/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Retry 53x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
+ "TruongPhoto/setup/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Retry 53x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
+ "TruongPhoto/offline/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Retry 53x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
+ "TruongPhoto/qr/after": {
+  "scrolls": 183,
+  "page": 0,
+  "buttons": [
+   "QR 49x22",
+   "http://truongphoto.local:38420 178x24",
+   "Select QR for http://truongphoto.local:38420 28x28",
+   "Copy http://truongphoto.local:38420 28x28",
+   "http://192.168.1.24:38420 152x24",
+   "Select QR for http://192.168.1.24:38420 28x28",
+   "Copy http://192.168.1.24:38420 28x28",
+   "Gaming 146x32",
+   "Unload AI 146x32",
+   "Pause indexing 300x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    20,
+    "Assets | 48,213"
+   ],
+   [
+    20,
+    "AI Index | 48,213 indexed"
+   ],
+   [
+    20,
+    "RAM | 700 MB"
+   ],
+   [
+    20,
+    "Database | 700 MB"
+   ],
+   [
+    20,
+    "Uptime | 1d 2h"
+   ],
+   [
+    20,
+    "Power | Plugged in"
+   ],
+   [
+    28,
+    "http://truongphoto.local:38420"
+   ],
+   [
+    28,
+    "http://192.168.1.24:38420"
+   ]
+  ],
+  "cut": [],
+  "log": [],
+  "errs": [
+   "Failed to load resource: the server responded with a status of 404 (Not Found)"
+  ]
  },
  "TruongPhoto/idle/before": {
   "scrolls": 0,
@@ -906,6 +1821,186 @@
    "Failed to load resource: the server responded with a status of 404 (Not Found)"
   ]
  },
+ "TruongStream/none/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Start Live View 146x32",
+   "Copy Feed URL 146x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    22,
+    "Camera | No camera"
+   ],
+   [
+    22,
+    "In use by | Nothing"
+   ],
+   [
+    22,
+    "Frame rate | —"
+   ],
+   [
+    22,
+    "Look | None"
+   ],
+   [
+    22,
+    "Feed | http://127.0.0.1:49210/stream.mjpeg"
+   ]
+  ],
+  "cut": [],
+  "log": [],
+  "errs": [
+   "Failed to load resource: the server responded with a status of 404 (Not Found)"
+  ]
+ },
+ "TruongStream/live/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Stop Live View 146x32",
+   "Copy Feed URL 146x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    22,
+    "Camera | ILCE-7CM2"
+   ],
+   [
+    22,
+    "In use by | 2 apps"
+   ],
+   [
+    22,
+    "Frame rate | 59.9 fps"
+   ],
+   [
+    22,
+    "Look | S-Log3 to Rec.709"
+   ],
+   [
+    22,
+    "Feed | http://127.0.0.1:49210/stream.mjpeg"
+   ]
+  ],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
+ "TruongStream/long/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Start Live View 146x32",
+   "Copy Feed URL 146x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    22,
+    "Camera | Canon EOS R5 Mark II (USB Video Class capture device)"
+   ],
+   [
+    22,
+    "In use by | Nothing"
+   ],
+   [
+    22,
+    "Frame rate | —"
+   ],
+   [
+    22,
+    "Look | Kodak Vision3 250D to Rec.709 warm print v2 final.cube"
+   ],
+   [
+    22,
+    "Feed | http://127.0.0.1:49210/stream.mjpeg"
+   ]
+  ],
+  "cut": [
+   "Canon EOS R5 Mark II (USB Video Class capture device)  [no tooltip]",
+   "Kodak Vision3 250D to Rec.709 warm print v2 final.cube  [no tooltip]"
+  ],
+  "log": [],
+  "errs": []
+ },
+ "TruongStream/sleeping/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Stop Live View 146x32",
+   "Copy Feed URL 146x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    22,
+    "Camera | NIKON Z 8"
+   ],
+   [
+    22,
+    "In use by | Nothing"
+   ],
+   [
+    22,
+    "Frame rate | —"
+   ],
+   [
+    22,
+    "Look | None"
+   ],
+   [
+    22,
+    "Feed | http://127.0.0.1:49210/stream.mjpeg"
+   ]
+  ],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
+ "TruongStream/error/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Start Live View 146x32",
+   "Copy Feed URL 146x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    22,
+    "Camera | No camera"
+   ],
+   [
+    22,
+    "In use by | Nothing"
+   ],
+   [
+    22,
+    "Frame rate | —"
+   ],
+   [
+    22,
+    "Look | None"
+   ],
+   [
+    22,
+    "Feed | http://127.0.0.1:49210/stream.mjpeg"
+   ]
+  ],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
  "TruongStream/none/before": {
   "scrolls": 0,
   "page": 0,
@@ -1080,6 +2175,175 @@
    [
     22,
     "Feed | http://127.0.0.1:49210/stream.mjpeg"
+   ]
+  ],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
+ "TruongSync/idle/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Import SD Card 146x32",
+   "Sync Now 146x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    22,
+    "Last job | Google Drive | · Done · 5m ago"
+   ],
+   [
+    22,
+    "SD card | None inserted"
+   ],
+   [
+    22,
+    "Photos | 2h ago"
+   ]
+  ],
+  "cut": [],
+  "log": [],
+  "errs": [
+   "Failed to load resource: the server responded with a status of 404 (Not Found)"
+  ]
+ },
+ "TruongSync/empty/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Import SD Card 146x32",
+   "Sync Now 146x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    22,
+    "SD card | None inserted"
+   ],
+   [
+    22,
+    "Cloud | Not set up"
+   ]
+  ],
+  "cut": [],
+  "log": [],
+  "errs": []
+ },
+ "TruongSync/long/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Import SD Card 146x32",
+   "Sync Now 146x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    22,
+    "Last job | Import: Weekend trip to Yosemite Valley and Mariposa Grove with everyone | · Done with issues · 5m ago"
+   ],
+   [
+    22,
+    "SD card | NIKON Z 8, LUMIX_BACKUP_CARD_256GB"
+   ],
+   [
+    22,
+    "Photography/2026/Edited exports for clients and family | 2h ago"
+   ],
+   [
+    22,
+    "Phone uploads | 131,733 waiting"
+   ],
+   [
+    22,
+    "Documents and scans shared with accountant | Never synced"
+   ]
+  ],
+  "cut": [
+   "Import: Weekend trip to Yosemite Valley and Mariposa Grove with everyo  [no tooltip]",
+   "Photography/2026/Edited exports for clients and family  [no tooltip]",
+   "Documents and scans shared with accountant  [no tooltip]"
+  ],
+  "log": [],
+  "errs": []
+ },
+ "TruongSync/busy/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Cancel 69x24",
+   "Cancel 69x24",
+   "Cancel 69x24",
+   "Import SD Card 146x32",
+   "Sync Now 146x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    24,
+    "Import: Weekend trip to Yosemite Valley and Mariposa Grove with everyone | Cancel"
+   ],
+   [
+    22,
+    "SD import | 1,204 of 9,831"
+   ],
+   [
+    24,
+    "Photography/2026/Edited exports for clients and family | Cancel"
+   ],
+   [
+    22,
+    "Cloud sync | Listing files in Photography/2026/Edited exports for clients and family on Google Drive"
+   ],
+   [
+    24,
+    "External backup to Samsung T9 4TB travel drive | Cancel"
+   ],
+   [
+    22,
+    "Drive backup | 120,412 of 238,110"
+   ],
+   [
+    22,
+    "SD card | NIKON Z 8"
+   ]
+  ],
+  "cut": [
+   "Import: Weekend trip to Yosemite Valley and Mariposa Grove with everyo  [no tooltip]",
+   "Photography/2026/Edited exports for clients and family  [no tooltip]",
+   "Listing files in Photography/2026/Edited exports for clients and famil  [no tooltip]",
+   "External backup to Samsung T9 4TB travel drive  [no tooltip]"
+  ],
+  "log": [],
+  "errs": []
+ },
+ "TruongSync/error/after": {
+  "scrolls": 0,
+  "page": 0,
+  "buttons": [
+   "Import SD Card 146x32",
+   "Sync Now 146x32",
+   "Open 146x32",
+   "Quit 146x32"
+  ],
+  "rows": [
+   [
+    22,
+    "Last job | Phone uploads | · Failed · 5m ago"
+   ],
+   [
+    22,
+    "SD card | None inserted"
+   ],
+   [
+    22,
+    "Cloud | Not set up"
    ]
   ],
   "cut": [],
