@@ -14,8 +14,8 @@
     "Leave Call"
    ],
    "procs": [
-    "5728 app",
-    "932 service"
+    "5464 app",
+    "7780 service"
    ]
   }
  ],
@@ -34,8 +34,8 @@
     "Leave Call"
    ],
    "procs": [
-    "5728 app",
-    "932 service"
+    "5464 app",
+    "7780 service"
    ]
   }
  ],
@@ -50,7 +50,7 @@
  [
   "after Quit",
   [
-   "932 service"
+   "7780 service"
   ]
  ],
  [
@@ -61,8 +61,8 @@
     "Mute microphone"
    ],
    "procs": [
-    "932 service",
-    "3164 app"
+    "7780 service",
+    "8248 app"
    ]
   }
  ],
@@ -73,7 +73,7 @@
  [
   "after a force quit",
   [
-   "932 service"
+   "7780 service"
   ]
  ],
  [
@@ -84,8 +84,8 @@
     "Mute microphone"
    ],
    "procs": [
-    "932 service",
-    "1280 app"
+    "7780 service",
+    "5336 app"
    ]
   }
  ]
