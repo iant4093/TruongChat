@@ -14,8 +14,8 @@
     "Leave Call"
    ],
    "procs": [
-    "7164 app",
-    "7104 service"
+    "5728 app",
+    "932 service"
    ]
   }
  ],
@@ -34,20 +34,23 @@
     "Leave Call"
    ],
    "procs": [
-    "7164 app",
-    "7104 service"
+    "5728 app",
+    "932 service"
    ]
   }
  ],
  [
+  "quit asked",
+  null
+ ],
+ [
   "question",
-  "no question"
+  "Quit TruongChat?: Quit | Keep running\r\npressed Quit"
  ],
  [
   "after Quit",
   [
-   "7164 app",
-   "7104 service"
+   "932 service"
   ]
  ],
  [
@@ -55,14 +58,11 @@
   {
    "inCall": 1,
    "dock": [
-    "Disconnect voice",
-    "Mute microphone",
-    "Mute microphone",
-    "Leave Call"
+    "Mute microphone"
    ],
    "procs": [
-    "7164 app",
-    "7104 service"
+    "932 service",
+    "3164 app"
    ]
   }
  ],
@@ -73,7 +73,7 @@
  [
   "after a force quit",
   [
-   "7104 service"
+   "932 service"
   ]
  ],
  [
@@ -84,8 +84,8 @@
     "Mute microphone"
    ],
    "procs": [
-    "7104 service",
-    "8904 app"
+    "932 service",
+    "1280 app"
    ]
   }
  ]
