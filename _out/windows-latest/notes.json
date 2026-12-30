@@ -951,7 +951,7 @@
   "rows": [
    [
     22,
-    "TruongPhoto | Quit it to update"
+    "TruongPhoto | Quit to update"
    ],
    [
     22,
@@ -1376,7 +1376,7 @@
   "errs": []
  },
  "TruongPhoto/idle/after": {
-  "scrolls": 26,
+  "scrolls": 0,
   "page": 0,
   "buttons": [
    "QR 49x22",
@@ -1433,7 +1433,7 @@
   ]
  },
  "TruongPhoto/long/after": {
-  "scrolls": 58,
+  "scrolls": 0,
   "page": 0,
   "buttons": [
    "QR 49x22",
@@ -1536,7 +1536,7 @@
   "errs": []
  },
  "TruongPhoto/qr/after": {
-  "scrolls": 183,
+  "scrolls": 103,
   "page": 0,
   "buttons": [
    "QR 49x22",
