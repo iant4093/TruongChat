@@ -3,7 +3,7 @@
   "tray",
   [
    "button: Volume No audio device is installed 882,720,28,48\r",
-   "button: Clock 3:02 AM",
+   "button: Clock 3:04 AM",
    "‎12/‎30/‎2026 910,720,74,48\r",
    "button: Notifications No new notifications (Do not disturb on) 984,720,28,48\r",
    "button: Show Desktop 1012,720,12,48\r",
@@ -11,7 +11,211 @@
   ]
  ],
  [
-  "no mini view",
-  "Error: no page: [{\"description\":\"\",\"devtoolsFrontendUrl\":\"https://aka.ms/docs-landing-page/serve_rev/@933a6f1fcbadb6aa7d2048f66b7228145e38e68d/inspector.html?ws=127.0.0.1:9222/devtools/page/49AA1918211C980736828E08B14B4683\",\"faviconUrl\":\"http://tauri.localhost/app-icon.png\",\"id\":\"49AA1918211C980736828E08B14B4683\",\"title\":\"TruongChat · #general\",\"type\":\"page\",\"url\":\"http://tauri.localhost/\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:9222/devtools/page/49AA1918211C980736828E08B14B4683\"}]"
+  "mini, no call",
+  [
+   "Call Not in a call",
+   "Groups 1",
+   "Unread 0",
+   "Mute [off]",
+   "Deafen [off]",
+   "Share Screen [off]",
+   "Leave Call [off]",
+   "Open TruongChat",
+   "Quit"
+  ]
+ ],
+ [
+  "after joining: mini",
+  [
+   "Call Lounge",
+   "Groups 1",
+   "Unread 0",
+   "Mute",
+   "Deafen",
+   "Share Screen",
+   "Leave Call",
+   "Open TruongChat",
+   "Quit"
+  ]
+ ],
+ [
+  "main",
+  []
+ ],
+ [
+  "mini pressed Mute",
+  {
+   "mini": [
+    "Call Lounge",
+    "Groups 1",
+    "Unread 0",
+    "Unmute",
+    "Deafen",
+    "Share Screen",
+    "Leave Call",
+    "Open TruongChat",
+    "Quit"
+   ],
+   "main": []
+  }
+ ],
+ [
+  "mini pressed Unmute",
+  {
+   "mini": [
+    "Call Lounge",
+    "Groups 1",
+    "Unread 0",
+    "Mute",
+    "Deafen",
+    "Share Screen",
+    "Leave Call",
+    "Open TruongChat",
+    "Quit"
+   ],
+   "main": []
+  }
+ ],
+ [
+  "mini pressed Deafen",
+  {
+   "mini": [
+    "Call Lounge",
+    "Groups 1",
+    "Unread 0",
+    "Unmute",
+    "Undeafen",
+    "Share Screen",
+    "Leave Call",
+    "Open TruongChat",
+    "Quit"
+   ],
+   "main": []
+  }
+ ],
+ [
+  "mini pressed Undeafen",
+  {
+   "mini": [
+    "Call Lounge",
+    "Groups 1",
+    "Unread 0",
+    "Unmute",
+    "Deafen",
+    "Share Screen",
+    "Leave Call",
+    "Open TruongChat",
+    "Quit"
+   ],
+   "main": []
+  }
+ ],
+ [
+  "mini pressed Unmute",
+  {
+   "mini": [
+    "Call Lounge",
+    "Groups 1",
+    "Unread 0",
+    "Mute",
+    "Deafen",
+    "Share Screen",
+    "Leave Call",
+    "Open TruongChat",
+    "Quit"
+   ],
+   "main": []
+  }
+ ],
+ [
+  "mini pressed Share Screen",
+  {
+   "mini": [
+    "Call Lounge",
+    "Groups 1",
+    "Unread 0",
+    "Mute",
+    "Deafen",
+    "Stop Sharing",
+    "Leave Call",
+    "Open TruongChat",
+    "Quit"
+   ],
+   "main": []
+  }
+ ],
+ [
+  "mini pressed Stop Sharing",
+  {
+   "mini": [
+    "Call Lounge",
+    "Groups 1",
+    "Unread 0",
+    "Mute",
+    "Deafen",
+    "Share Screen",
+    "Leave Call",
+    "Open TruongChat",
+    "Quit"
+   ],
+   "main": []
+  }
+ ],
+ [
+  "main pressed mute",
+  {
+   "mini": [
+    "Call Lounge",
+    "Groups 1",
+    "Unread 0",
+    "Unmute",
+    "Deafen",
+    "Share Screen",
+    "Leave Call",
+    "Open TruongChat",
+    "Quit"
+   ],
+   "main": []
+  }
+ ],
+ [
+  "mini pressed Leave Call",
+  {
+   "mini": [
+    "Call Not in a call",
+    "Groups 1",
+    "Unread 0",
+    "Mute [off]",
+    "Deafen [off]",
+    "Share Screen [off]",
+    "Leave Call [off]",
+    "Open TruongChat",
+    "Quit"
+   ],
+   "main": []
+  }
+ ],
+ [
+  "joined again (was muted)",
+  {
+   "mini": [
+    "Call Lounge",
+    "Groups 1",
+    "Unread 0",
+    "Unmute",
+    "Deafen",
+    "Share Screen",
+    "Leave Call",
+    "Open TruongChat",
+    "Quit"
+   ],
+   "main": []
+  }
+ ],
+ [
+  "main window reloaded in a call",
+  {
+   "main": []
+  }
  ]
 ]
