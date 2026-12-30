@@ -317,11 +317,10 @@ async fn supervise_abandoned_call(
         if clients.wait_for(|n| *n == 0).await.is_err() {
             return;
         }
-        let back = tokio::time::timeout(ABANDONED_CALL_GRACE, clients.wait_for(|n| *n > 0)).await;
-        if matches!(back, Ok(Err(_))) {
-            return;
-        }
-        if back.is_err() && backend.busy_reason().is_some() {
+        let still_gone = tokio::time::timeout(ABANDONED_CALL_GRACE, clients.wait_for(|n| *n > 0))
+            .await
+            .is_err();
+        if still_gone && backend.busy_reason().is_some() {
             tracing::info!("no app connected; leaving the voice channel");
             backend
                 .handle_request(DaemonRequest::LeaveVoiceChannel)
