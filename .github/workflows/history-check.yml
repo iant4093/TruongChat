@@ -1,0 +1,23 @@
+name: History check (temporary)
+on: push
+permissions:
+  contents: read
+jobs:
+  history:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: with the fix, old: false }
+          - { name: as released, old: true }
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: matrix.old
+        run: sed -i 's/year_months_between(ch.created_at_ms, now)/year_months_between(now, now)/' crates/net-p2p/src/service.rs && git diff --stat
+      - run: cargo test --locked -p truongchat-net-p2p --test history_sync_tests -- --nocapture --test-threads=1
+      - if: ${{ !matrix.old && !cancelled() }}
+        run: cargo test --locked -p truongchat-state-crdt
