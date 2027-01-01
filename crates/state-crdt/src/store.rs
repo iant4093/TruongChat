@@ -22,7 +22,9 @@ use truongchat_protocol::{
 
 use crate::StateCrdtError;
 use crate::app_lock::{StorageKey, atomic_write_private};
-use crate::crdt::{ChannelShardDoc, GroupCrdtDoc, year_month_from_timestamp_ms};
+use crate::crdt::{
+    ChannelShardDoc, GroupCrdtDoc, previous_year_month, year_month_from_timestamp_ms,
+};
 use crate::crypto::{EpochKey, create_epoch_key_bundle, sign_capability, unwrap_epoch_key};
 use crate::db::{DB_FILENAME, StateDb};
 use crate::identity::LocalIdentity;
@@ -56,7 +58,8 @@ pub struct StateStoreConfig {
     pub compact_delta_count: usize,
     /// Cumulative delta journal bytes that triggers an atomic snapshot compaction.
     pub compact_delta_bytes: usize,
-    /// Automatically freeze prior-month shards (`YYYY-MM < new_ym`) on month rollover.
+    /// Automatically freeze older shards on month rollover. The month that just ended stays whole,
+    /// so people who were offline at the turn of the month can still catch up edit by edit.
     pub auto_freeze_prior_months: bool,
 }
 
@@ -898,9 +901,38 @@ impl StateStore {
         delta_bytes: &[u8],
     ) -> Result<Vec<ChatMessage>, StateCrdtError> {
         let shard = self.get_or_load_shard(shard_key)?;
+        let before = shard.export_version_vector();
         shard.import_delta(delta_bytes)?;
-        self.append_shard_delta(&shard, delta_bytes)?;
         let messages = shard.list_messages();
+        // A sync that brought nothing new leaves no trace on disk.
+        if shard.export_version_vector() != before {
+            self.append_shard_delta(&shard, delta_bytes)?;
+            self.db.upsert_messages_batch(&messages)?;
+        }
+        Ok(messages)
+    }
+
+    /// Takes a peer's full copy of a month whose single changes no longer fit ours, because one
+    /// side archived it. Messages that only we hold stay.
+    pub fn apply_full_shard(
+        &self,
+        shard_key: &ShardKey,
+        full_bytes: &[u8],
+    ) -> Result<Vec<ChatMessage>, StateCrdtError> {
+        let full = Arc::new(ChannelShardDoc::from_snapshot(
+            shard_key.clone(),
+            Some(&self.local_peer),
+            full_bytes,
+        )?);
+        let local = self.get_or_load_shard(shard_key)?;
+        let mut messages = full.list_messages();
+        if full.includes(&local) {
+            self.compact_shard_doc(&full)?;
+            self.shards.lock().insert(shard_key.storage_key(), full);
+        } else {
+            let ours: BTreeSet<_> = local.list_messages().into_iter().map(|m| m.id).collect();
+            messages.retain(|m| !ours.contains(&m.id));
+        }
         self.db.upsert_messages_batch(&messages)?;
         Ok(messages)
     }
@@ -1006,9 +1038,12 @@ impl StateStore {
                 continue;
             };
             let shard = self.get_or_load_shard(&shard_key)?;
-            self.freeze_shard_doc(&shard)?;
+            // A month that a peer only asked about has nothing to keep.
+            if !shard.list_messages().is_empty() {
+                self.freeze_shard_doc(&shard)?;
+                frozen += 1;
+            }
             self.shards.lock().remove(&key);
-            frozen += 1;
         }
         Ok(frozen)
     }
@@ -1361,7 +1396,7 @@ impl StateStore {
             }
         };
         if rolled_over {
-            self.freeze_cold_shards(ym)?;
+            self.freeze_cold_shards(&previous_year_month(ym).unwrap_or_else(|| ym.to_owned()))?;
         }
         Ok(())
     }

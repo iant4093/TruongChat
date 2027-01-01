@@ -22,7 +22,7 @@ use truongchat_protocol::{
 use truongchat_state_crdt::{
     EpochKey, LocalIdentity, StateStore, create_epoch_key_bundle, create_invite_ticket,
     decode_and_verify_invite_ticket, encrypt_delta_frame, encrypt_gossip_envelope, now_ms,
-    sign_capability, year_month_from_timestamp_ms,
+    sign_capability, year_months_between,
 };
 
 use crate::NetP2pError;
@@ -1400,10 +1400,14 @@ async fn sync_group_and_shards_with_peer(
     for sk in state.list_group_shards(group_id)? {
         shard_keys.insert(sk.storage_key(), sk);
     }
-    let current_ym = year_month_from_timestamp_ms(now_ms());
+    // Messages are kept by month. Ask for every month since each channel began, because months
+    // that went by before we joined or while we were offline aren't among our own.
+    let now = now_ms();
     for ch in state.list_channels(group_id)? {
-        if let Ok(sk) = ShardKey::new(group_id.clone(), ch.id, &current_ym) {
-            shard_keys.entry(sk.storage_key()).or_insert(sk);
+        for ym in year_months_between(ch.created_at_ms, now) {
+            if let Ok(sk) = ShardKey::new(group_id.clone(), ch.id.clone(), ym) {
+                shard_keys.entry(sk.storage_key()).or_insert(sk);
+            }
         }
     }
 
