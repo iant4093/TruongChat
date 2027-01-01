@@ -51,6 +51,34 @@ pub fn year_month_from_timestamp_ms(timestamp_ms: u64) -> String {
     format!("{year:04}-{m:02}")
 }
 
+/// Most months of history looked up for one channel (50 years), whatever its stored creation date.
+const MAX_HISTORY_MONTHS: usize = 600;
+
+/// The UTC `YYYY-MM` before `year_month`.
+pub fn previous_year_month(year_month: &str) -> Option<String> {
+    let (year, month) = year_month.split_once('-')?;
+    let (year, month) = (year.parse::<u32>().ok()?, month.parse::<u32>().ok()?);
+    Some(if month <= 1 {
+        format!("{:04}-12", year.checked_sub(1)?)
+    } else {
+        format!("{year:04}-{:02}", month - 1)
+    })
+}
+
+/// Every UTC `YYYY-MM` from `from_ms` to `to_ms`, newest first. Always holds the month of `to_ms`.
+pub fn year_months_between(from_ms: u64, to_ms: u64) -> Vec<String> {
+    let first = year_month_from_timestamp_ms(from_ms.min(to_ms));
+    let mut months = vec![year_month_from_timestamp_ms(to_ms)];
+    while months.len() < MAX_HISTORY_MONTHS
+        && let Some(last) = months.last()
+        && *last > first
+        && let Some(earlier) = previous_year_month(last)
+    {
+        months.push(earlier);
+    }
+    months
+}
+
 /// Group-level replicated CRDT document holding metadata, channels, members, roles,
 /// custom emotes, pinned message IDs, and applied capability IDs.
 pub struct GroupCrdtDoc {
@@ -854,11 +882,20 @@ impl ChannelShardDoc {
         } else {
             VersionVector::decode(remote_vv_bytes).map_err(crdt_err)?
         };
+        // An archived month has dropped its older edits, so a peer without them needs all of it.
+        if self.doc.is_shallow() && !vv.includes_vv(&self.doc.shallow_since_vv().to_vv()) {
+            return self.export_snapshot();
+        }
         self.doc
             .export(ExportMode::Updates {
                 from: Cow::Borrowed(&vv),
             })
             .map_err(crdt_err)
+    }
+
+    /// Whether this shard already holds every change that `other` holds.
+    pub fn includes(&self, other: &Self) -> bool {
+        self.doc.oplog_vv().includes_vv(&other.doc.oplog_vv())
     }
 
     /// Idempotently merges a delta (or snapshot) received from a peer.

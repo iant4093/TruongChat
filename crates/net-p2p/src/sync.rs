@@ -684,12 +684,46 @@ pub async fn sync_shard_with_peer_messages(
     state: &StateStore,
     shard: ShardKey,
 ) -> Result<Vec<ChatMessage>, NetP2pError> {
-    let remote_vv = state.export_shard_vv(&shard)?;
+    let ours = state.export_shard_vv(&shard)?;
+    let plain = fetch_shard(
+        endpoint,
+        remote_addr.clone(),
+        local_identity,
+        state,
+        &shard,
+        ours,
+    )
+    .await?;
+    if let Ok(msgs) = state.apply_remote_shard_delta(&shard, &plain) {
+        return Ok(msgs);
+    }
+    // One side archived this month, so its changes no longer fit: take the month whole instead.
+    let full = fetch_shard(
+        endpoint,
+        remote_addr,
+        local_identity,
+        state,
+        &shard,
+        Vec::new(),
+    )
+    .await?;
+    Ok(state.apply_full_shard(&shard, &full)?)
+}
+
+/// Asks a peer for everything in `shard` that `remote_version_vector` lacks, decrypted.
+async fn fetch_shard(
+    endpoint: &Endpoint,
+    remote_addr: EndpointAddr,
+    local_identity: &LocalIdentity,
+    state: &StateStore,
+    shard: &ShardKey,
+    remote_version_vector: Vec<u8>,
+) -> Result<Vec<u8>, NetP2pError> {
     let req = SyncRpcRequest::DeltaSync {
         group_id: shard.group_id.clone(),
         shard: shard.clone(),
         requester_id: local_identity.peer_id(),
-        remote_version_vector: remote_vv,
+        remote_version_vector,
     };
     let expected_remote_peer = endpoint_id_to_peer_id(&remote_addr.id);
     match rpc_call(endpoint, remote_addr, &req).await? {
@@ -715,7 +749,7 @@ pub async fn sync_shard_with_peer_messages(
                 .epoch_key(&shard.group_id, epoch_id)?
                 .ok_or_else(|| NetP2pError::NotFound(format!("epoch key {epoch_id}")))?;
             let revoked = state.revoked_peers(&shard.group_id)?;
-            let plain = truongchat_state_crdt::decrypt_crdt_delta(
+            Ok(truongchat_state_crdt::decrypt_crdt_delta(
                 &epoch_key,
                 &shard.group_id,
                 epoch_id,
@@ -723,9 +757,7 @@ pub async fn sync_shard_with_peer_messages(
                 &nonce,
                 &encrypted_delta,
                 &revoked,
-            )?;
-            let msgs = state.apply_remote_shard_delta(&shard, &plain)?;
-            Ok(msgs)
+            )?)
         }
         SyncRpcResponse::Error { message } => Err(NetP2pError::Transport(message)),
         other => Err(NetP2pError::Transport(format!(

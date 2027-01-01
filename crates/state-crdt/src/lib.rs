@@ -19,7 +19,10 @@ pub use app_lock::{
     DEFAULT_STORAGE_KEY_ACCOUNT, MAX_AUTO_LOCK_MINUTES, MIN_PASSCODE_LEN, STORAGE_KEY_SERVICE,
     StorageKey, VAULT_FILENAME, VaultKdfParams, brute_force_cooldown_ms,
 };
-pub use crdt::{ChannelShardDoc, GroupCrdtDoc, year_month_from_timestamp_ms};
+pub use crdt::{
+    ChannelShardDoc, GroupCrdtDoc, previous_year_month, year_month_from_timestamp_ms,
+    year_months_between,
+};
 pub use crypto::{
     BLOB_ENCRYPTED_HEADER_BYTES, BLOB_ENCRYPTED_MAGIC, BLOB_V2_ENCRYPTED_MAGIC,
     BLOB_V2_HEADER_BYTES, DEFAULT_BLOB_CHUNK_SIZE, EpochKey, GOSSIP_ENVELOPE_HEADER_BYTES,
